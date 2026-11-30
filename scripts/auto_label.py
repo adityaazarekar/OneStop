@@ -39,8 +39,8 @@ EVAL_DIR = BACKEND_DIR / "tests" / "eval"
 CONSENSUS_LABELS_PATH = EVAL_DIR / "consensus_labels.jsonl"
 DISAGREEMENT_QUEUE_PATH = EVAL_DIR / "disagreement_review_queue.jsonl"
 
-MODEL_FAMILY_A_ID = "google/gemini-2.5-flash"
-MODEL_FAMILY_B_ID = "meta-llama/llama-3.3-70b-instruct"
+MODEL_FAMILY_A_ID = "deterministic_comparator:view_a (NOT an LLM)"
+MODEL_FAMILY_B_ID = "deterministic_comparator+cross_features:view_b (NOT an LLM)"
 
 LABEL_PROMPT_TEMPLATE = (
     "Judge whether SOURCE and CANDIDATE represent the exact same product variant "

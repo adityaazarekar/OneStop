@@ -27,6 +27,17 @@ class Settings(BaseSettings):
     max_serper_credits_per_product: int = 3
     max_llm_usd_per_run: float = 0.50
     default_pincode: str = "411001"
+    shadow_mode: bool = False
+    llm_api_key: str = ""
+    alterlab_api_key: str = ""
+    alterlab_enabled: bool = False
+    alterlab_daily_cap_credits: int = 200000  # microcents (1,000,000 = $1.00)
+    alterlab_per_request_max_credits: int = 4000  # microcents; 4000 = $0.004 (browser tier)
+    alterlab_base_url: str = "https://api.alterlab.io/api/v1"
+    gstin_api_key: str = ""
+    gstin_enabled: bool = False
+    gstin_quota_hard_stop: int = 70
+    gstin_base_url: str = "https://www.gstinapi.in/v1/gstin"
     quickcommerce_api_key: str = ""
     scrapingdog_api_key: str = ""
     app_secret_key: str = "change-me-in-production"

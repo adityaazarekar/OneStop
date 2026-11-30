@@ -25,6 +25,7 @@ import httpx
 import redis.asyncio as aioredis
 
 from app.config import settings
+from app.matching.shadow import log_shadow_decision
 from app.schemas.extraction import ClientPayload, CompetitorQuote, DiscoverStoresResponse
 from app.services.product_identity import induce_product_identity_sync
 from app.services.product_matcher import (
@@ -412,6 +413,10 @@ async def discover_stores(
                 in_stock=extracted.in_stock,
                 retailer_key=extracted.retailer,
             )
+            asyncio.create_task(log_shadow_decision(
+                payload, extracted,
+                legacy_bucket=decision.bucket, legacy_accepted=decision.accepted, tier_info=tier_info,
+            ))
             if not decision.accepted:
                 rejected_count += 1
                 return None

@@ -8,9 +8,9 @@ SQLAlchemy models for Exact-Variant Matching persistence (M6):
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
-from sqlalchemy import DateTime, Integer, String, Text
+from sqlalchemy import BigInteger, Date, DateTime, Integer, String, Text
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -66,6 +66,41 @@ class DecisionTrace(Base):
         index=True,
         default=lambda: datetime.now(timezone.utc),
     )
+    mode: Mapped[str] = mapped_column(String(16), nullable=False, default="live", server_default="live")
+    cost_json: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict, server_default="{}")
+
+
+class ProviderUsage(Base):
+    """Per-provider daily spend counter backing hard caps (AlterLab credits, GSTIN calls)."""
+
+    __tablename__ = "provider_usage"
+
+    provider: Mapped[str] = mapped_column(String(32), primary_key=True)
+    day: Mapped[date] = mapped_column(Date, primary_key=True)
+    calls: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    credits_used: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+
+
+class GstinCache(Base):
+    __tablename__ = "gstin_cache"
+
+    gstin: Mapped[str] = mapped_column(String(15), primary_key=True)
+    response_json: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    fetched_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class FetchCache(Base):
+    """Per-URL successful-fetch cache. Failures and block pages are never stored."""
+
+    __tablename__ = "fetch_cache"
+
+    url_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    url: Mapped[str] = mapped_column(String(2000), nullable=False)
+    provider: Mapped[str] = mapped_column(String(32), nullable=False)
+    tier_used: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    html: Mapped[str] = mapped_column(Text, nullable=False)
+    fetched_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+
 
 
 class ReviewQueueItem(Base):

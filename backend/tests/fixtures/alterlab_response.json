@@ -1,0 +1,122 @@
+{
+  "request_body": {
+    "url": "https://example.com",
+    "mode": "auto",
+    "sync": true,
+    "formats": [
+      "html"
+    ],
+    "include_raw_html": true,
+    "max_age": 0,
+    "advanced": {
+      "proxy_country": "IN"
+    },
+    "cost_controls": {
+      "max_credits": 4000,
+      "prefer_cost": true,
+      "fail_fast": true
+    }
+  },
+  "status_code": 200,
+  "response": {
+    "tag": null,
+    "job_id": "f8986740-8be1-4276-b776-b28af40b8287",
+    "url": "https://example.com/",
+    "final_url": "https://example.com/",
+    "redirected": false,
+    "redirect_chain": null,
+    "suggestions": null,
+    "attribution": {
+      "text": "Data via AlterLab",
+      "url": "https://alterlab.io/r/crazycrazy7372-ref-0u6m"
+    },
+    "status_code": 200,
+    "tier_status_codes": {
+      "1": 200
+    },
+    "content": {
+      "text": "",
+      "html": "<!doctype html><html lang=en><head><meta charset=utf-8><link rel=icon href=data:,><meta name=viewport content=\"width=device-width,initial-scale=1\"><title>Example Domain</title><style>html{color-scheme:light dark;background:light-dark(#eee,#222)}body{font:16px/1.6 system-ui,sans-serif;max-width:26em;margin:auto;padding:25vh 2em 2em;text-align:center}</style></head><body><p>This domain is for use in documentation examples without needing permission. This is not a service; avoid relying on it for testing and monitoring purposes.</p><script src=/s.js></script></body></html>\n"
+    },
+    "title": null,
+    "published_at": null,
+    "author": null,
+    "metadata": {},
+    "headers": {},
+    "cached": false,
+    "revalidated": false,
+    "cached_at": null,
+    "expires_at": null,
+    "age_seconds": 0,
+    "fetched_at": "2026-11-30T10:07:21.334951+00:00",
+    "cache_tier": "1",
+    "cache_reason": null,
+    "stale_cache": false,
+    "response_time_ms": 1367,
+    "size_bytes": 577,
+    "structured_content": null,
+    "structured_sections": null,
+    "hints": null,
+    "raw_html": "<!doctype html><html lang=en><head><meta charset=utf-8><link rel=icon href=data:,><meta name=viewport content=\"width=device-width,initial-scale=1\"><title>Example Domain</title><style>html{color-scheme:light dark;background:light-dark(#eee,#222)}body{font:16px/1.6 system-ui,sans-serif;max-width:26em;margin:auto;padding:25vh 2em 2em;text-align:center}</style></head><body><p>This domain is for use in documentation examples without needing permission. This is not a service; avoid relying on it for testing and monitoring purposes.</p><script src=/s.js></script></body></html>\n",
+    "warnings": null,
+    "raw": null,
+    "warning": null,
+    "domain_warning": null,
+    "domain_difficulty": null,
+    "tier_cap_warning": null,
+    "content_quality": null,
+    "quality_warning": null,
+    "screenshot_url": null,
+    "pdf_url": null,
+    "ocr_results": null,
+    "action_results": null,
+    "actions_status": null,
+    "proxy_used": null,
+    "captured_cookies": null,
+    "filtered_content": null,
+    "extraction_result": null,
+    "embeddings": null,
+    "embeddings_error": null,
+    "billing": {
+      "total_credits": 200,
+      "estimated_credits": 300,
+      "tier_used": "1",
+      "escalations": [],
+      "savings": 19800,
+      "optimization_suggestion": null,
+      "byop_applied": false,
+      "byop_discount_percent": null,
+      "original_cost_microcents": null,
+      "final_cost_microcents": 200,
+      "byos_applied": false,
+      "byos_session_name": null,
+      "proxy_bytes": null,
+      "included_bytes": null,
+      "billed_extra_mib": null,
+      "byte_surcharge_credits": null,
+      "method_surcharge_applied": false,
+      "method_surcharge_microcents": null,
+      "egress": null,
+      "tier_price_microcents": 200,
+      "action_screenshots": null,
+      "action_screenshot_microcents": null,
+      "action_downloads": null,
+      "action_download_microcents": null,
+      "action_download_bytes": null,
+      "cost_usd": "0.000200"
+    },
+    "extraction_method": "algorithmic",
+    "method_details": null,
+    "version": "v1",
+    "is_gated": false,
+    "extraction_completeness": null,
+    "extraction_note": null,
+    "note": null,
+    "content_hash": null,
+    "content_truncated": null,
+    "_meta": {
+      "provider": "alterlab.io",
+      "api_version": "v1"
+    }
+  }
+}

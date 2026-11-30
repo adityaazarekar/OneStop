@@ -168,8 +168,9 @@ class DistilledPairMatcher:
         epochs: int = 60,
         lr: float = 0.35,
         l2_reg: float = 0.005,
+        enforce_min: bool = True,
     ) -> None:
-        if len(consensus_records) < MIN_CONSENSUS_PAIRS:
+        if enforce_min and len(consensus_records) < MIN_CONSENSUS_PAIRS:
             raise ValueError(
                 f"M8 requires >= {MIN_CONSENSUS_PAIRS} consensus-labeled pairs; got {len(consensus_records)}"
             )
@@ -324,3 +325,37 @@ def train_and_evaluate_distilled_matcher(
         recalibrated_low_threshold=matcher.calibrator.low_threshold,
     )
     return matcher, report
+
+
+def leakfree_evaluation(
+    consensus_records: list[dict[str, Any]],
+    audit_records: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Family-disjoint evaluation (Phase 0a). Fits ONLY on `train`-family pairs (diagnostic fit even when the
+    pool is below MIN_CONSENSUS_PAIRS) and reports R@P98 on `test`-family audit pairs the model never saw.
+    `meets_min_training_pool=False` means M8's own training gate fails once leakage is removed.
+    Labels are programmatic (see scripts/auto_label.py), so this measures consistency with the generator,
+    not real-world accuracy."""
+    from app.matching.split import assign_split, family_key
+
+    def split_of(r: dict[str, Any]) -> str:
+        s, c = assign_split(family_key(r["source_spec"])), assign_split(family_key(r["cand_spec"]))
+        return s if s == c else "mixed"
+
+    train = [r for r in consensus_records if split_of(r) == "train"]
+    test_audit = [r for r in audit_records if split_of(r) == "test"]
+    out: dict[str, Any] = {
+        "train_pairs": len(train),
+        "test_audit_pairs": len(test_audit),
+        "meets_min_training_pool": len(train) >= MIN_CONSENSUS_PAIRS,
+        "labels_are_programmatic": True,
+    }
+    if not train or not test_audit:
+        return {**out, "test_r_at_p98_baseline": None, "test_r_at_p98_distilled": None}
+    m = DistilledPairMatcher()
+    m.fit(train, enforce_min=False)
+    y = [int(r["human_label_is_exact"]) for r in test_audit]
+    specs = [(VariantSpec.model_validate(r["source_spec"]), VariantSpec.model_validate(r["cand_spec"])) for r in test_audit]
+    out["test_r_at_p98_baseline"] = compute_recall_at_precision_98([score_pair_cross_encoder(s, c) for s, c in specs], y)
+    out["test_r_at_p98_distilled"] = compute_recall_at_precision_98([m.score_pair(s, c) for s, c in specs], y)
+    return out
