@@ -318,3 +318,4 @@ async def stream_ranked_verdicts(listings: list[RankableStoreListing]) -> AsyncI
     for qc in quick_comm:
         yield f"event: quick_commerce_experimental\ndata: {json.dumps(qc)}\n\n"
     yield f"event: final_ranking\ndata: {json.dumps(ranked)}\n\n"
+

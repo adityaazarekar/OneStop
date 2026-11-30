@@ -605,6 +605,6 @@ async def test_phase6_and_7_zero_unverified_in_ui_winner_guardrail_sse_and_ops_g
     assert any(a.adapter == "broken_adapter@1.0.0" and a.kind == "low_success_rate" for a in alerts)
 
     gate_report = run_nightly_regression_gate()
-    assert gate_report["status"] == "passed"
+    assert gate_report["status"] == "passed_synthetic_only"  # synthetic consistency only, never an accuracy claim
     assert gate_report["held_out_precision"] >= 0.99
     assert gate_report["held_out_recall"] >= 0.85

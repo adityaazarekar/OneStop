@@ -113,6 +113,22 @@ class RegressionGateError(RuntimeError):
     pass
 
 
+def _live_truth_status() -> dict[str, Any]:
+    """Replay saved real-page snapshots against data/live_truth.jsonl. Unmeasured (never passed) when absent."""
+    from pathlib import Path
+
+    from app.fetch.benchmark import SnapshotStore, aggregate, load_truth, meets_support_gate, run_replay
+
+    root = Path(__file__).resolve().parents[3]
+    try:
+        truth = load_truth(root / "data" / "live_truth.jsonl")
+    except (FileNotFoundError, ValueError) as exc:
+        return {"status": "unmeasured", "reason": str(exc)}
+    rows = aggregate(run_replay(truth, SnapshotStore(root / "backend" / "tests" / "fixtures" / "live_snapshots"),
+                                ["local", "alterlab", "extension"]))
+    return {"status": "measured", "support": meets_support_gate(rows), "rows": rows}
+
+
 def run_nightly_regression_gate() -> dict[str, Any]:
     """Run M3 golden set + Phase 0 held-out & long-tail evaluations and enforce all acceptance floors."""
     from scripts.audit_leakage import build_report
@@ -139,8 +155,11 @@ def run_nightly_regression_gate() -> dict[str, Any]:
     if failures:
         raise RegressionGateError("; ".join(failures))
 
+    live = _live_truth_status()
     return {
-        "status": "passed",
+        "status": "passed_synthetic_only",
+        "accuracy_claim": "NONE - held-out/long-tail/golden sets are synthetic and measure consistency, not live accuracy",
+        "live_truth": live,
         "m3_golden_precision": m3["exact_precision"],
         "m3_golden_recall": m3["exact_recall"],
         "held_out_precision": ho["exact_precision"],
@@ -150,3 +169,4 @@ def run_nightly_regression_gate() -> dict[str, Any]:
         "long_tail_recall": lt["exact_recall"],
         "long_tail_coverage_ge3": lt["coverage_ge_3_exact_stores"],
     }
+
