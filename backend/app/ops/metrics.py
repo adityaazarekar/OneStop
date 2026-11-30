@@ -152,13 +152,18 @@ def run_nightly_regression_gate() -> dict[str, Any]:
         if any(ov[f] > 0 for f in ("families", "gtins", "urls", "titles", "near_duplicate_titles")):
             failures.append(f"Train/eval leakage in {pair_key}: {ov}")
 
+    live = _live_truth_status()
+    if live.get("status") == "measured":
+        bad_stores = {s: st for s, st in (live.get("support") or {}).items() if st != "supported"}
+        if bad_stores:
+            failures.append(f"Live-truth snapshot regression: {bad_stores}")
+
     if failures:
         raise RegressionGateError("; ".join(failures))
 
-    live = _live_truth_status()
     return {
         "status": "passed_synthetic_only",
-        "accuracy_claim": "NONE - held-out/long-tail/golden sets are synthetic and measure consistency, not live accuracy",
+        "accuracy_claim": "Synthetic sets measure consistency only; per-store accuracy comes strictly from live_truth",
         "live_truth": live,
         "m3_golden_precision": m3["exact_precision"],
         "m3_golden_recall": m3["exact_recall"],

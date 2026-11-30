@@ -27,6 +27,12 @@ class Settings(BaseSettings):
     max_serper_credits_per_product: int = 3
     max_llm_usd_per_run: float = 0.50
     default_pincode: str = "411001"
+    price_obs_max_age_seconds: int = 3600
+    domain_routing_overrides_json: str = ""
+    flipkart_affiliate_id: str = ""
+    flipkart_affiliate_token: str = ""
+    flipkart_affiliate_enabled: bool = False
+    flipkart_affiliate_daily_cap: int = 500
     shadow_mode: bool = False
     llm_api_key: str = ""
     alterlab_api_key: str = ""

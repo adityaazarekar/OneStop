@@ -50,6 +50,7 @@ class AlterLabProvider:
             "url": url,
             "mode": "auto",
             "sync": True,
+            "sync_policy": "wait_until_deadline",
             "formats": ["html"],
             "include_raw_html": True,
             "max_age": 0,

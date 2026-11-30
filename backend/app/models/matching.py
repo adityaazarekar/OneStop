@@ -9,8 +9,9 @@ from __future__ import annotations
 
 import uuid
 from datetime import date, datetime, timezone
+from decimal import Decimal
 
-from sqlalchemy import BigInteger, Date, DateTime, Integer, String, Text
+from sqlalchemy import BigInteger, Boolean, Date, DateTime, Integer, Numeric, String, Text
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -117,5 +118,65 @@ class ReviewQueueItem(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+    )
+
+
+class OracleCheck(Base):
+    """Step 4 Extension Live Oracle check comparing MV3 extension DOM price vs server funnel price."""
+
+    __tablename__ = "oracle_checks"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    url: Mapped[str] = mapped_column(String(2000), nullable=False)
+    store: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    ext_price: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
+    server_price: Mapped[Decimal | None] = mapped_column(Numeric(12, 2), nullable=True)
+    agree: Mapped[bool] = mapped_column(Boolean, nullable=False, index=True)
+    tier_used: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    snapshot_path: Mapped[str | None] = mapped_column(String(1000), nullable=True)
+    checked_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        index=True,
+        default=lambda: datetime.now(timezone.utc),
+    )
+
+
+class CatalogProduct(Base):
+    """Step 7 popular product catalog prioritized by lookup_count for scheduled ARQ refresh."""
+
+    __tablename__ = "catalog_products"
+
+    url_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    url: Mapped[str] = mapped_column(String(2000), nullable=False)
+    store: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    title: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    pincode: Mapped[str] = mapped_column(String(16), nullable=False, default="411001")
+    lookup_count: Mapped[int] = mapped_column(Integer, nullable=False, default=1, index=True)
+    last_refreshed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class CatalogPriceObservation(Base):
+    """Step 7 contextualized price observation stored in Timescale/Postgres."""
+
+    __tablename__ = "catalog_price_observations"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    url_hash: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    url: Mapped[str] = mapped_column(String(2000), nullable=False)
+    store: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    price: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
+    currency: Mapped[str] = mapped_column(String(8), nullable=False, default="INR")
+    pincode: Mapped[str] = mapped_column(String(16), nullable=False, default="411001")
+    seller: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    condition: Mapped[str] = mapped_column(String(32), nullable=False, default="new")
+    selected_variant_json: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    source_family: Mapped[str] = mapped_column(String(32), nullable=False)
+    method: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    captured_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        index=True,
         default=lambda: datetime.now(timezone.utc),
     )

@@ -61,13 +61,19 @@ ADAPTER_REGISTRY: dict[str, RetailerAdapterSpec] = {
     "amazon_in": RetailerAdapterSpec(
         retailer="amazon_in",
         domains=("amazon.in",),
-        version="2.4.0",
-        canary_url="https://www.amazon.in/dp/B0CHX1W1XY",
+        version="2.5.0",
+        canary_url="https://www.amazon.in/dp/B0HFX8WCNF",
         title_selectors=("#productTitle", "h1#title", "h1"),
-        price_selectors=(".a-price-whole", "#priceblock_ourprice", "#corePriceDisplay_desktop_feature_div .a-offscreen", "[data-price]"),
-        stock_out_markers=("currently unavailable", "out of stock"),
-        seller_selectors=("#merchant-info", "#sellerProfileTriggerId", "[data-seller]"),
-        cart_button_selectors=("#add-to-cart-button", "#buy-now-button"),
+        price_selectors=(
+            "#corePriceDisplay_desktop_feature_div .priceToPay .a-offscreen",
+            "#corePriceDisplay_desktop_feature_div .priceToPay",
+            "#corePrice_feature_div .a-offscreen",
+            "#priceblock_ourprice",
+            "[data-price]",
+        ),
+        stock_out_markers=("currently unavailable", "temporarily out of stock"),
+        seller_selectors=("#sellerProfileTriggerId", "#merchant-info", "[data-seller]"),
+        cart_button_selectors=("#add-to-cart-button", "#buy-now-button", "[data-cart-btn]"),
     ),
     "flipkart": RetailerAdapterSpec(
         retailer="flipkart",
@@ -208,7 +214,7 @@ def extract_tier_a_structured(html: str, url: str, fetched_at: datetime | None =
         if not txt:
             continue
         try:
-            data = json.loads(txt)
+            data, _ = json.JSONDecoder(strict=False).raw_decode(txt.lstrip())
         except ValueError:
             continue
         items = data if isinstance(data, list) else ([data] + (data.get("@graph") or [] if isinstance(data, dict) else []))
@@ -312,8 +318,19 @@ def extract_tier_b_adapter(html: str, url: str, fetched_at: datetime | None = No
     btn_present = any(tree.css_first(sel) is not None for sel in adapter.cart_button_selectors) or bool(
         re.search(r"add to cart|buy now|add to bag", html, re.I)
     )
-    low_html = html.lower()
-    is_oos = any(marker in low_html for marker in adapter.stock_out_markers)
+    # Strip <script>/<style>/<noscript> before checking stock_out_markers so JS bundle literals never false-trigger OOS
+    vis_tree = HTMLParser(html)
+    for tag in vis_tree.css("script, style, noscript"):
+        tag.decompose()
+    vis_text = (vis_tree.body.text(separator=" ", strip=True) if vis_tree.body else vis_tree.text(separator=" ", strip=True)).lower()
+    avail_node = tree.css_first("#availability")
+    avail_txt = avail_node.text(separator=" ", strip=True).lower() if avail_node else ""
+    if "in stock" in avail_txt and "unavailable" not in avail_txt:
+        is_oos = False
+    elif avail_txt:
+        is_oos = any(marker in avail_txt for marker in adapter.stock_out_markers)
+    else:
+        is_oos = (not btn_present) and any(marker in vis_text for marker in adapter.stock_out_markers)
 
     title_vf = (
         VerifiedField(value=title_val, source_url=url, fetched_at=now, method=method, verified=True)

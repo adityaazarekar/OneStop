@@ -765,6 +765,10 @@ async def analyze_client_payload(
     session: AsyncSession = Depends(get_db),
 ):
     """Primary ₹0 endpoint — Extension/App posts DOM-extracted payload."""
+    from app.fetch.oracle import run_background_oracle_check
+
+    if req.payload.url and req.payload.listed_price and req.payload.listed_price > 0:
+        asyncio.create_task(run_background_oracle_check(req.payload.url, req.payload.listed_price))
     return await _run_analysis_pipeline(
         req.payload,
         session,

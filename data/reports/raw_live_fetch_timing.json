@@ -1,0 +1,332 @@
+[
+  {
+    "url": "https://www.amazon.in/Apple-iPhone-15-128-GB/dp/B0CHX1W1XY",
+    "store": "amazon_in",
+    "local": {
+      "ok": true,
+      "status": 200,
+      "blocked": false,
+      "error": null,
+      "ms": 1683.6,
+      "snap": "backend\\tests\\fixtures\\live_snapshots\\amazon_in\\ef819343f5314fb5__local__2026-11-30.html"
+    },
+    "alterlab": {
+      "ok": false,
+      "status": 202,
+      "tier": null,
+      "credits": 0,
+      "blocked": false,
+      "error": "http_202",
+      "ms": 1300.6,
+      "snap": null
+    }
+  },
+  {
+    "url": "https://www.amazon.in/Samsung-Galaxy-Smartphone-Black-Storage/dp/B0CS69QQTG",
+    "store": "amazon_in",
+    "local": {
+      "ok": true,
+      "status": 200,
+      "blocked": false,
+      "error": null,
+      "ms": 1948.9,
+      "snap": "backend\\tests\\fixtures\\live_snapshots\\amazon_in\\d2cf1c52b5216aa6__local__2026-11-30.html"
+    },
+    "alterlab": {
+      "ok": false,
+      "status": 202,
+      "tier": null,
+      "credits": 0,
+      "blocked": false,
+      "error": "http_202",
+      "ms": 503.3,
+      "snap": null
+    }
+  },
+  {
+    "url": "https://www.amazon.in/dp/B0FQF5DG3P",
+    "store": "amazon_in",
+    "local": {
+      "ok": true,
+      "status": 200,
+      "blocked": false,
+      "error": null,
+      "ms": 1750.1,
+      "snap": "backend\\tests\\fixtures\\live_snapshots\\amazon_in\\b8334d64afbe04c9__local__2026-11-30.html"
+    },
+    "alterlab": {
+      "ok": false,
+      "status": 202,
+      "tier": null,
+      "credits": 0,
+      "blocked": false,
+      "error": "http_202",
+      "ms": 395.1,
+      "snap": null
+    }
+  },
+  {
+    "url": "https://www.flipkart.com/apple-iphone-15-black-128-gb/p/itm3234701b0863a",
+    "store": "flipkart",
+    "local": {
+      "ok": true,
+      "status": 200,
+      "blocked": false,
+      "error": null,
+      "ms": 1319.9,
+      "snap": "backend\\tests\\fixtures\\live_snapshots\\flipkart\\57228fc62b7c74b2__local__2026-11-30.html"
+    },
+    "alterlab": {
+      "ok": false,
+      "status": 429,
+      "tier": null,
+      "credits": 0,
+      "blocked": false,
+      "error": "http_429",
+      "ms": 576.7,
+      "snap": null
+    }
+  },
+  {
+    "url": "https://www.flipkart.com/sony-wh-1000xm5-wireless-noise-cancellation-ai-reduction-bluetooth/p/itm7f07dcc8df256",
+    "store": "flipkart",
+    "local": {
+      "ok": true,
+      "status": 200,
+      "blocked": false,
+      "error": null,
+      "ms": 1099.3,
+      "snap": "backend\\tests\\fixtures\\live_snapshots\\flipkart\\9354213f16c7aefe__local__2026-11-30.html"
+    },
+    "alterlab": {
+      "ok": false,
+      "status": 429,
+      "tier": null,
+      "credits": 0,
+      "blocked": false,
+      "error": "http_429",
+      "ms": 609.3,
+      "snap": null
+    }
+  },
+  {
+    "url": "https://www.flipkart.com/samsung-galaxy-s24-5g-snapdragon-marble-gray-256-gb/p/itmc60e0c4fb63b7",
+    "store": "flipkart",
+    "local": {
+      "ok": true,
+      "status": 200,
+      "blocked": false,
+      "error": null,
+      "ms": 1031.3,
+      "snap": "backend\\tests\\fixtures\\live_snapshots\\flipkart\\db381bb84ee5b6d7__local__2026-11-30.html"
+    },
+    "alterlab": {
+      "ok": false,
+      "status": 429,
+      "tier": null,
+      "credits": 0,
+      "blocked": false,
+      "error": "http_429",
+      "ms": 259.5,
+      "snap": null
+    }
+  },
+  {
+    "url": "https://www.croma.com/apple-iphone-15-128gb-black-/p/300652",
+    "store": "croma",
+    "local": {
+      "ok": true,
+      "status": 200,
+      "blocked": false,
+      "error": null,
+      "ms": 235.3,
+      "snap": "backend\\tests\\fixtures\\live_snapshots\\croma\\6647f62bf7c582af__local__2026-11-30.html"
+    },
+    "alterlab": {
+      "ok": false,
+      "status": 429,
+      "tier": null,
+      "credits": 0,
+      "blocked": false,
+      "error": "http_429",
+      "ms": 413.5,
+      "snap": null
+    }
+  },
+  {
+    "url": "https://www.croma.com/samsung-galaxy-s24-5g-8gb-ram-256gb-onyx-black-/p/303849",
+    "store": "croma",
+    "local": {
+      "ok": true,
+      "status": 200,
+      "blocked": false,
+      "error": null,
+      "ms": 196.5,
+      "snap": "backend\\tests\\fixtures\\live_snapshots\\croma\\2929c5dbba6c5cb0__local__2026-11-30.html"
+    },
+    "alterlab": {
+      "ok": false,
+      "status": 429,
+      "tier": null,
+      "credits": 0,
+      "blocked": false,
+      "error": "http_429",
+      "ms": 450.2,
+      "snap": null
+    }
+  },
+  {
+    "url": "https://www.croma.com/apple-macbook-air-13-6-inch-m2-16gb-256gb-macos-sequoia-midnight-/p/311847",
+    "store": "croma",
+    "local": {
+      "ok": true,
+      "status": 200,
+      "blocked": false,
+      "error": null,
+      "ms": 173.9,
+      "snap": "backend\\tests\\fixtures\\live_snapshots\\croma\\5f3a4ecb949825e3__local__2026-11-30.html"
+    },
+    "alterlab": {
+      "ok": false,
+      "status": 429,
+      "tier": null,
+      "credits": 0,
+      "blocked": false,
+      "error": "http_429",
+      "ms": 258.1,
+      "snap": null
+    }
+  },
+  {
+    "url": "https://www.reliancedigital.in/product/apple-iphone-15-128gb-black-lmiqm4-7533780",
+    "store": "reliance_digital",
+    "local": {
+      "ok": true,
+      "status": 200,
+      "blocked": false,
+      "error": null,
+      "ms": 204.0,
+      "snap": "backend\\tests\\fixtures\\live_snapshots\\reliance_digital\\e5f2d05dc592805c__local__2026-11-30.html"
+    },
+    "alterlab": {
+      "ok": false,
+      "status": 429,
+      "tier": null,
+      "credits": 0,
+      "blocked": false,
+      "error": "http_429",
+      "ms": 553.9,
+      "snap": null
+    }
+  },
+  {
+    "url": "https://www.reliancedigital.in/product/sony-wh-1000xm5-bluetooth-headphone-with-30-hours-battery-life-black-l88xiz",
+    "store": "reliance_digital",
+    "local": {
+      "ok": true,
+      "status": 200,
+      "blocked": false,
+      "error": null,
+      "ms": 320.7,
+      "snap": "backend\\tests\\fixtures\\live_snapshots\\reliance_digital\\16af531a55bbdc39__local__2026-11-30.html"
+    },
+    "alterlab": {
+      "ok": false,
+      "status": 429,
+      "tier": null,
+      "credits": 0,
+      "blocked": false,
+      "error": "http_429",
+      "ms": 263.5,
+      "snap": null
+    }
+  },
+  {
+    "url": "https://www.vijaysales.com/p/P261217/261217/apple-iphone-15-128-gb-storage-black",
+    "store": "vijaysales",
+    "local": {
+      "ok": true,
+      "status": 200,
+      "blocked": false,
+      "error": null,
+      "ms": 3165.9,
+      "snap": "backend\\tests\\fixtures\\live_snapshots\\vijaysales\\fa6ce99d8e5e4e20__local__2026-11-30.html"
+    },
+    "alterlab": {
+      "ok": false,
+      "status": 429,
+      "tier": null,
+      "credits": 0,
+      "blocked": false,
+      "error": "http_429",
+      "ms": 462.5,
+      "snap": null
+    }
+  },
+  {
+    "url": "https://www.vijaysales.com/p/P206834/206834/sony-wh-1000xm5-wireless-industry-leading-noise-canceling-headphones-with-auto-noise-canceling-up-to-30-hours-battery-life-black",
+    "store": "vijaysales",
+    "local": {
+      "ok": true,
+      "status": 200,
+      "blocked": false,
+      "error": null,
+      "ms": 3196.4,
+      "snap": "backend\\tests\\fixtures\\live_snapshots\\vijaysales\\232e04f2aa177c7b__local__2026-11-30.html"
+    },
+    "alterlab": {
+      "ok": true,
+      "status": 200,
+      "tier": "2",
+      "credits": 300,
+      "blocked": false,
+      "error": null,
+      "ms": 13756.5,
+      "snap": "backend\\tests\\fixtures\\live_snapshots\\vijaysales\\232e04f2aa177c7b__alterlab__2026-11-30.html"
+    }
+  },
+  {
+    "url": "https://www.myntra.com/sports-shoes/nike/nike-revolution-7-mens-road-running-shoes/43102956/buy",
+    "store": "myntra",
+    "local": {
+      "ok": true,
+      "status": 200,
+      "blocked": false,
+      "error": null,
+      "ms": 293.4,
+      "snap": "backend\\tests\\fixtures\\live_snapshots\\myntra\\d126ef274d3c48b0__local__2026-11-30.html"
+    },
+    "alterlab": {
+      "ok": true,
+      "status": 200,
+      "tier": "2",
+      "credits": 300,
+      "blocked": false,
+      "error": null,
+      "ms": 10654.2,
+      "snap": "backend\\tests\\fixtures\\live_snapshots\\myntra\\d126ef274d3c48b0__alterlab__2026-11-30.html"
+    }
+  },
+  {
+    "url": "https://www.myntra.com/sports-shoes/puma/puma-skyrocket-lite-2-running-shoes/41856820/buy",
+    "store": "myntra",
+    "local": {
+      "ok": true,
+      "status": 200,
+      "blocked": false,
+      "error": null,
+      "ms": 313.2,
+      "snap": "backend\\tests\\fixtures\\live_snapshots\\myntra\\c04f92510e15bb07__local__2026-11-30.html"
+    },
+    "alterlab": {
+      "ok": false,
+      "status": 202,
+      "tier": null,
+      "credits": 0,
+      "blocked": false,
+      "error": "http_202",
+      "ms": 2824.5,
+      "snap": null
+    }
+  }
+]
