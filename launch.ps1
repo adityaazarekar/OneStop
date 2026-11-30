@@ -17,12 +17,12 @@ function Write-Step {
 
 function Write-Success {
     param([string]$Message)
-    Write-Host "[OneStop] ✔ $Message" -ForegroundColor Green
+    Write-Host "[OneStop] [OK] $Message" -ForegroundColor Green
 }
 
 function Write-WarnMsg {
     param([string]$Message)
-    Write-Host "[OneStop] ⚠ $Message" -ForegroundColor Yellow
+    Write-Host "[OneStop] [!] $Message" -ForegroundColor Yellow
 }
 
 # --- STOP MODE ---
@@ -75,10 +75,10 @@ if (-not $dockerOk) {
 if (-not $dockerOk) {
     Write-WarnMsg "Docker engine could not be contacted. Please verify Docker Desktop is running."
 } else {
-    Write-Success "Docker engine is ready."
-    Write-Step "Ensuring Docker containers (TimescaleDB, Redis, SearXNG) are up..."
+    Write-Success -Message "Docker engine is ready."
+    Write-Step -Message "Ensuring Docker containers TimescaleDB Redis SearXNG are up..."
     docker compose up -d db redis searxng
-    Write-Success "Docker containers running."
+    Write-Success -Message "Docker containers running."
 }
 
 # --- 3. DATABASE MIGRATIONS ---
@@ -143,4 +143,4 @@ Write-Host "  PostgreSQL Host Port: localhost:5433" -ForegroundColor White
 Write-Host "  Redis Host Port:      localhost:6379" -ForegroundColor White
 Write-Host "  Chrome Extension Dir: $Root\extension" -ForegroundColor Yellow
 Write-Host "==========================================================" -ForegroundColor Cyan
-Write-Host "Run '.\launch.ps1 -Stop' to stop background processes anytime." -ForegroundColor Gray
+Write-Host "Run .\launch.ps1 -Stop to stop background processes anytime." -ForegroundColor Gray
