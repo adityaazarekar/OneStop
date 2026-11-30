@@ -228,3 +228,23 @@ def run_full_eval_comparison(save_report: bool = True) -> dict[str, Any]:
     if save_report:
         REPORT_PATH.write_text(json.dumps(report, indent=2), encoding="utf-8")
     return report
+
+
+if __name__ == "__main__":
+    rep = run_full_eval_comparison(save_report=True)
+    old_m = rep["old_matcher"]
+    new_m = rep["new_comparator"]
+    print(
+        f"\n=== M3 GOLDEN EVAL: OLD MATCHER vs NEW COMPARATOR ({new_m['unique_products']} products, {new_m['total_pairs']} pairs) ===\n"
+        f"  Metric                  | Old Matcher | New Comparator | Floor\n"
+        f"  ------------------------+-------------+----------------+-------\n"
+        f"  Exact-Bucket Precision  | {old_m['exact_precision']:<11.4f} | {new_m['exact_precision']:<14.4f} | >= 0.99\n"
+        f"  Exact-Bucket Recall     | {old_m['exact_recall']:<11.4f} | {new_m['exact_recall']:<14.4f} | >= 0.80\n"
+        f"  False Exact Count (P0)  | {old_m['exact_fp']:<11d} | {new_m['exact_fp']:<14d} | == 0\n"
+        f"  Hallucinated Span Rate  | N/A         | {new_m['hallucinated_span_rate']:<14.4f} | == 0.0\n"
+        f"  Stage-1 p95 Latency (ms)| N/A         | {new_m['p95_stage1_latency_ms']:<14.4f} | < 500ms"
+    )
+    print("\nSlice Performance (New Comparator):")
+    for s_name, s_data in new_m["slices"].items():
+        print(f"  {s_name:<25} total: {s_data['total']:<3} accuracy: {s_data['bucket_accuracy']:<6.4f} false_exacts: {s_data['false_exact_count']}")
+
