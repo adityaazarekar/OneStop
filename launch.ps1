@@ -1,4 +1,4 @@
-﻿# OneStop One-Click Automated Launcher
+# OneStop One-Click Automated Launcher
 # Starts Docker services, checks migrations, launches FastAPI backend & Next.js frontend.
 [CmdletBinding()]
 param(

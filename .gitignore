@@ -62,3 +62,5 @@ Thumbs.db
 
 # Project-local toolchain (pip cache, browsers, temp)
 .toolchain/
+
+data/oracle_disagreements/
