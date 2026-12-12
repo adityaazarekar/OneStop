@@ -175,7 +175,10 @@ async def test_rate_guard_redis_rate_limit_and_circuit_breaker():
         await rate_guard.acquire_domain_rate_limit(
             "example.com", interval_seconds=2.0, redis_client=fake_redis
         )
-        fake_redis.set.assert_called_once_with("rate_limit:example.com", "1", px=2000, nx=True)
+        fake_redis.set.assert_called_once()
+        args, kwargs = fake_redis.set.call_args
+        assert args == ("rate_limit:example.com", "1") and kwargs["nx"] is True
+        assert 2000 <= kwargs["px"] <= 2800  # 2 s interval with up to 40% jitter
 
         await rate_guard.trip_circuit_breaker(
             "example.com", reason="HTTP 503", ttl_seconds=1800, redis_client=fake_redis
