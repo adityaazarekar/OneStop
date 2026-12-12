@@ -13,6 +13,8 @@ import uuid
 from datetime import date, datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
+from fastapi.exceptions import RequestValidationError
+from pydantic import ValidationError as PydanticValidationError
 from fastapi.responses import StreamingResponse
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -1464,7 +1466,10 @@ async def stage1_exact_variant_matching(
     )
 
     t0 = time.perf_counter()
-    parsed_req = Stage1MatchingRequest.model_validate(req)
+    try:
+        parsed_req = Stage1MatchingRequest.model_validate(req)
+    except PydanticValidationError as exc:
+        raise RequestValidationError(exc.errors(include_url=False)) from exc
     src_payload = parsed_req.payload
     src_spec = build_variant_spec(src_payload)
 
@@ -1562,7 +1567,10 @@ async def submit_wrong_variant_feedback(
     from app.models.matching import ReviewQueueItem
     from app.schemas.extraction import VariantFeedbackRequest, VariantFeedbackResponse
 
-    parsed = VariantFeedbackRequest.model_validate(req)
+    try:
+        parsed = VariantFeedbackRequest.model_validate(req)
+    except PydanticValidationError as exc:
+        raise RequestValidationError(exc.errors(include_url=False)) from exc
     trace_uuid: uuid.UUID | None = None
     if parsed.decision_trace_id:
         try:

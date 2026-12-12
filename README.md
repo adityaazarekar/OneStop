@@ -114,7 +114,7 @@ Reads URLs from `scripts/smoke_urls.txt` (5 Amazon.in + 5 Flipkart URLs), posts 
 | `SCRAPER_MODE` | `live` | `live`, `mock` (serves offline fixtures), or `extension_only` |
 | `SCRAPER_PROXY_URL` | `""` | Optional HTTP/HTTPS proxy URL injected into `curl_cffi` and Playwright |
 | `OPENROUTER_API_KEY` | `""` | Optional OpenRouter key for LLM calls (4s timeout + deterministic fallback) |
-| `OPENROUTER_MODEL` | `google/gemini-2.5-flash` | OpenRouter model identifier |
+| `OPENROUTER_MODEL` | `google/gemini-3.5-flash-lite` | OpenRouter model identifier |
 | `SEARXNG_URL` | `http://localhost:8080` | SearXNG base URL (`http://searxng:8080` inside Compose) |
 | `SERPER_API_KEY` | `""` | Optional Serper API fallback key |
 | `DEFAULT_PINCODE` | `411001` | Delivery pincode sent via Amazon session cookies |

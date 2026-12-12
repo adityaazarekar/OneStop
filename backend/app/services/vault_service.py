@@ -29,11 +29,14 @@ async def process_invoice(
     import pdfplumber
 
     text_parts: list[str] = []
-    with pdfplumber.open(io.BytesIO(file_bytes)) as pdf:
-        for page in pdf.pages:
-            page_text = page.extract_text()
-            if page_text:
-                text_parts.append(page_text)
+    try:
+        with pdfplumber.open(io.BytesIO(file_bytes)) as pdf:
+            for page in pdf.pages:
+                page_text = page.extract_text()
+                if page_text:
+                    text_parts.append(page_text)
+    except Exception as exc:  # pdfminer raises PDFSyntaxError & friends on malformed files
+        raise ValueError(f"Invalid or corrupt PDF file: {exc}") from exc
 
     if not text_parts:
         raise ValueError("Could not extract text from PDF. The file may be image-based.")

@@ -97,7 +97,7 @@ async def publish_sse_event(
 async def stream_job_events(
     job_id: str,
     *,
-    timeout_seconds: float = 35.0,
+    timeout_seconds: float = 60.0,
 ) -> AsyncIterator[str]:
     """
     Yield Server-Sent Events (`event: <type>\\ndata: <json>\\n\\n`) for `job_id`.
@@ -153,6 +153,15 @@ async def stream_job_events(
             subs.remove(q)
 
 
+def _progress_publisher(job_id: str, redis_client):
+    """Forward per-store progress (which store is being checked, and how it ended) as SSE `progress` events."""
+
+    async def _publish(stage: str, data: dict[str, Any]) -> None:
+        await publish_sse_event(job_id, "progress", {"stage": stage, **data}, redis_client=redis_client)
+
+    return _publish
+
+
 async def run_universal_store_discovery(
     ctx: dict[str, Any],
     job_id: str,
@@ -183,6 +192,7 @@ async def run_universal_store_discovery(
         payload,
         max_stores=25,
         on_quote_callback=_on_store,
+        progress_callback=_progress_publisher(job_id, r),
         redis_client=r,
     )
     return [q.model_dump() for q in res.quotes]
@@ -219,6 +229,7 @@ async def run_quick_commerce_compare(
         payload,
         pincode=pin,
         on_quote_callback=_on_qc,
+        progress_callback=_progress_publisher(job_id, r),
         redis_client=r,
     )
     return [q.model_dump() for q in quotes]

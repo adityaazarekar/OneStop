@@ -354,6 +354,7 @@ async def discover_quick_commerce_quotes(
     pincode: str | None = None,
     on_quote_callback=None,
     redis_client: aioredis.Redis | None = None,
+    progress_callback=None,
 ) -> list[QuickCommerceQuote]:
     """
     Discover & verify live Quick-Commerce listings across Blinkit, Zepto, Swiggy Instamart,
@@ -411,7 +412,24 @@ async def discover_quick_commerce_quotes(
 
     quotes: list[QuickCommerceQuote] = []
 
+    async def _report(pkey: str, status: str, price: float | None = None) -> None:
+        if progress_callback:
+            label = QUICK_COMMERCE_PLATFORMS.get(pkey, {}).get("display_name") or pkey.replace("_", " ").title()
+            await progress_callback(
+                "qc_checking" if status == "checking" else "qc_done",
+                {"domain": pkey, "label": label, "status": status, "price": price},
+            )
+
     async def _probe_qc(pkey: str, hit: dict[str, Any]) -> QuickCommerceQuote | None:
+        await _report(pkey, "checking")
+        quote = None
+        try:
+            quote = await _fetch_qc(pkey, hit)
+            return quote
+        finally:
+            await _report(pkey, "found" if quote else "not_available", quote.selling_price if quote else None)
+
+    async def _fetch_qc(pkey: str, hit: dict[str, Any]) -> QuickCommerceQuote | None:
         u = hit.get("url", "")
         extracted, _ = await extract_from_url(
             u,

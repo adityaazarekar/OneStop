@@ -33,6 +33,7 @@ from pydantic import BaseModel, Field
 
 from app.config import settings
 from app.schemas.extraction import ClientPayload, CompetitorQuote, LiveOfferRaw
+from app.services.product_identity import extract_model_codes
 from app.services.product_matcher import (
     extract_clean_brand,
     extract_variant_specs_from_title,
@@ -70,6 +71,7 @@ BLOCKED_NON_RETAILER_DOMAINS = (
     "buyhatke.com",
     "compare.buyhatke.com",
     "keepa.com",
+    "inrdeals.com",
     "camelcamelcamel.com",
     "mysmartprice.com",
     "91mobiles.com",
@@ -290,6 +292,32 @@ def _extract_sku_from_url(url: str) -> str:
     path = (urlparse(url).path or "").strip("/").split("/")[-1]
     cleaned = re.sub(r"[^a-zA-Z0-9_-]", "", path)[:48]
     return cleaned or "SKU-WEB"
+
+
+_JSONLD_BLOCK_RE = re.compile(r"<script[^>]*application/ld\+json[^>]*>(.*?)</script>", re.S | re.I)
+
+
+def _lenient_jsonld(html: str) -> list[dict]:
+    """Decode each JSON-LD block on its own, keeping the first object even if trailing junk follows."""
+    decoder = json.JSONDecoder(strict=False)
+    items: list[dict] = []
+    for block in _JSONLD_BLOCK_RE.findall(html or ""):
+        try:
+            data, _ = decoder.raw_decode(block.strip())
+        except ValueError:
+            continue
+        items.extend(data if isinstance(data, list) else [data])
+    return items
+
+
+def _page_model_codes(title: str, products: list[dict]) -> list[str]:
+    """Model codes the page states about its main product (title, mpn/model, start of description)."""
+    texts = [title or ""]
+    for prod in products[:1]:
+        texts += [str(prod.get(k) or "") for k in ("name", "mpn", "model", "sku")]
+        texts.append(str(prod.get("description") or "")[:600])
+    text = re.sub(r"<[^>]+>|[\(\)\[\]]", " ", " ".join(texts))
+    return sorted(extract_model_codes(text))
 
 
 def _flatten_jsonld_products(items: list[dict]) -> list[dict]:
@@ -515,7 +543,8 @@ def parse_html_to_payload(
         )
     except Exception as exc:
         logger.debug("extruct parse error for %s: %s", final_url, exc)
-        meta = {}
+        # One malformed JSON-LD block (stray brace on Croma) makes extruct drop everything.
+        meta = {"json-ld": _lenient_jsonld(html)}
 
     if require_transactional_signals and not has_transactional_checkout_signals(html, meta):
         logger.info("Rejected non-transactional page (no buy CTA or Offer+stock): %s", final_url)
@@ -656,6 +685,11 @@ def parse_html_to_payload(
     if not title:
         return None
 
+    specs = {**extract_variant_specs_from_title(title), "extraction_tier": extraction_tier}
+    model_codes = _page_model_codes(title, products)
+    if model_codes:
+        specs["model_codes"] = model_codes
+
     return ClientPayload(
         retailer=retailer,
         url=final_url,
@@ -672,7 +706,7 @@ def parse_html_to_payload(
         raw_live_offers=live_offers,
         delivery_fee=delivery_fee,
         handling_fee=handling_fee,
-        variant_specs={**extract_variant_specs_from_title(title), "extraction_tier": extraction_tier},
+        variant_specs=specs,
         source="server",
     )
 

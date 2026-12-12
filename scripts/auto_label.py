@@ -2,7 +2,7 @@
 M7 Two-Family Consensus Auto-Labeler (`scripts/auto_label.py`).
 
 Enforces M7 Specification:
-- TWO different-family model labelers (`MODEL_FAMILY_A = "google/gemini-2.5-flash"` structural/symbolic judge;
+- TWO different-family model labelers (`MODEL_FAMILY_A = "google/gemini-3.5-flash-lite"` structural/symbolic judge;
   `MODEL_FAMILY_B = "meta-llama/llama-3.3-70b-instruct"` lexical-attribute judge) label each pair independently
   with the exact same schema.
 - Keeps pairs where BOTH agree as consensus training labels (`consensus_labels.jsonl`, >= 3,000 pairs).
@@ -65,7 +65,7 @@ class IndependentModelLabel(BaseModel):
 
 def _family_a_labeler(src: VariantSpec, cand: VariantSpec, cost_per_call: float = 0.0) -> IndependentModelLabel:
     """
-    Family A Labeler (`google/gemini-2.5-flash` structural-symbolic schema judge).
+    Family A Labeler (`google/gemini-3.5-flash-lite` structural-symbolic schema judge).
     Evaluates structured attribute schema + GTIN collision rules.
     """
     dec = decide(src, cand)
