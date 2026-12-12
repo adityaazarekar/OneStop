@@ -34,6 +34,7 @@ class Settings(BaseSettings):
     flipkart_affiliate_enabled: bool = False
     flipkart_affiliate_daily_cap: int = 500
     shadow_mode: bool = False
+    respect_robots_txt: bool = True
     llm_api_key: str = ""
     alterlab_api_key: str = ""
     alterlab_enabled: bool = False

@@ -9,6 +9,29 @@ from decimal import Decimal, InvalidOperation
 from urllib.parse import urlparse
 
 
+# Interstitial / challenge pages served with HTTP 200 by common WAFs. Real pages never contain these.
+# (Cloudflare injects /cdn-cgi/challenge-platform/ scripts into normal pages, so that path is NOT a marker.)
+WAF_CHALLENGE_MARKERS = (
+    "<title>just a moment...</title>",
+    "cf_chl_opt",
+    "attention required! | cloudflare",
+    "px-captcha",
+    "_incapsula_resource",
+    "captcha-delivery.com",  # DataDome
+    "pardon our interruption",  # Imperva / Distil
+    "/_sec/cp_challenge",  # Akamai
+    "request unsuccessful. incapsula",
+)
+
+
+def looks_like_challenge_page(html: str | None, scan_chars: int = 30_000) -> bool:
+    """True when the start of the page is a WAF challenge, captcha or interstitial."""
+    if not html:
+        return False
+    head = html[:scan_chars].lower()
+    return any(m in head for m in WAF_CHALLENGE_MARKERS)
+
+
 def registrable_host(url: str) -> str:
     host = (urlparse(url).hostname or "").lower()
     return host[4:] if host.startswith("www.") else host

@@ -21,10 +21,14 @@ from curl_cffi.requests import AsyncSession
 
 from app.config import settings
 from app.schemas.extraction import ClientPayload, ScraperResult, SearchHit
+from app.fetch.guards import looks_like_challenge_page
+from app.fetch.robots import ensure_allowed
 from app.services.rate_guard import (
     acquire_domain_rate_limit,
+    breaker_ttl_seconds,
     extract_domain,
     is_circuit_open,
+    parse_retry_after,
     trip_circuit_breaker,
 )
 
@@ -45,6 +49,8 @@ _FIXTURES_DIR = Path(__file__).resolve().parent.parent.parent / "tests" / "fixtu
 def is_block_page(html: str | None, retailer: str = "", url: str = "") -> bool:
     """Detect Amazon/retailer soft-block or CAPTCHA pages even when HTTP status is 200."""
     if not html:
+        return True
+    if looks_like_challenge_page(html):
         return True
     byte_len = len(html.encode("utf-8", errors="ignore"))
     if byte_len < 20_000:
@@ -70,9 +76,10 @@ class ScraperError(Exception):
 class ScraperBlockedError(ScraperError):
     """Raised when the site returns a captcha, 403, or 503."""
 
-    def __init__(self, url: str, status: int = 0):
+    def __init__(self, url: str, status: int = 0, retry_after: float | None = None):
         self.url = url
         self.status = status
+        self.retry_after = retry_after
         super().__init__(
             f"Live fetch blocked (HTTP {status}) for {url}. "
             "Use the Chrome Extension or Android App to extract from your residential IP."
@@ -379,6 +386,7 @@ class BaseScraper(ABC):
         cb_open, cb_reason = await is_circuit_open(domain)
         if cb_open:
             raise ScraperBlockedError(url, 429)
+        await ensure_allowed(url)  # robots.txt; raises RobotsDisallowedError
 
         # 2. curl_cffi with up to 3 attempts rotating impersonation profiles on soft/hard blocks
         html: str | None = None
@@ -406,6 +414,12 @@ class BaseScraper(ABC):
                 html = candidate
                 break
             except ScraperBlockedError as exc:
+                if exc.status in (429, 503):
+                    # Rate limited: rotating fingerprints or launching a browser only makes it worse.
+                    await trip_circuit_breaker(
+                        domain, f"HTTP {exc.status}", ttl_seconds=breaker_ttl_seconds(exc.status, exc.retry_after)
+                    )
+                    raise
                 logger.warning("curl_cffi blocked for %s (profile=%s, status=%s)", url, profile, exc.status)
                 await self._discard_pooled_session()
                 last_err = exc
@@ -449,7 +463,7 @@ class BaseScraper(ABC):
             session = await self._get_or_create_session(impersonate, force_new=force_fresh_session)
             resp = await session.get(url, headers=headers, timeout=20)
             if resp.status_code in (403, 429, 503):
-                raise ScraperBlockedError(url, resp.status_code)
+                raise ScraperBlockedError(url, resp.status_code, parse_retry_after(resp.headers.get("retry-after")))
             if resp.status_code >= 400:
                 raise ScraperNetworkError(
                     f"HTTP {resp.status_code} for {url}"

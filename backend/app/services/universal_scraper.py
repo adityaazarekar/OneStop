@@ -45,7 +45,10 @@ from app.services.rate_guard import (
     RateLimitOrBlockedError,
     extract_domain,
     guarded_domain_call,
+    parse_retry_after,
 )
+from app.fetch.guards import looks_like_challenge_page
+from app.fetch.robots import RobotsDisallowedError
 
 logger = logging.getLogger(__name__)
 
@@ -286,6 +289,8 @@ def _looks_like_bot_block(html: str, status_code: int | None = None) -> bool:
     if status_code in (403, 429, 503):
         return True
     if not html or len(html) < 500:
+        return True
+    if looks_like_challenge_page(html):
         return True
     low = html[:8000].lower()
     return any(m in low for m in BOT_WALL_MARKERS)
@@ -1116,8 +1121,9 @@ async def _tier3_llm_buybox_rescue(
     )
 
 
-def _tier1_fetch_sync(url: str, timeout: float = 12.0) -> tuple[int, str, str]:
-    """Tier 1: Fast HTTP/3 + browser TLS impersonation via Scrapling Fetcher."""
+def _tier1_fetch_sync(url: str, timeout: float = 12.0) -> tuple[int, str, str, str | None]:
+    """Tier 1: Fast HTTP/3 + browser TLS impersonation via Scrapling Fetcher.
+    Returns (status, final_url, html, Retry-After header or None)."""
     try:
         from scrapling.fetchers import Fetcher
 
@@ -1130,7 +1136,9 @@ def _tier1_fetch_sync(url: str, timeout: float = 12.0) -> tuple[int, str, str]:
         status = int(getattr(resp, "status", 200) or 200)
         final_url = str(getattr(resp, "url", url) or url)
         body = getattr(resp, "html_content", None) or getattr(resp, "text", None) or str(resp.body.decode("utf-8", "ignore") if hasattr(resp, "body") and isinstance(resp.body, (bytes, bytearray)) else "")
-        return status, final_url, body
+        headers = getattr(resp, "headers", None) or {}
+        retry_after = next((str(v) for k, v in dict(headers).items() if str(k).lower() == "retry-after"), None)
+        return status, final_url, body, retry_after
     except Exception as exc:
         logger.debug("Scrapling Fetcher error for %s (%s) — trying httpx fallback", url, exc)
         import httpx
@@ -1144,7 +1152,7 @@ def _tier1_fetch_sync(url: str, timeout: float = 12.0) -> tuple[int, str, str]:
             },
         ) as client:
             r = client.get(url)
-            return r.status_code, str(r.url), r.text
+            return r.status_code, str(r.url), r.text, r.headers.get("retry-after")
 
 
 async def _tier2_stealthy_fetch(url: str, timeout_ms: int = 18000) -> tuple[int, str, str]:
@@ -1244,9 +1252,12 @@ async def extract_from_url(
     # ── Tier 1: Fast HTTP/3 + TLS impersonation ──
     try:
         async def _do_tier1() -> tuple[int, str, str]:
-            status, final_url, html = await asyncio.to_thread(_tier1_fetch_sync, url, 12.0)
-            if status in (403, 429):
-                raise RateLimitOrBlockedError(domain, status_code=status, reason=f"HTTP {status}")
+            status, final_url, html, retry_after = await asyncio.to_thread(_tier1_fetch_sync, url, 12.0)
+            if status in (403, 429, 503):
+                raise RateLimitOrBlockedError(
+                    domain, status_code=status, reason=f"HTTP {status}", retry_after=parse_retry_after(retry_after)
+                )
+            # A challenge page here falls through to Tier 2 (a real browser may pass it); Tier 2 trips the breaker
             return status, final_url, html
 
         status, final_url, html = await guarded_domain_call(
@@ -1278,6 +1289,8 @@ async def extract_from_url(
         return None, f"circuit_open:{exc.reason}"
     except RateLimitOrBlockedError as exc:
         return None, f"blocked:{exc.status_code}"
+    except RobotsDisallowedError:
+        return None, "robots_disallowed"
     except Exception as exc:
         logger.debug("Tier 1 failed for %s: %s", url, exc)
 
@@ -1286,8 +1299,10 @@ async def extract_from_url(
         try:
             async def _do_tier2() -> tuple[int, str, str]:
                 status2, final_url2, html2 = await _tier2_stealthy_fetch(url, timeout_ms=18000)
-                if status2 in (403, 429):
+                if status2 in (403, 429, 503):
                     raise RateLimitOrBlockedError(domain, status_code=status2, reason=f"Tier2 HTTP {status2}")
+                if looks_like_challenge_page(html2):
+                    raise RateLimitOrBlockedError(domain, status_code=status2, reason="Tier2 challenge page")
                 return status2, final_url2, html2
 
             status2, final_url2, html2 = await guarded_domain_call(
