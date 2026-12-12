@@ -72,6 +72,7 @@ BLOCKED_NON_RETAILER_DOMAINS = (
     "compare.buyhatke.com",
     "keepa.com",
     "inrdeals.com",
+    "pakkaprice.com",
     "camelcamelcamel.com",
     "mysmartprice.com",
     "91mobiles.com",
@@ -125,6 +126,7 @@ BLOCKED_NON_RETAILER_DOMAINS = (
 
 BLOCKED_DOMAIN_KEYWORDS = (
     "pricehistory",
+    "pakkaprice",
     "pricebefore",
     "pricetracker",
     "buyhatke",

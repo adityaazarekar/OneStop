@@ -655,6 +655,30 @@ def _format_diff_badge(attr_key: str, cand_val: str) -> str:
     return f"{v_clean.title()} {k_clean.replace('_', ' ').title()}"
 
 
+# Words that, right after the model number, name a sibling model ("11 Pro XL", "PIC 20 Neo")
+_TIER_AFTER_NUMBER = r"(?:\.0)?\b[\s\-]*((?:(?:pro|max|xl|plus|mini|lite|ultra|neo|wiz|fe|fold)\b[\s\-]*)*)"
+
+
+def sibling_model_tier(target_title: str, candidate_title: str) -> str | None:
+    """
+    For the same model number, return how the candidate's tier differs ("Pro XL", "Neo", "Standard"),
+    or None when the tiers agree or the two titles do not share a model number.
+    """
+    anchor = re.search(r"\b([a-z]?\d{1,4})\b(?!\s*(?:gb|tb|w|watts?|ml|l|kg|g|mm|cm|inch)\b)", target_title.lower())
+    if not anchor:
+        return None
+    pattern = rf"\b{anchor.group(1)}{_TIER_AFTER_NUMBER}"
+    t_hit = re.search(pattern, target_title.lower())
+    c_hit = re.search(pattern, candidate_title.lower())
+    if not t_hit or not c_hit:
+        return None
+    t_tier = " ".join(re.findall(r"[a-z]+", t_hit.group(1)))
+    c_tier = " ".join(re.findall(r"[a-z]+", c_hit.group(1)))
+    if t_tier == c_tier:
+        return None
+    return c_tier.upper() if c_tier in ("xl", "fe") else (c_tier.title().replace("Xl", "XL") or "Standard")
+
+
 def compare_product_identities(
     target: CanonicalProductIdentity,
     candidate: CanonicalProductIdentity,
@@ -696,6 +720,19 @@ def compare_product_identities(
                 match_score=0.0,
                 reject_reason=f"Brand mismatch ({target.brand} vs {candidate.brand})",
             )
+
+    # Sibling models of the same line are offered as labelled variants, never as the same product
+    tier = sibling_model_tier(t_title, c_title)
+    if tier and not (
+        target.product_type.startswith("accessory_or_part:")
+        or candidate.product_type.startswith("accessory_or_part:")
+    ):
+        return StoreBucketDecision(
+            accepted=True,
+            bucket="variant_mismatch",
+            match_score=60.0,
+            variant_diff_badges=[f"{tier} model"],
+        )
 
     # 2. Product Type / Object Class check (universally rejects accessories/parts/unrelated items)
     if not (

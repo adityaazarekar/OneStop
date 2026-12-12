@@ -92,7 +92,7 @@ function StoreChip({ store }: { store: StoreProgress }) {
         <Minus strokeWidth={2} className="h-3 w-3" />
       )}
       <span className="font-medium">{store.quick ? `${store.label} 10-min` : store.label}</span>
-      {found && store.price ? (
+      {(found || store.status === "different_variant") && store.price ? (
         <span className="font-mono tabular-nums">{formatINR(store.price)}</span>
       ) : !active && !waiting ? (
         <span>· {STATUS_TEXT[store.status]}</span>
@@ -128,7 +128,7 @@ export function CompareProgress({
 
   const checking = stores.filter((s) => s.status === "checking");
   const settled = stores.filter((s) => s.status !== "queued" && s.status !== "checking");
-  const priced = stores.filter((s) => s.status === "found");
+  const priced = stores.filter((s) => s.status === "found" || s.status === "different_variant");
   const percent = stores.length ? Math.round((settled.length / stores.length) * 100) : 0;
 
   const headline =

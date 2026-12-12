@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, use, useCallback, useRef } from "react";
+import { useEffect, useState, use, useCallback, useRef, Fragment } from "react";
 import Link from "next/link";
 import {
   AlertCircle,
@@ -462,6 +462,10 @@ export default function ProductDecisionPage({ params }: PageProps) {
       })),
   ];
 
+  // A different colour is the same product for price purposes; size, storage, power, model tier or condition is not
+  const sameButForColour = (badges: string[]) =>
+    badges.every((b) => !/\d|model|tier|condition|refurb|renewed|used|pack|combo|edition/i.test(b));
+
   type UnifiedRow = {
     key: string;
     store: string;
@@ -473,12 +477,15 @@ export default function ProductDecisionPage({ params }: PageProps) {
     isBest: boolean;
     isQuick: boolean;
     url: string;
+    variant: string;
+    otherVersion: boolean;
     etaRank: number;
   };
 
   const unifiedRows: UnifiedRow[] = [
     ...allStores
-      .filter((s) => s.store_bucket !== "variant_mismatch")
+      // A mismatch with nothing to name it means the price looked wrong, so it stays hidden
+      .filter((s) => s.store_bucket !== "variant_mismatch" || !!s.variant_diff_badges?.length)
       .map((s) => {
         const price = s.best_user_card_net_price ?? s.effective_price ?? s.listed_price;
         const eta = s.eta_label || (s.in_stock === false ? "Out of stock" : "2–4 days");
@@ -496,6 +503,8 @@ export default function ProductDecisionPage({ params }: PageProps) {
           isBest: false,
           isQuick: false,
           url: s.url,
+          variant: s.store_bucket === "variant_mismatch" ? (s.variant_diff_badges || []).join(", ") : "",
+          otherVersion: s.store_bucket === "variant_mismatch" && !sameButForColour(s.variant_diff_badges || []),
           etaRank,
         };
       }),
@@ -510,19 +519,23 @@ export default function ProductDecisionPage({ params }: PageProps) {
       isBest: false,
       isQuick: true,
       url: qc.url,
+      variant: "",
+      otherVersion: false,
       etaRank: qc.in_stock ? 0 : 9999,
     })),
   ].sort((a, b) => {
+    if (a.otherVersion !== b.otherVersion) return a.otherVersion ? 1 : -1;
     if (a.inStock !== b.inStock) return a.inStock ? -1 : 1;
     if (storeSortMode === "fastest" && a.etaRank !== b.etaRank) return a.etaRank - b.etaRank;
     return a.price - b.price;
   });
 
-  if (unifiedRows.length > 0 && unifiedRows[0].inStock) {
+  if (unifiedRows.length > 0 && unifiedRows[0].inStock && !unifiedRows[0].otherVersion) {
     unifiedRows[0].isBest = true;
   }
 
-  const cheapest = unifiedRows.find((r) => r.inStock);
+  const cheapest = unifiedRows.find((r) => r.inStock && !r.otherVersion);
+  const firstOtherVersion = unifiedRows.find((r) => r.otherVersion)?.key;
 
   // ── Chart Data ──
   const chartPoints = (history?.observations || []).map((pt, idx) => ({
@@ -735,8 +748,16 @@ export default function ProductDecisionPage({ params }: PageProps) {
                   {unifiedRows.map((row) => {
                     const trust = trustTone(row.trustScore);
                     return (
+                      <Fragment key={row.key}>
+                      {row.key === firstOtherVersion && (
+                        <tr className="animate-fade-in-up">
+                          <td colSpan={5} className="px-4 pt-6 pb-2 text-[13px] font-semibold text-text">
+                            Other versions
+                            <span className="ml-2 font-normal text-muted">not counted for best price</span>
+                          </td>
+                        </tr>
+                      )}
                       <tr
-                        key={row.key}
                         className={`animate-fade-in-up transition-colors duration-500 ${
                           row.isBest ? "bg-accent-subtle/40" : "hover:bg-surface-2/40"
                         }`}
@@ -746,6 +767,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
                             <span className="font-medium text-text">{row.store}</span>
                             {row.isBest && <Badge tone="accent">Best</Badge>}
                             {row.isQuick && <Badge tone="neutral">10-min</Badge>}
+                            {row.variant && <Badge tone="neutral">{row.variant}</Badge>}
                           </div>
                           <div className="text-[12px] text-muted">{row.subtext}</div>
                         </Td>
@@ -780,6 +802,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
                           )}
                         </Td>
                       </tr>
+                      </Fragment>
                     );
                   })}
 
@@ -792,8 +815,14 @@ export default function ProductDecisionPage({ params }: PageProps) {
               {unifiedRows.map((row) => {
                 const trust = trustTone(row.trustScore);
                 return (
+                  <Fragment key={row.key}>
+                  {row.key === firstOtherVersion && (
+                    <p className="pt-5 pb-2 text-[13px] font-semibold text-text animate-fade-in-up">
+                      Other versions
+                      <span className="ml-2 font-normal text-muted">not counted for best price</span>
+                    </p>
+                  )}
                   <div
-                    key={row.key}
                     className={`py-3.5 space-y-2 animate-fade-in-up transition-colors duration-500 ${row.isBest ? "bg-accent-subtle/30 -mx-5 px-5" : ""}`}
                   >
                     <div className="flex items-start justify-between gap-3">
@@ -802,6 +831,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
                           <span className="text-[14px] font-medium text-text">{row.store}</span>
                           {row.isBest && <Badge tone="accent">Best</Badge>}
                           {row.isQuick && <Badge tone="neutral">10-min</Badge>}
+                          {row.variant && <Badge tone="neutral">{row.variant}</Badge>}
                         </div>
                         <div className="text-[12px] text-muted truncate">{row.subtext}</div>
                       </div>
@@ -831,6 +861,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
                       )}
                     </div>
                   </div>
+                  </Fragment>
                 );
               })}
 

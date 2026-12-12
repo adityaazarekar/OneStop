@@ -28,7 +28,12 @@ from app.config import settings
 from app.matching.shadow import log_shadow_decision
 from app.schemas.extraction import ClientPayload, CompetitorQuote, DiscoverStoresResponse
 from app.scrapers import get_scraper
-from app.services.product_identity import extract_model_codes, induce_product_identity_sync, model_codes_match
+from app.services.product_identity import (
+    extract_model_codes,
+    induce_product_identity_sync,
+    model_codes_match,
+    sibling_model_tier,
+)
 from app.services.product_matcher import (
     classify_store_candidate,
     extract_clean_brand,
@@ -127,7 +132,7 @@ def _is_candidate_shopping_url(url: str, current_domain: str) -> bool:
 
 
 def _candidate_quality_score(
-    cand: dict[str, Any], brand: str | None = None, model_codes: set[str] | None = None
+    cand: dict[str, Any], brand: str | None = None, model_codes: set[str] | None = None, query: str = ""
 ) -> tuple[int, int]:
     """
     Zero-Whitelist Universal Candidate Scoring (NO famous-site bias):
@@ -162,6 +167,9 @@ def _candidate_quality_score(
     if any(k in snippet for k in ("add to cart", "buy now", "add to bag", "in stock", "authorized reseller", "official store")):
         score += 10
 
+    # A sibling model (Pro, Neo...) is only worth a slot when the store offers nothing closer
+    if query and sibling_model_tier(query, cand.get("title", "")):
+        score -= 30
     is_major_marketplace = 1 if dom in ("amazon.in", "flipkart.com") else 0
     return (-score, is_major_marketplace)
 
@@ -335,6 +343,7 @@ def select_diverse_candidates(
     brand: str | None = None,
     max_stores: int = 15,
     model_codes: set[str] | None = None,
+    query: str = "",
 ) -> list[dict[str, Any]]:
     """
     Angle 3 & 4 — Filter blocked non-retailer domains, deduplicate by root domain via `tldextract`
@@ -353,12 +362,12 @@ def select_diverse_candidates(
         if dom not in best_by_domain:
             best_by_domain[dom] = hit
         else:
-            if _candidate_quality_score(hit, brand, model_codes) < _candidate_quality_score(
-                best_by_domain[dom], brand, model_codes
+            if _candidate_quality_score(hit, brand, model_codes, query) < _candidate_quality_score(
+                best_by_domain[dom], brand, model_codes, query
             ):
                 best_by_domain[dom] = hit
 
-    ranked = sorted(best_by_domain.values(), key=lambda h: _candidate_quality_score(h, brand, model_codes))
+    ranked = sorted(best_by_domain.values(), key=lambda h: _candidate_quality_score(h, brand, model_codes, query))
     return ranked[:max_stores]
 
 
@@ -463,6 +472,7 @@ async def discover_stores(
         brand=clean_brand,
         max_stores=max_stores,
         model_codes=target_codes,
+        query=payload.title,
     )
 
     quotes: list[CompetitorQuote] = []
