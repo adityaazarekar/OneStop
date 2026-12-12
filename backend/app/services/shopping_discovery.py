@@ -25,6 +25,7 @@ import httpx
 import redis.asyncio as aioredis
 
 from app.config import settings
+from app.matching.live_gate import gate_live_candidate, title_variant_alignment
 from app.matching.shadow import log_shadow_decision
 from app.schemas.extraction import ClientPayload, CompetitorQuote, DiscoverStoresResponse
 from app.scrapers import get_scraper
@@ -48,6 +49,8 @@ logger = logging.getLogger(__name__)
 
 DISCOVERY_CACHE_TTL_SECONDS = 6 * 60 * 60  # 6 hours
 DISCOVERY_BUDGET_SECONDS = 40.0
+# One slow store must not hold its progress chip until the whole budget runs out
+PER_STORE_TIMEOUT_SECONDS = 25.0
 LISTING_PATH_RE = re.compile(r"/(?:collections?/[^/]+/?$|collections?/?$|c/|brands?/)")
 
 NON_SHOPPING_HOSTS = BLOCKED_NON_RETAILER_DOMAINS
@@ -147,6 +150,10 @@ def _candidate_quality_score(
         cand_text = re.sub(r"[/_.\-\(\)]", " ", f"{cand.get('title', '')} {urlparse(url).path}")
         if model_codes_match(model_codes, extract_model_codes(cand_text)):
             score += 50
+
+    # Same store often has several variants: prefer the URL whose title states our variant
+    align = cand.get("_variant_align", 0)
+    score += -60 if align < 0 else min(align, 3) * 15
 
     if brand and len(brand) >= 2:
         b_slug = re.sub(r"[^a-z0-9]", "", brand.lower())
@@ -335,6 +342,7 @@ def select_diverse_candidates(
     brand: str | None = None,
     max_stores: int = 15,
     model_codes: set[str] | None = None,
+    source_payload: ClientPayload | None = None,
 ) -> list[dict[str, Any]]:
     """
     Angle 3 & 4 — Filter blocked non-retailer domains, deduplicate by root domain via `tldextract`
@@ -350,6 +358,11 @@ def select_diverse_candidates(
         dom = extract_root_domain(u) or extract_domain(u)
         if not dom or dom == cur_root:
             continue
+        if source_payload is not None and "_variant_align" not in hit:
+            try:
+                hit["_variant_align"] = title_variant_alignment(source_payload, u, hit.get("title") or "")
+            except Exception:
+                hit["_variant_align"] = 0
         if dom not in best_by_domain:
             best_by_domain[dom] = hit
         else:
@@ -430,7 +443,7 @@ async def discover_stores(
             except Exception:
                 pass
 
-    cache_key = f"discover:v5:{hashlib.sha256(f'{query.lower()}|{payload.retailer}|{payload.title.lower()}'.encode()).hexdigest()}"
+    cache_key = f"discover:v6:{hashlib.sha256(f'{query.lower()}|{payload.retailer}|{payload.title.lower()}'.encode()).hexdigest()}"
     r = redis_client or await _get_redis()
     if r is not None:
         try:
@@ -463,6 +476,7 @@ async def discover_stores(
         brand=clean_brand,
         max_stores=max_stores,
         model_codes=target_codes,
+        source_payload=payload,
     )
 
     quotes: list[CompetitorQuote] = []
@@ -540,24 +554,41 @@ async def discover_stores(
             await _done("not_same_model")
             return
 
+        # Exact-variant gate: every variant attribute must be confirmed identical to be a match
+        gate = gate_live_candidate(
+            payload, extracted, legacy_bucket=decision.bucket, legacy_badges=decision.variant_diff_badges
+        )
+        if gate.bucket == "rejected":
+            rejected_count += 1
+            await _done("not_same_model")
+            return
+
         quote = payload_to_competitor_quote(
             extracted,
             match_score=decision.match_score,
             extraction_tier=tier_info,
             source=cand.get("source", "searxng"),
-            store_bucket=decision.bucket,
-            variant_diff_badges=decision.variant_diff_badges,
+            store_bucket=gate.bucket,
+            variant_diff_badges=gate.badges,
         )
         # Appended here (not after gather) so a slow store cannot discard the finished ones
         quotes.append(quote)
         await _emit_quote(quote)
         if quote.store_bucket == "variant_mismatch":
             await _done("different_variant", quote.listed_price)
+        elif quote.store_bucket == "unverified":
+            await _done("unconfirmed", quote.listed_price)
         else:
             await _done("found" if extracted.in_stock else "out_of_stock", quote.listed_price)
 
+    async def _evaluate_with_timeout(idx: int, cand: dict[str, Any], store: dict[str, str]) -> None:
+        try:
+            await asyncio.wait_for(_evaluate_candidate(idx, cand, store), timeout=PER_STORE_TIMEOUT_SECONDS)
+        except asyncio.TimeoutError:
+            await _emit("store_done", {**store, "status": "timeout", "price": None})
+
     tasks = {
-        asyncio.create_task(_evaluate_candidate(i, c, s)): s
+        asyncio.create_task(_evaluate_with_timeout(i, c, s)): s
         for i, (c, s) in enumerate(zip(ranked_candidates, stores))
     }
     if tasks:

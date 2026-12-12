@@ -476,9 +476,14 @@ export default function ProductDecisionPage({ params }: PageProps) {
     etaRank: number;
   };
 
+  // Only confirmed exact variants are compared; other variants and unconfirmed listings are listed apart
+  const isConfirmedVariant = (s: StoreRankingChoice) =>
+    !s.store_bucket || s.store_bucket === "exact_match" || s.store_bucket === "lesser_known_store";
+  const otherVariantStores = allStores.filter((s) => !isConfirmedVariant(s));
+
   const unifiedRows: UnifiedRow[] = [
     ...allStores
-      .filter((s) => s.store_bucket !== "variant_mismatch")
+      .filter(isConfirmedVariant)
       .map((s) => {
         const price = s.best_user_card_net_price ?? s.effective_price ?? s.listed_price;
         const eta = s.eta_label || (s.in_stock === false ? "Out of stock" : "2–4 days");
@@ -836,6 +841,39 @@ export default function ProductDecisionPage({ params }: PageProps) {
 
             </div>
           </>
+        )}
+
+        {otherVariantStores.length > 0 && (
+          <details className="border-t border-border pt-3">
+            <summary className="cursor-pointer text-[13px] font-medium text-muted">
+              {`${otherVariantStores.length} listing${otherVariantStores.length === 1 ? "" : "s"} not compared: different variant or variant not confirmed`}
+            </summary>
+            <ul className="mt-2 divide-y divide-border">
+              {otherVariantStores.map((s) => (
+                <li key={`other-${s.url || s.retailer}`} className="py-2.5 flex items-start justify-between gap-3">
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-[13px] font-medium text-text">{s.store_name || retailerLabel(s.retailer)}</span>
+                      <Badge tone="neutral">
+                        {s.store_bucket === "variant_mismatch" ? "Different variant" : "Needs review"}
+                      </Badge>
+                    </div>
+                    {(s.variant_diff_badges || []).length > 0 && (
+                      <div className="text-[12px] text-muted">{(s.variant_diff_badges || []).slice(0, 3).join(" · ")}</div>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2 flex-shrink-0">
+                    <span className="font-mono text-[13px] tabular-nums text-muted">{formatINR(s.listed_price)}</span>
+                    {s.url && (
+                      <a href={s.url} target="_blank" rel="noreferrer" className="min-h-[44px] px-2 inline-flex items-center text-accent" aria-label={`Open ${s.store_name}`}>
+                        <ExternalLink strokeWidth={1.5} className="w-3.5 h-3.5" />
+                      </a>
+                    )}
+                  </div>
+                </li>
+              ))}
+            </ul>
+          </details>
         )}
       </Card>
 

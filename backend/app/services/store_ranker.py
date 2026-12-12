@@ -15,6 +15,7 @@ from __future__ import annotations
 import statistics
 
 from app.schemas.extraction import CompetitorQuote, ListingSnapshot, StoreRankingChoice, VerifiedPaymentRule
+from app.matching.live_gate import gate_live_candidate
 from app.services.card_optimizer import CardLike
 from app.services.product_matcher import classify_store_candidate
 from app.services.rate_guard import extract_domain
@@ -202,6 +203,19 @@ def rank_stores_fairly(
             elif bucket == "exact_match" and not q_in_stock:
                 bucket = "lesser_known_store"
 
+        # Exact-variant gate also covers quotes from the extension, which skip discovery
+        if target_title and q.title and bucket in ("exact_match", "lesser_known_store"):
+            from app.schemas.extraction import ClientPayload
+
+            target = ClientPayload(
+                retailer=cur_ret_norm, url=current_url or "", title=target_title,
+                brand=target_brand, variant_specs=dict(target_specs or {}),
+            )
+            gate = gate_live_candidate(target, q, legacy_bucket=bucket, legacy_badges=diff_badges)
+            if gate.bucket == "rejected":
+                continue
+            bucket, diff_badges = gate.bucket, gate.badges
+
         if q_price <= 0 and bucket != "variant_mismatch":
             continue
 
@@ -263,7 +277,11 @@ def rank_stores_fairly(
             seen_domains.add(dom)
 
         l_in_stock = bool(getattr(l, "in_stock", True))
-        l_bucket = "exact_match" if l_in_stock else "lesser_known_store"
+        # Stored listings carry no title to re-check; only exact identity links (same SKU/MPN) count as matches
+        if (l.match_confidence or 0.0) < 1.0:
+            l_bucket = "unverified"
+        else:
+            l_bucket = "exact_match" if l_in_stock else "lesser_known_store"
         db_checkout_cash = round(l.listed_price, 2)
         db_best_net = _compute_store_best_user_card_net(db_checkout_cash, user_cards, verified_rules)
         stores.append(
@@ -285,7 +303,7 @@ def rank_stores_fairly(
                 rank_badge="",
                 is_overall_winner=False,
                 store_bucket=l_bucket,  # type: ignore[arg-type]
-                variant_diff_badges=[],
+                variant_diff_badges=["Variant not re-checked (matched by title similarity)"] if l_bucket == "unverified" else [],
                 eta_label=_infer_eta_label(ret_norm, l_in_stock),
             )
         )
@@ -343,7 +361,9 @@ def rank_stores_fairly(
         if not s.in_stock:
             badges.append("Out of Stock")
         if s.store_bucket == "variant_mismatch":
-            badges.append("May Differ: " + ", ".join(s.variant_diff_badges[:2]) if s.variant_diff_badges else "Unconfirmed Variant")
+            badges.append("Different Variant: " + ", ".join(s.variant_diff_badges[:2]) if s.variant_diff_badges else "Different Variant")
+        elif s.store_bucket == "unverified":
+            badges.append("Needs Review: " + ", ".join(s.variant_diff_badges[:2]) if s.variant_diff_badges else "Needs Review")
         else:
             if overall_best is not None and s == overall_best:
                 badges.append("Overall Best Choice")

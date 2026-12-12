@@ -47,6 +47,11 @@ _PACK_OF_RE = re.compile(
     re.I,
 )
 
+_EMBEDDED_QTY_RE = re.compile(
+    r"(?<![\w.])(\d+(?:\.\d+)?)\s*(kg|kilograms?|g|gm|gms|grams?|mg|l|ltr|litres?|liters?|ml|oz)(?![\w])",
+    re.I,
+)
+
 _QUANTITY_RE = re.compile(
     r"^\s*(\d+(?:\.\d+)?)\s*(tb|gb|mb|kg|kilograms?|g|gm|gms|grams?|mg|l|ltr|litres?|liters?|ml|oz|inch(?:es)?|-inch|\"|cm|mm)\s*$",
     re.I,
@@ -381,6 +386,18 @@ def parse_pack_and_quantity(
     # Also check for standalone quantity (e.g. "1 L" or "500 ml" or "500ml (Pack of 2)")
     stripped = _PACK_OF_RE.sub(" ", raw).strip(" ()-,")
     q_num, q_unit, q_norm = normalize_quantity(stripped, "unit_size")
+    if q_num is None:
+        # A full title ("Surf Excel Detergent Powder 1.5 kg"): take the one mass/volume it names.
+        # Several different amounts are ambiguous, so none is emitted (precision over recall).
+        found = {
+            normalize_quantity(f"{m.group(1)} {m.group(2)}", "unit_size")
+            for m in _EMBEDDED_QTY_RE.finditer(stripped)
+            if not re.fullmatch(r"[45]\s*G", m.group(0))  # cellular 4G/5G is not grams
+        }
+        found.discard((None, None, None))
+        if len(found) == 1:
+            q_num, q_unit, q_norm = found.pop()
+            stripped = q_norm or stripped
     if q_num is not None:
         out["unit_size"] = Attr(
             name="unit_size",

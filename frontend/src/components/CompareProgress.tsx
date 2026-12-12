@@ -11,6 +11,8 @@ export type StoreStatus =
   | "out_of_stock"
   | "not_same_model"
   | "different_variant"
+  | "unconfirmed"
+  | "not_a_store"
   | "no_price"
   | "not_available"
   | "blocked"
@@ -43,6 +45,8 @@ const STATUS_TEXT: Record<StoreStatus, string> = {
   out_of_stock: "out of stock",
   not_same_model: "different product",
   different_variant: "different variant",
+  unconfirmed: "variant not confirmed",
+  not_a_store: "price-comparison site, skipped",
   no_price: "no price on page",
   not_available: "not sold there",
   blocked: "blocked the request",

@@ -81,6 +81,7 @@ from app.services.quick_commerce_engine import (
 from app.services.seller_forensics import analyze_dynamic_sellers, compute_trust_score
 from app.services.shopping_discovery import discover_stores
 from app.services.store_ranker import rank_stores_fairly
+from app.matching.live_gate import gate_live_candidate
 from app.services.universal_scraper import extract_from_url, is_blocked_non_retailer_domain
 from app.services.vault_service import (
     days_remaining,
@@ -140,6 +141,7 @@ async def _process_competitor_quotes(
     canonical_product: CanonicalProduct,
     session: AsyncSession,
     variant_specs: dict,
+    source_payload: ClientPayload | None = None,
 ) -> list[ListingSnapshot]:
     """Persist valid transactional competitor quotes as listings + price observations, blocking aggregators."""
     from app.services.product_matcher import (
@@ -165,6 +167,12 @@ async def _process_competitor_quotes(
 
         if not _variant_specs_match(quote_specs, existing_specs):
             continue  # Wrong variant — skip
+        if q.store_bucket not in ("exact_match", "lesser_known_store"):
+            continue  # Only confirmed exact variants become listings of this product
+        if source_payload is not None:
+            gate = gate_live_candidate(source_payload, q, legacy_bucket=q.store_bucket)
+            if gate.bucket not in ("exact_match", "lesser_known_store"):
+                continue
 
         # Upsert listing
         retailer_clean = (q.retailer or "generic")[:20]
@@ -471,6 +479,7 @@ async def _run_analysis_pipeline(
     if competitor_quotes:
         comp_snaps = await _process_competitor_quotes(
             competitor_quotes, product, session, variant.model_dump() if variant else {},
+            source_payload=payload,
         )
 
     # Explicitly commit CanonicalProduct, RetailerListing, PriceObservation BEFORE returning canonical_product_id
@@ -592,7 +601,10 @@ async def _run_analysis_pipeline(
     for st in ranked_store_choices:
         if st.store_bucket == "variant_mismatch":
             badges_str = ", ".join(st.variant_diff_badges[:2]) or "variant difference"
-            excluded_stores.append(f"{st.store_name} (unconfirmed variant: {badges_str})")
+            excluded_stores.append(f"{st.store_name} (different variant: {badges_str})")
+        elif st.store_bucket == "unverified":
+            badges_str = ", ".join(st.variant_diff_badges[:2]) or "variant not confirmed"
+            excluded_stores.append(f"{st.store_name} (needs review: {badges_str})")
         elif not st.in_stock:
             excluded_stores.append(f"{st.store_name} (out of stock)")
     excluded_note = (

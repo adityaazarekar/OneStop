@@ -326,8 +326,11 @@ def extract_variant_specs_from_title(title: str) -> dict:
     return specs
 
 
-def _variant_specs_match(incoming: dict, existing: dict, category: str = "electronics") -> bool:
-    """Critical specs must match; category-adaptive so fashion/beauty don't require RAM/storage."""
+def _variant_specs_match(incoming: dict, existing: dict, category: str = "electronics", *, strict: bool = False) -> bool:
+    """Critical specs must match; category-adaptive so fashion/beauty don't require RAM/storage.
+
+    `strict=True` (canonical grouping, persisted listings) also refuses a spec that only one side states:
+    a title without storage must not join the 1 TB product just because it names no 256 GB either."""
     # Never match an accessory to a non-accessory
     if bool(incoming.get("is_accessory")) != bool(existing.get("is_accessory")):
         return False
@@ -347,6 +350,8 @@ def _variant_specs_match(incoming: dict, existing: dict, category: str = "electr
             if inc_val is not None and ext_val is not None:
                 if str(inc_val).lower() != str(ext_val).lower():
                     return False
+            elif strict and (inc_val is None) != (ext_val is None):
+                return False
         return True
 
     # Electronics & appliances: enforce storage, RAM, screen_size, tonnage, volume, color when both present
@@ -356,6 +361,8 @@ def _variant_specs_match(incoming: dict, existing: dict, category: str = "electr
         if inc_val is not None and ext_val is not None:
             if str(inc_val).lower() != str(ext_val).lower():
                 return False
+        elif strict and (inc_val is None) != (ext_val is None):
+            return False
     return True
 
 
@@ -629,7 +636,7 @@ async def match_or_create(
         for row in rows.mappings():
             existing_specs = row["variant_specs"] or {}
             row_cat = row.get("category") or category
-            if _variant_specs_match(specs, existing_specs, category=row_cat):
+            if _variant_specs_match(specs, existing_specs, category=row_cat, strict=True):
                 rf_score = fuzz.token_set_ratio(model_name.lower(), (row["model_name"] or "").lower())
                 if rf_score >= 65.0 or float(row["sim"]) >= 0.55:
                     stmt = select(CanonicalProduct).where(CanonicalProduct.id == row["id"])

@@ -144,7 +144,7 @@ export interface StoreRankingChoice {
   overall_score: number;
   rank_badge: string;
   is_overall_winner: boolean;
-  store_bucket?: "exact_match" | "lesser_known_store" | "variant_mismatch";
+  store_bucket?: "exact_match" | "lesser_known_store" | "variant_mismatch" | "unverified";
   variant_diff_badges?: string[];
   eta_label?: string;
 }
