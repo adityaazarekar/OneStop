@@ -69,6 +69,11 @@ _SIZE_SYSTEM_RE = re.compile(
     re.I,
 )
 
+_STRONG_MODEL_CODE_RE = re.compile(r"^[a-z]+\d{2,}[a-z0-9]*$")
+_SPLIT_MODEL_CODE_RE = re.compile(
+    r"\b(?!(?:of|in|on|to|by|at|up|no|rs|tv|pc)\b)([a-z]{2})[\s-](\d{4,7})\b", re.I
+)
+
 _INTERNAL_SPEC_KEYS = {
     "extraction_tier",
     "shopify_variant_id",
@@ -113,7 +118,7 @@ class StoreBucketDecision(BaseModel):
     """Result of the 3-tier dynamic store bucketing comparator."""
 
     accepted: bool
-    bucket: Literal["exact_match", "lesser_known_store", "variant_mismatch", "rejected"]
+    bucket: Literal["exact_match", "lesser_known_store", "variant_mismatch", "unverified", "rejected"]
     variant_diff_badges: list[str] = Field(default_factory=list)
     match_score: float = 0.0
     reject_reason: str = ""
@@ -206,9 +211,11 @@ def _induce_object_head_and_relational_target(title: str, brand: str) -> tuple[s
         is_relational = True
 
     # 3. Extract right-most head noun phrase from `head_source_clause`
-    cleaned = head_source_clause
+    # "Mixer Grinder with 3 Jar" is a mixer grinder, not a jar: drop the bundled-contents tail.
+    cleaned = re.split(r"\s+\b(?:with|featuring|including)\b\s+", head_source_clause, maxsplit=1, flags=re.I)[0]
     if brand:
-        cleaned = re.sub(rf"^(?:{re.escape(brand)})\b\s*", "", cleaned, flags=re.I).strip()
+        # Listings often repeat the brand ("Philips PHILIPS HL7713 ...")
+        cleaned = re.sub(rf"\b(?:{re.escape(brand)})\b\s*", "", cleaned, flags=re.I).strip()
 
     cleaned = _MEASUREMENT_TOKEN_RE.sub(" ", cleaned)
     cleaned = _PACK_COUNT_RE.sub(" ", cleaned)
@@ -227,6 +234,11 @@ def _induce_object_head_and_relational_target(title: str, brand: str) -> tuple[s
             continue
         if len(w_low) >= 2:
             lexical_words.append(w_low)
+
+    # "Philips HL7713/01, 1000W ... Mixer Grinder": the clause before the comma is only a
+    # model number, so read on past the comma for the actual product noun.
+    if not lexical_words and "," in primary:
+        return _induce_object_head_and_relational_target(t.replace(",", " ", 1), brand)
 
     if len(lexical_words) >= 2:
         product_type = " ".join(lexical_words[-2:])
@@ -540,6 +552,8 @@ def _extract_core_alphanumeric_model_codes(text: str) -> set[str]:
     stripped = _PACK_COUNT_RE.sub(" ", stripped)
     stripped = _SIZE_SYSTEM_RE.sub(" ", stripped)
     primary = re.split(r"[\(\[]", stripped)[0]
+    # Join codes written with a space or hyphen ("HL 771302" -> "HL771302")
+    primary = _SPLIT_MODEL_CODE_RE.sub(r"\1\2", primary)
     codes: set[str] = set()
     for tok in re.split(r"[^a-zA-Z0-9]+", primary.lower()):
         if not tok or tok in {"5g", "4g", "4k", "8k", "2d", "3d", "gen", "v1", "v2"}:
@@ -547,6 +561,29 @@ def _extract_core_alphanumeric_model_codes(text: str) -> set[str]:
         if any(ch.isdigit() for ch in tok):
             codes.add(tok)
     return codes
+
+
+def extract_model_codes(text: str) -> set[str]:
+    """
+    Manufacturer model codes only (letters then digits, e.g. 'hl7713', 'na120', 'wh1000xm5').
+    Stray numbers such as the "3" in "3 Jars" are not model codes.
+    """
+    return {
+        c
+        for c in _extract_core_alphanumeric_model_codes(text)
+        if len(c) >= 4 and _STRONG_MODEL_CODE_RE.match(c) and not re.fullmatch(r"ip\d\d", c)
+    }
+
+
+def model_codes_match(a: set[str], b: set[str]) -> bool:
+    """Same model if a code is equal, or differs only by a 1-2 digit regional suffix (HL7713 / HL7713/02)."""
+    for x in a:
+        for y in b:
+            short, long = sorted((x, y), key=len)
+            suffix = long[len(short):]
+            if x == y or (len(short) >= 5 and long.startswith(short) and suffix.isdigit() and len(suffix) <= 2):
+                return True
+    return False
 
 
 def _product_types_compatible(target_type: str, cand_type: str, target_title: str, cand_title: str) -> bool:
@@ -589,6 +626,20 @@ def _product_types_compatible(target_type: str, cand_type: str, target_title: st
     return True
 
 
+def _names_whole_model(target: CanonicalProductIdentity, candidate: CanonicalProductIdentity, t_title: str, c_title: str) -> bool:
+    """
+    Store titles like "Duo DLX 1000" carry no product noun, so the induced type is just the model name.
+    A candidate that spells out that whole short name (number included) is the same object.
+    """
+    if target.product_type.startswith("accessory_or_part:") or candidate.product_type.startswith("accessory_or_part:"):
+        return False
+    brand = set(re.findall(r"[a-z0-9]+", (target.brand or "").lower()))
+    wanted = set(re.findall(r"[a-z0-9]+", t_title.lower())) - brand
+    if not 2 <= len(wanted) <= 3 or not any(w.isdigit() and len(w) >= 3 for w in wanted):
+        return False
+    return wanted <= set(re.findall(r"[a-z0-9]+", c_title.lower()))
+
+
 def _format_diff_badge(attr_key: str, cand_val: str) -> str:
     """Format an auto-generated human-readable variant diff badge from `(attr_key, cand_val)`."""
     v_clean = cand_val.strip()
@@ -602,6 +653,30 @@ def _format_diff_badge(attr_key: str, cand_val: str) -> str:
     if k_clean in v_clean.lower():
         return v_clean.title()
     return f"{v_clean.title()} {k_clean.replace('_', ' ').title()}"
+
+
+# Words that, right after the model number, name a sibling model ("11 Pro XL", "PIC 20 Neo")
+_TIER_AFTER_NUMBER = r"(?:\.0)?\b[\s\-]*((?:(?:pro|max|xl|plus|mini|lite|ultra|neo|wiz|fe|fold)\b[\s\-]*)*)"
+
+
+def sibling_model_tier(target_title: str, candidate_title: str) -> str | None:
+    """
+    For the same model number, return how the candidate's tier differs ("Pro XL", "Neo", "Standard"),
+    or None when the tiers agree or the two titles do not share a model number.
+    """
+    anchor = re.search(r"\b([a-z]?\d{1,4})\b(?!\s*(?:gb|tb|w|watts?|ml|l|kg|g|mm|cm|inch)\b)", target_title.lower())
+    if not anchor:
+        return None
+    pattern = rf"\b{anchor.group(1)}{_TIER_AFTER_NUMBER}"
+    t_hit = re.search(pattern, target_title.lower())
+    c_hit = re.search(pattern, candidate_title.lower())
+    if not t_hit or not c_hit:
+        return None
+    t_tier = " ".join(re.findall(r"[a-z]+", t_hit.group(1)))
+    c_tier = " ".join(re.findall(r"[a-z]+", c_hit.group(1)))
+    if t_tier == c_tier:
+        return None
+    return c_tier.upper() if c_tier in ("xl", "fe") else (c_tier.title().replace("Xl", "XL") or "Standard")
 
 
 def compare_product_identities(
@@ -646,8 +721,24 @@ def compare_product_identities(
                 reject_reason=f"Brand mismatch ({target.brand} vs {candidate.brand})",
             )
 
+    # Sibling models of the same line are offered as labelled variants, never as the same product
+    tier = sibling_model_tier(t_title, c_title)
+    if tier and not (
+        target.product_type.startswith("accessory_or_part:")
+        or candidate.product_type.startswith("accessory_or_part:")
+    ):
+        return StoreBucketDecision(
+            accepted=True,
+            bucket="variant_mismatch",
+            match_score=60.0,
+            variant_diff_badges=[f"{tier} model"],
+        )
+
     # 2. Product Type / Object Class check (universally rejects accessories/parts/unrelated items)
-    if not _product_types_compatible(target.product_type, candidate.product_type, t_title, c_title):
+    if not (
+        _product_types_compatible(target.product_type, candidate.product_type, t_title, c_title)
+        or _names_whole_model(target, candidate, t_title, c_title)
+    ):
         return StoreBucketDecision(
             accepted=False,
             bucket="rejected",
@@ -656,16 +747,22 @@ def compare_product_identities(
         )
 
     # 3. Core model number parity check (e.g. K2 vs K8, iPhone 17 vs iPhone 16, Pegasus 40 vs Pegasus 39)
-    t_codes = _extract_core_alphanumeric_model_codes(t_title)
-    c_codes = _extract_core_alphanumeric_model_codes(c_title)
-    if t_codes and c_codes:
-        if not t_codes.intersection(c_codes):
-            return StoreBucketDecision(
-                accepted=False,
-                bucket="rejected",
-                match_score=0.0,
-                reject_reason=f"Core model mismatch ({sorted(t_codes)} vs {sorted(c_codes)})",
-            )
+    t_strong = extract_model_codes(t_title)
+    c_strong = extract_model_codes(c_title)
+    if t_strong and c_strong:
+        t_codes, c_codes, same_model = t_strong, c_strong, model_codes_match(t_strong, c_strong)
+    else:
+        t_codes = _extract_core_alphanumeric_model_codes(t_title)
+        c_codes = _extract_core_alphanumeric_model_codes(c_title)
+        # A candidate title without any model code cannot prove a mismatch; it is checked below.
+        same_model = bool(t_strong) or not (t_codes and c_codes) or bool(t_codes & c_codes)
+    if not same_model:
+        return StoreBucketDecision(
+            accepted=False,
+            bucket="rejected",
+            match_score=0.0,
+            reject_reason=f"Core model mismatch ({sorted(t_codes)} vs {sorted(c_codes)})",
+        )
 
     # Lexical core similarity floor
     rf_score = float(fuzz.token_set_ratio(target.core_model_query.lower(), c_title.lower()))
@@ -704,6 +801,15 @@ def compare_product_identities(
             badge = f"Standard (Not {tv.title()})"
             if badge not in diff_badges:
                 diff_badges.append(badge)
+
+    # The source names a model but this title does not: the caller must confirm it on the page.
+    if t_strong and not c_strong:
+        return StoreBucketDecision(
+            accepted=True,
+            bucket="unverified",
+            variant_diff_badges=diff_badges,
+            match_score=round(max(50.0, rf_score - 20.0), 1),
+        )
 
     # 5. Price missing or extreme outlier check
     if candidate_price is None or candidate_price <= 0:

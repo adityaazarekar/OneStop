@@ -78,3 +78,42 @@ async def health() -> dict[str, Any]:
         "llm": get_llm_status(),
     }
 
+
+@app.get("/health/metrics")
+async def health_metrics() -> dict[str, Any]:
+    """Step 4 & 5 live metrics: per-store extension-oracle agreement rate, live-truth support tier, and domain routing."""
+    from sqlalchemy import select
+
+    from app.db.session import async_session_factory
+    from app.fetch.oracle import summarize_oracle_checks
+    from app.fetch.routing import serialize_routing_table
+    from app.models.matching import OracleCheck
+    from app.ops.metrics import _live_truth_status
+
+    oracle_rows: list[dict[str, Any]] = []
+    try:
+        async with async_session_factory() as session:
+            rows = (await session.execute(select(OracleCheck).order_by(OracleCheck.checked_at.desc()).limit(2000))).scalars().all()
+            oracle_rows = [
+                {
+                    "store": r.store,
+                    "agree": r.agree,
+                    "ext_price": float(r.ext_price),
+                    "server_price": float(r.server_price) if r.server_price is not None else None,
+                    "tier_used": r.tier_used,
+                    "checked_at": r.checked_at.isoformat(),
+                }
+                for r in rows
+            ]
+    except Exception as exc:
+        logger.debug("oracle_checks query skipped: %s", exc)
+
+    return {
+        "status": "ok",
+        "oracle_per_store": summarize_oracle_checks(oracle_rows),
+        "oracle_recent_count": len(oracle_rows),
+        "live_truth_benchmark": _live_truth_status(),
+        "domain_routing": serialize_routing_table(),
+    }
+
+

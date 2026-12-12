@@ -6,6 +6,7 @@ RUN pip install --no-cache-dir --upgrade pip \
 RUN apt-get update \
     && apt-get install -y --no-install-recommends libatomic1 \
     && playwright install --with-deps chromium \
+    && patchright install chromium \
     && rm -rf /var/lib/apt/lists/*
 COPY . .
 EXPOSE 8000

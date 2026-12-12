@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { AlertCircle, ArrowRight, Link2 } from "lucide-react";
+import { AlertCircle, ArrowRight, Link2, Loader2 } from "lucide-react";
 import { useCardWallet } from "@/components/CardWalletProvider";
 import { Button } from "@/components/ui/Button";
 import { Card } from "@/components/ui/Card";
@@ -12,11 +12,24 @@ import { analyzeUrl, fetchRecentProducts } from "@/lib/api";
 import { RecentProduct } from "@/lib/types";
 import { formatINR, retailerLabel } from "@/lib/utils";
 
+function storeFromUrl(url: string): string {
+  try {
+    const host = new URL(url).hostname.replace(/^www\./, "");
+    if (host.startsWith("amazon") || host.startsWith("amzn")) return "Amazon";
+    if (host.startsWith("flipkart") || host.startsWith("fkrt")) return "Flipkart";
+    return host;
+  } catch {
+    return "the store";
+  }
+}
+
 export default function HomePage() {
   const router = useRouter();
   const { selectedIds } = useCardWallet();
   const [url, setUrl] = useState("");
   const [loading, setLoading] = useState(false);
+  const [checkingStore, setCheckingStore] = useState("");
+  const [elapsedMs, setElapsedMs] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [recentProducts, setRecentProducts] = useState<RecentProduct[]>([]);
   const [loadingRecent, setLoadingRecent] = useState(true);
@@ -39,6 +52,14 @@ export default function HomePage() {
     loadRecent();
   }, []);
 
+  useEffect(() => {
+    if (!loading) return;
+    const started = performance.now();
+    setElapsedMs(0);
+    const t = setInterval(() => setElapsedMs(performance.now() - started), 100);
+    return () => clearInterval(t);
+  }, [loading]);
+
   const handleAnalyze = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!url.trim() || loading) return;
@@ -47,7 +68,14 @@ export default function HomePage() {
     setError(null);
 
     try {
+      const store = storeFromUrl(url.trim());
+      setCheckingStore(store);
+      const started = performance.now();
       const result = await analyzeUrl(url.trim(), selectedIds);
+      sessionStorage.setItem(
+        `onestop:load:${result.canonical_product_id}`,
+        JSON.stringify({ elapsedMs: performance.now() - started })
+      );
       router.push(`/product/${result.canonical_product_id}`);
     } catch (err: any) {
       setError(
@@ -94,6 +122,34 @@ export default function HomePage() {
               {!loading && <ArrowRight strokeWidth={1.5} className="w-4 h-4" />}
             </Button>
           </div>
+
+          {loading && (
+            <div
+              role="status"
+              className="rounded-[12px] border border-border bg-surface overflow-hidden animate-fade-in-up"
+            >
+              <div className="flex items-center justify-between gap-3 px-4 py-3">
+                <div className="flex items-center gap-2.5">
+                  <Loader2 strokeWidth={2} className="h-4 w-4 animate-spin text-accent" />
+                  <div>
+                    <p className="text-[14px] font-medium text-text">
+                      Fetching the product from {checkingStore || "the store"}…
+                    </p>
+                    <p className="text-[12px] text-muted">
+                      Price, seller and offers. Other stores are checked right after.
+                    </p>
+                  </div>
+                </div>
+                <span className="font-mono text-[12px] tabular-nums text-muted">
+                  {(elapsedMs / 1000).toFixed(1)}s
+                </span>
+              </div>
+              <div className="px-4 pb-4 space-y-2">
+                <Skeleton className="h-4 w-2/3" />
+                <Skeleton className="h-3 w-1/3" />
+              </div>
+            </div>
+          )}
 
           {error && (
             <div
