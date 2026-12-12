@@ -164,8 +164,14 @@ def test_discover_stores_never_marks_other_variant_as_match(monkeypatch):
     monkeypatch.setattr(sd, "_query_serper_shopping", fake_serper)
     monkeypatch.setattr(sd, "_extract_store_page", fake_extract)
     monkeypatch.setattr(sd, "_get_redis", no_redis)
+    from app.discovery import domain_reputation as rep
 
-    res = asyncio.run(sd.discover_stores(SRC))
+    rep.set_store(rep.InMemoryDomainReputationStore())
+
+    try:
+        res = asyncio.run(sd.discover_stores(SRC))
+    finally:
+        rep.set_store(None)
     buckets = {q.retailer: q.store_bucket for q in res.quotes}
     assert buckets.get("reliance_digital") == "exact_match"
     assert buckets.get("croma") in (None, "variant_mismatch")

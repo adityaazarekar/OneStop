@@ -247,6 +247,23 @@ def detect_retailer_key(url: str) -> str:
     return (slug or "generic")[:20]
 
 
+def _aggregator_rejection(html: str, final_url: str) -> str | None:
+    """Structural price-comparison/affiliate check for stores we do not already know.
+    Returns a tier_info like "aggregator:go_to_store_buttons:4,..." when the page is not a shop."""
+    from app.discovery.aggregator import detect_aggregator_page
+    from app.discovery.domain_reputation import learned_status, record_aggregator_detection
+
+    domain = extract_domain(final_url)
+    if any(domain == k or domain.endswith("." + k) for k in DOMAIN_TO_RETAILER) or learned_status(final_url) == "allow":
+        return None
+    verdict = detect_aggregator_page(html, final_url)
+    if not verdict.is_aggregator:
+        return None
+    logger.info("Rejected aggregator page %s (score=%s, %s)", final_url, verdict.score, verdict.signals)
+    asyncio.get_running_loop().create_task(record_aggregator_detection(final_url, verdict))
+    return "aggregator:" + ",".join(s for s in verdict.signals if s != "first_party_cart")[:200]
+
+
 def parse_price_decimal(raw: Any) -> Decimal | None:
     """Parse any price string/number into a positive Decimal via `price-parser`."""
     if raw is None:
@@ -1242,6 +1259,9 @@ async def extract_from_url(
         if is_blocked_non_retailer_domain(final_url):
             return None, "blocked_non_retailer"
         if not _looks_like_bot_block(html, status):
+            agg = _aggregator_rejection(html, final_url)
+            if agg:
+                return None, agg
             last_html = html
             last_final_url = final_url
             payload = parse_html_to_payload(
@@ -1280,6 +1300,9 @@ async def extract_from_url(
             if is_blocked_non_retailer_domain(final_url2):
                 return None, "blocked_non_retailer"
             if not _looks_like_bot_block(html2, status2):
+                agg2 = _aggregator_rejection(html2, final_url2)
+                if agg2:
+                    return None, agg2
                 last_html = html2
                 last_final_url = final_url2
                 payload2 = parse_html_to_payload(

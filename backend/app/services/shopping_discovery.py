@@ -25,6 +25,7 @@ import httpx
 import redis.asyncio as aioredis
 
 from app.config import settings
+from app.discovery.domain_reputation import learned_status, refresh_snapshot
 from app.matching.live_gate import gate_live_candidate, title_variant_alignment
 from app.matching.shadow import log_shadow_decision
 from app.schemas.extraction import ClientPayload, CompetitorQuote, DiscoverStoresResponse
@@ -115,7 +116,7 @@ def _is_candidate_shopping_url(url: str, current_domain: str) -> bool:
     host = urlparse(url).hostname or ""
     if not domain or domain == "unknown" or "." not in host or domain == current_domain or _is_foreign_store(host):
         return False
-    if is_blocked_non_retailer_domain(url):
+    if is_blocked_non_retailer_domain(url) or learned_status(url) == "deny":
         return False
     low_url = url.lower()
     if "amazon.com/review" in low_url or "flipkart.com/reviews" in low_url:
@@ -460,6 +461,7 @@ async def discover_stores(
         except Exception:
             pass
 
+    await refresh_snapshot()  # learned allow/deny list, at most every few minutes
     await _emit("searching", {"message": f"Searching the web for {query}"})
     current_domain = extract_domain(payload.url)
     clean_brand = extract_clean_brand(payload.brand, payload.title, domain=payload.url)
@@ -518,7 +520,9 @@ async def discover_stores(
             and ((extracted.listed_price and extracted.listed_price > 0) or not extracted.in_stock)
         ):
             rejected_count += 1
-            if tier_info.startswith(("circuit_open:", "blocked:")):
+            if tier_info.startswith("aggregator:"):
+                await _done("not_a_store")
+            elif tier_info.startswith(("circuit_open:", "blocked:")):
                 errors.append(f"{extract_domain(url)}: {tier_info}")
                 await _done("blocked")
             else:

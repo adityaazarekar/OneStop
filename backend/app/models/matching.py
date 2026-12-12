@@ -180,3 +180,24 @@ class CatalogPriceObservation(Base):
         index=True,
         default=lambda: datetime.now(timezone.utc),
     )
+
+
+class DomainReputation(Base):
+    """Learned allow/deny list for store domains, fed by the structural aggregator detector and human review."""
+
+    __tablename__ = "domain_reputation"
+
+    domain: Mapped[str] = mapped_column(String(255), primary_key=True)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending", index=True)  # pending|deny|allow
+    decided_by: Mapped[str] = mapped_column(String(32), nullable=False, default="detector")  # detector|auto|human
+    detections: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    last_score: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    last_signals: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
+    last_url: Mapped[str] = mapped_column(String(2000), nullable=False, default="")
+    note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    first_seen_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc)
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc)
+    )

@@ -14,6 +14,9 @@ from datetime import date, datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from fastapi.exceptions import RequestValidationError
+from typing import Literal
+
+from pydantic import BaseModel, Field
 from pydantic import ValidationError as PydanticValidationError
 from fastapi.responses import StreamingResponse
 from sqlalchemy import select, text
@@ -1630,3 +1633,30 @@ async def list_decision_traces(
         }
         for r in rows
     ]
+
+
+@router.get("/domains/review")
+async def list_domain_reputation(status: str | None = Query(default=None, pattern="^(pending|deny|allow)$")):
+    """Learned store allow/deny list. `pending` rows are the review queue of suspected aggregator sites."""
+    from app.discovery.domain_reputation import DbDomainReputationStore
+
+    rows = await DbDomainReputationStore().all()
+    rows = [r for r in rows if status is None or r["status"] == status]
+    rows.sort(key=lambda r: (r["status"] != "pending", -int(r.get("detections") or 0)))
+    return [{**r, "first_seen_at": str(r.get("first_seen_at")), "updated_at": str(r.get("updated_at"))} for r in rows]
+
+
+class DomainVerdictRequest(BaseModel):
+    domain: str = Field(min_length=3, max_length=255)
+    status: Literal["allow", "deny"]
+    note: str | None = Field(default=None, max_length=500)
+
+
+@router.post("/domains/review")
+async def set_domain_reputation(req: DomainVerdictRequest):
+    """Human decision on a domain: `allow` (not an aggregator, skip the detector) or `deny` (never fetch)."""
+    from app.discovery.domain_reputation import DbDomainReputationStore, refresh_snapshot
+
+    row = await DbDomainReputationStore().set_status(req.domain, req.status, req.note)
+    await refresh_snapshot(force=True)
+    return {**row, "first_seen_at": str(row.get("first_seen_at")), "updated_at": str(row.get("updated_at"))}
