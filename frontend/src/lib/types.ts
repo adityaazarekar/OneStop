@@ -154,7 +154,7 @@ export interface QuickCommerceQuote {
   app_name: string;
   title: string;
   url: string;
-  pincode: string;
+  pincode: string | null;
   selling_price: number;
   mrp?: number | null;
   pack_size?: string | null;

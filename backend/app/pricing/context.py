@@ -23,7 +23,7 @@ class SourceFamily(StrEnum):
 
 
 class PriceContext(BaseModel):
-    pincode: str | None = "411001"
+    pincode: str | None = None
     seller: str | None = None
     condition: str = "new"
     selected_variant: dict[str, str] = Field(default_factory=dict)

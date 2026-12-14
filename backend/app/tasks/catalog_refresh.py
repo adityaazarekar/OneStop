@@ -26,7 +26,7 @@ from app.pricing.context import PriceContext, PriceObservation, SourceFamily, is
 class CatalogEntry:
     url: str
     store: str
-    pincode: str = "411001"
+    pincode: str | None = None
     lookup_count: int = 1
     title: str | None = None
     last_refreshed_at: datetime | None = None
@@ -34,7 +34,7 @@ class CatalogEntry:
 
 class CatalogStoreProtocol(Protocol):
     async def list_top(self, limit: int) -> list[CatalogEntry]: ...
-    async def record_lookup(self, url: str, pincode: str = "411001", title: str | None = None) -> None: ...
+    async def record_lookup(self, url: str, pincode: str | None = None, title: str | None = None) -> None: ...
     async def save_observations(self, url: str, store: str, obs: list[PriceObservation]) -> None: ...
     async def get_observations(self, url: str) -> list[PriceObservation]: ...
 
@@ -44,7 +44,7 @@ class InMemoryCatalogStore:
         self._entries: dict[str, CatalogEntry] = {}
         self._obs: dict[str, list[PriceObservation]] = {}
 
-    async def record_lookup(self, url: str, pincode: str = "411001", title: str | None = None) -> None:
+    async def record_lookup(self, url: str, pincode: str | None = None, title: str | None = None) -> None:
         h = url_hash(url)
         spec = lookup_adapter(url)
         store = spec.retailer if spec else registrable_host(url)
@@ -156,7 +156,7 @@ async def lookup_catalog_or_fetch(
     `'catalog_hit'` when fresh contextualized observations exist, else `'on_demand_fetch'`."""
     ts = now or datetime.now(timezone.utc)
     ctx = target_context or PriceContext()
-    await store.record_lookup(url, pincode=ctx.pincode or "411001")
+    await store.record_lookup(url, pincode=ctx.pincode)
 
     cached = await store.get_observations(url)
     fresh = [o for o in cached if o.verified and is_fresh(o, now=ts, max_age_seconds=max_age_seconds) and same_context(o, ctx)]
@@ -191,7 +191,7 @@ async def arq_refresh_popular_catalog(ctx: dict[str, Any]) -> dict[str, Any]:
         def __init__(self, session):
             self._s = session
 
-        async def record_lookup(self, url: str, pincode: str = "411001", title: str | None = None) -> None:
+        async def record_lookup(self, url: str, pincode: str | None = None, title: str | None = None) -> None:
             pass
 
         async def list_top(self, limit: int) -> list[CatalogEntry]:
@@ -210,7 +210,7 @@ async def arq_refresh_popular_catalog(ctx: dict[str, Any]) -> dict[str, Any]:
                     store=store_name[:64],
                     price=o.value,
                     currency=o.context.currency,
-                    pincode=o.context.pincode or "411001",
+                    pincode=o.context.pincode,
                     seller=o.context.seller,
                     condition=o.context.condition,
                     selected_variant_json=o.context.selected_variant,

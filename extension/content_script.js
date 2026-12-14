@@ -158,7 +158,7 @@
   let confirmLinks = [];
   let isComparing = false;
   let streamProgressMsg = "";
-  let userPincode = "411001";
+  let userPincode = "";
   let activeUrl = "";
   let activeRequestId = 0;
   let host = null;
@@ -175,6 +175,167 @@
       });
     }
   } catch (_) {}
+
+  // ── Wallet and savings ──
+  const CARD_NUMBER = /(?:\d[ -]?){12,19}/;
+  let wallet = { instruments: [], memberships: [], used: {}, emi: false };
+  let savings = null;
+  let savingsKey = "";
+  let walletError = "";
+  try {
+    chrome.storage.local.get(["onestop_wallet"], (res) => {
+      if (res && res.onestop_wallet) wallet = { ...wallet, ...res.onestop_wallet };
+    });
+  } catch (_) {}
+
+  function periodKey(capPeriod) {
+    const d = new Date();
+    return capPeriod === "quarter"
+      ? `${d.getFullYear()}-Q${Math.floor(d.getMonth() / 3) + 1}`
+      : `${d.getFullYear()}-${d.getMonth() + 1}`;
+  }
+
+  // Only amounts entered for the month or quarter that is running now are sent
+  function walletForRequest() {
+    const used = {};
+    Object.entries(wallet.used).forEach(([id, u]) => {
+      if (u.period === periodKey(u.capPeriod)) used[id] = u.amount;
+    });
+    return { instruments: wallet.instruments, memberships: wallet.memberships, used, emi: wallet.emi };
+  }
+
+  function saveWallet() {
+    try {
+      chrome.storage.local.set({ onestop_wallet: wallet });
+    } catch (_) {}
+    savingsKey = "";
+    drawSavings();
+  }
+
+  function requestSavings() {
+    if (!currentPayload?.listed_price) return;
+    const body = {
+      price: String(currentPayload.listed_price),
+      store: currentPayload.retailer,
+      category: currentPayload.category || null,
+      wallet: walletForRequest(),
+    };
+    const key = JSON.stringify(body);
+    if (key === savingsKey) return;
+    savingsKey = key;
+    savings = null;
+    chrome.runtime.sendMessage({ type: "ONESTOP_SAVINGS", body }, (res) => {
+      if (key !== savingsKey) return; // the page or wallet changed meanwhile
+      savings = res || { success: false, error: "Savings unavailable" };
+      drawSavings();
+    });
+  }
+
+  function savingsBody() {
+    if (!savings) return "Checking approved offers...";
+    if (!savings.success) return esc(savings.error);
+    const r = savings.result;
+    const later = [
+      ["cashback", r.back_later.cashback, "₹"],
+      ["voucher", r.back_later.voucher, "₹"],
+      ["points", r.back_later.points, ""],
+    ].filter(([, v]) => Number(v) > 0).map(([k, v, unit]) => `<div>Later, ${k}: ${unit}${esc(v)}</div>`).join("");
+    const proof = r.savings.map((s) => `
+      <div style="margin-top:6px;">
+        <b>${s.kind === "points" ? `${esc(s.amount)} points` : `₹${esc(s.amount)}`}</b> ${esc(s.kind === "now" ? "off now" : s.kind)}:
+        “${esc(s.clause)}” ${safeHref(s.source_url) ? `<a href="${safeHref(s.source_url)}" target="_blank" rel="noopener noreferrer" class="os-link">terms</a>` : ""}
+        · until ${esc(s.valid_to)}
+        ${s.cap_period === "order" ? "" : `<div>Already used this ${esc(s.cap_period)}: ₹<input class="osUsed" data-id="${esc(s.rule_id)}" data-period="${esc(s.cap_period)}" inputmode="numeric" style="width:70px;" /></div>`}
+      </div>`).join("");
+    return `
+      <div><b>Pay now ₹${esc(r.pay_now)}</b>${r.effective !== r.pay_now ? ` · after cashback ₹${esc(r.effective)}` : ""}</div>
+      ${later}
+      ${r.savings.length ? `<ol style="margin:6px 0;padding-left:18px;">${r.steps.map((x) => `<li>${esc(x)}</li>`).join("")}</ol>` : `<div>No approved offer applies to this page.</div>`}
+      ${proof}
+      ${r.lose_if.length ? `<div style="margin-top:6px;">You lose this if ${r.lose_if.map(esc).join("; or ")}.</div>` : ""}
+      ${r.locked.map((l) => `<div style="margin-top:4px;">Not counted, ${esc(l.reason)}.</div>`).join("")}`;
+  }
+
+  function drawSavings() {
+    const box = shadow?.getElementById("osSavings");
+    if (!box) return;
+    requestSavings();
+    const pageOffers = (currentPayload?.raw_live_offers || []).filter((o) => o.offer_type !== "fee").slice(0, 5);
+    const open = shadow.getElementById("osWallet")?.open ? "open" : "";
+    box.innerHTML = `
+      <div style="font-size:13px;font-weight:600;margin-bottom:4px;">Savings</div>
+      ${savingsBody()}
+      ${pageOffers.length ? `<div style="margin-top:8px;color:var(--muted);">Offers on this page (not counted):
+        ${pageOffers.map((o) => `<div>• ${esc(String(o.raw_text || o.title || "").slice(0, 140))}</div>`).join("")}</div>` : ""}
+      <details id="osWallet" ${open} style="margin-top:8px;">
+        <summary>My wallet (${wallet.instruments.length})</summary>
+        ${wallet.instruments.map((i, n) => `<div>${esc(i.bank)} ${esc(i.product)} (${esc(i.type.replace("_", " "))})
+          <button class="osDrop" data-n="${n}" aria-label="Remove">×</button></div>`).join("")}
+        <div style="margin-top:4px;">
+          <input id="osBank" placeholder="Bank" aria-label="Bank" style="width:80px;" />
+          <input id="osProduct" placeholder="Card or app name" aria-label="Card or app name" style="width:120px;" />
+          <select id="osType" aria-label="Type">
+            <option value="credit_card">Credit card</option><option value="debit_card">Debit card</option><option value="upi">UPI</option>
+          </select>
+          <button id="osAdd">Add</button>
+        </div>
+        <div style="margin-top:4px;">Memberships <input id="osMembers" aria-label="Memberships, separated by commas" value="${esc(wallet.memberships.join(", "))}" style="width:180px;" /></div>
+        <label><input id="osEmi" type="checkbox" ${wallet.emi ? "checked" : ""} /> I would pay by EMI</label>
+        <div style="color:var(--danger);">${esc(walletError)}</div>
+        <div style="color:var(--muted);">Names only. Never type a card number.</div>
+      </details>`;
+
+    const value = (id) => shadow.getElementById(id).value.trim();
+    const refuse = (...texts) => {
+      walletError = texts.some((t) => CARD_NUMBER.test(t)) ? "That looks like a card number. It was not saved." : "";
+      if (walletError) drawSavings();
+      return !!walletError;
+    };
+    shadow.getElementById("osAdd").addEventListener("click", () => {
+      const bank = value("osBank");
+      const product = value("osProduct");
+      if (!bank || refuse(bank, product)) return;
+      wallet.instruments.push({ bank, product, type: value("osType") });
+      saveWallet();
+    });
+    box.querySelectorAll(".osDrop").forEach((b) => b.addEventListener("click", () => {
+      wallet.instruments.splice(Number(b.dataset.n), 1);
+      saveWallet();
+    }));
+    shadow.getElementById("osMembers").addEventListener("change", () => {
+      const text = value("osMembers");
+      if (refuse(text)) return;
+      wallet.memberships = text.split(",").map((x) => x.trim()).filter(Boolean);
+      saveWallet();
+    });
+    shadow.getElementById("osEmi").addEventListener("change", (ev) => {
+      wallet.emi = ev.target.checked;
+      saveWallet();
+    });
+    box.querySelectorAll(".osUsed").forEach((input) => {
+      input.value = wallet.used[input.dataset.id]?.amount ?? "";
+      input.addEventListener("change", () => {
+        const amount = Number(input.value);
+        if (!(amount >= 0 && amount < 10000000)) return;
+        const capPeriod = input.dataset.period;
+        wallet.used[input.dataset.id] = { amount, capPeriod, period: periodKey(capPeriod) };
+        saveWallet();
+      });
+    });
+  }
+
+  const pincodeNote = () => window.OneStopPincode.note(userPincode, currentPayload?.page_pincode);
+
+  // Updates in place: redrawing on the input's change event would swallow a click on Compare
+  function showPincode() {
+    shadow.querySelectorAll("[data-eta]").forEach((td) => {
+      td.textContent = userPincode ? td.dataset.eta : "Set your pincode";
+    });
+    const note = shadow.getElementById("osPincodeNote");
+    if (note) note.textContent = pincodeNote();
+    const link = shadow.querySelector(".os-dashboard-link");
+    if (link) link.href = link.href.split("#")[0] + (userPincode ? `#pincode=${userPincode}` : "");
+  }
 
   function ensureWidget() {
     if (host) return;
@@ -584,9 +745,11 @@
         <span style="font-size:13px;font-weight:600;">Stores</span>
         <div style="display:flex;align-items:center;gap:6px;font-size:12px;">
           <span style="color:var(--muted);">Pincode</span>
-          <input id="osPincodeInput" type="text" maxlength="6" value="${esc(userPincode)}" style="width:66px;min-height:32px;padding:2px 6px;border:1px solid var(--border);border-radius:6px;background:var(--surface);font-family:'Geist Mono',monospace;font-size:12px;color:var(--text);" />
+          <input id="osPincodeInput" type="text" inputmode="numeric" maxlength="6" placeholder="Pincode" aria-label="Your pincode" value="${esc(userPincode)}" style="width:66px;min-height:32px;padding:2px 6px;border:1px solid var(--border);border-radius:6px;background:var(--surface);font-family:'Geist Mono',monospace;font-size:12px;color:var(--text);" />
         </div>
       </div>
+
+      <div id="osPincodeNote" style="margin-bottom:8px;font-size:12px;color:var(--muted);">${esc(pincodeNote())}</div>
 
       <button class="os-btn-compare" id="osBtnCompare" ${isComparing ? "disabled" : ""}>
         ${isComparing ? '<span class="spinner"></span> Comparing across stores...' : "Compare across stores"}
@@ -608,7 +771,7 @@
                     ${row.isCurrent ? `<span class="os-badge" style="margin-left:4px;">Here</span>` : ""}
                     ${row.confirmed ? "" : `<span class="os-badge" style="margin-left:4px;">Not confirmed</span>`}
                   </td>
-                  <td style="color:${row.inStock ? "var(--muted)" : "var(--danger)"};">${esc(row.eta)}</td>
+                  <td style="color:${row.inStock ? "var(--muted)" : "var(--danger)"};"><span data-eta="${esc(row.eta)}">${esc(userPincode ? row.eta : "Set your pincode")}</span></td>
                   <td class="os-mono">${fmt(row.price)}</td>
                   <td style="text-align:right;">${
                     row.isCurrent
@@ -630,8 +793,10 @@
         </div>` : "").join("")}
     </div>`;
 
+    bodyHtml += `<div class="os-section" id="osSavings" style="font-size:12px;"></div>`;
+
     const dashUrl = a.canonical_product_id
-      ? `http://localhost:3000/product/${encodeURIComponent(a.canonical_product_id)}`
+      ? `http://localhost:3000/product/${encodeURIComponent(a.canonical_product_id)}${userPincode ? `#pincode=${userPincode}` : ""}`
       : "";
 
     drawer.innerHTML = `
@@ -644,27 +809,32 @@
     `;
 
     shadow.getElementById("osClose")?.addEventListener("click", () => drawer.classList.remove("os-open"));
+    drawSavings();
     const pinInput = shadow.getElementById("osPincodeInput");
     if (pinInput) {
       pinInput.addEventListener("change", (ev) => {
         const val = String(ev.target.value || "").replace(/\D/g, "");
-        if (val.length === 6) {
-          userPincode = val;
-          try {
-            if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
-              chrome.storage.local.set({ onestop_pincode: val });
-            }
-          } catch (_) {}
+        if (val && !window.OneStopPincode.valid(val)) {
+          shadow.getElementById("osPincodeNote").textContent = "Enter a 6 digit pincode";
+          return;
         }
+        userPincode = val;
+        try {
+          if (val) chrome.storage.local.set({ onestop_pincode: val });
+          else chrome.storage.local.remove("onestop_pincode");
+        } catch (_) {}
+        showPincode();
       });
     }
     shadow.getElementById("osBtnCompare")?.addEventListener("click", () => {
       if (!currentPayload || isComparing) return;
       const pinVal = shadow.getElementById("osPincodeInput")?.value?.replace(/\D/g, "") || userPincode;
-      if (pinVal.length === 6) userPincode = pinVal;
-      currentPayload.pincode = userPincode;
+      if (window.OneStopPincode.valid(pinVal)) userPincode = pinVal;
+      currentPayload.pincode = userPincode || null;
       isComparing = true;
-      streamProgressMsg = `Checking stores & quick delivery apps for pincode ${userPincode}...`;
+      streamProgressMsg = userPincode
+        ? `Checking stores & quick delivery apps for pincode ${userPincode}...`
+        : "Checking stores. Set your pincode to include quick delivery apps.";
       renderResult(data);
       startComparison();
     });

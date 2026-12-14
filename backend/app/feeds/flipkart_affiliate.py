@@ -108,7 +108,7 @@ class FlipkartAffiliateClient:
             return None, "INR"
 
     @staticmethod
-    def _to_observation(prod: FlipkartFeedProduct, pincode: str = "411001") -> PriceObservation:
+    def _to_observation(prod: FlipkartFeedProduct, pincode: str | None = None) -> PriceObservation:
         return PriceObservation(
             value=prod.price,
             source_url=prod.product_url,
@@ -124,7 +124,7 @@ class FlipkartAffiliateClient:
             verified=True,
         )
 
-    async def fetch_product(self, url_or_fsn: str, *, pincode: str = "411001") -> FlipkartFeedResponse:
+    async def fetch_product(self, url_or_fsn: str, *, pincode: str | None = None) -> FlipkartFeedResponse:
         if not self._enabled:
             return FlipkartFeedResponse(status="disabled", detail="FLIPKART_AFFILIATE_ENABLED=false")
         if not self._id or not self._token:

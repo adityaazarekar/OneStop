@@ -56,7 +56,6 @@ services:
       OPENROUTER_MODEL: ${OPENROUTER_MODEL:-google/gemini-3.5-flash-lite}
       SEARXNG_URL: http://searxng:8080
       SERPER_API_KEY: ${SERPER_API_KEY:-}
-      DEFAULT_PINCODE: ${DEFAULT_PINCODE:-411001}
       APP_SECRET_KEY: ${APP_SECRET_KEY:-change-me-in-production}
       CORS_ORIGINS: '["http://localhost:3000"]'
     depends_on:

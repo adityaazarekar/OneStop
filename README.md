@@ -117,6 +117,5 @@ Reads URLs from `scripts/smoke_urls.txt` (5 Amazon.in + 5 Flipkart URLs), posts 
 | `OPENROUTER_MODEL` | `google/gemini-3.5-flash-lite` | OpenRouter model identifier |
 | `SEARXNG_URL` | `http://localhost:8080` | SearXNG base URL (`http://searxng:8080` inside Compose) |
 | `SERPER_API_KEY` | `""` | Optional Serper API fallback key |
-| `DEFAULT_PINCODE` | `411001` | Delivery pincode sent via Amazon session cookies |
 | `APP_SECRET_KEY` | `change-me-in-production` | App secret key (startup error in `ENV=production` if unchanged) |
 | `CORS_ORIGINS` | `["http://localhost:3000"]` | Allowed CORS origins |

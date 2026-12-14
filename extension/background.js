@@ -17,11 +17,32 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     handleStageTwoCompare(message.payload, sender.tab?.id, message.requestUrl).then(sendResponse);
     return true;
   }
+  if (message.type === "ONESTOP_SAVINGS") {
+    fetchSavings(message.body).then(sendResponse);
+    return true;
+  }
   if (message.type === "ONESTOP_ANALYZE_TAB") {
     analyzeActiveTab().then(sendResponse);
     return true;
   }
 });
+
+// Savings from approved offer rules. The wallet holds bank and product names, never card numbers.
+async function fetchSavings(body) {
+  try {
+    const resp = await fetch(`${API_BASE}/savings`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(15000),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (resp.ok) return { success: true, result: data };
+    return { success: false, error: typeof data.detail === "string" ? data.detail : `Backend returned ${resp.status}` };
+  } catch (err) {
+    return { success: false, error: "Savings unavailable: is the OneStop backend running?" };
+  }
+}
 
 // Stage 1: Auto analysis (Zero extra store requests)
 async function handleStageOnePayload(payload, tabId, requestUrl) {

@@ -1,5 +1,6 @@
 from app.models.authorized_seller import AuthorizedSeller
 from app.models.bank_offer_rule import BankOfferRule
+from app.models.offer_rule import OfferRuleRow
 from app.models.base import Base
 from app.models.canonical_product import CanonicalProduct
 from app.models.credit_card import CreditCard
@@ -14,6 +15,7 @@ __all__ = [
     "AuthorizedSeller",
     "AttributeAlias",
     "BankOfferRule",
+    "OfferRuleRow",
     "CanonicalProduct",
     "CreditCard",
     "DecisionTrace",

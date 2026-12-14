@@ -21,7 +21,23 @@ from pydantic import BaseModel, Field
 
 TWOPLACES = Decimal("0.01")
 _UPTO_RE = re.compile(r"\bup\s*to\b", re.I)
-_CROSS_SELL_RE = re.compile(r"\b(when bought with|bundle with|add-on|cross[- ]sell|combo only)\b", re.I)
+CROSS_SELL_WORDS = r"when bought with|bundle with|add-on|cross[- ]sell|combo only"
+_CROSS_SELL_RE = re.compile(rf"\b({CROSS_SELL_WORDS})\b", re.I)
+_UPTO_AMOUNT_RE = re.compile(r"\bup\s*to\s*(?:rs\.?|inr|₹)?\s*(\d[\d,]*(?:\.\d+)?)\s*(%|percent)?", re.I)
+
+
+def upto_problem(clause: str, value: Decimal, cap: Decimal | None) -> str | None:
+    """"10% off up to 1,500" states a fixed rate and a cap. "Up to 10% off" states no rate at all."""
+    hits = _UPTO_AMOUNT_RE.findall(clause)
+    if len(hits) < len(_UPTO_RE.findall(clause)):
+        return "open 'up to' claim"
+    for amount, percent in hits:
+        n = Decimal(amount.replace(",", ""))
+        if percent or value <= 0 or n == value:
+            return "the rate itself is 'up to'"
+        if cap != n:
+            return "the 'up to' amount must be the cap"
+    return None
 
 
 def q2(val: Decimal | int | str) -> Decimal:
@@ -128,7 +144,7 @@ def evaluate_offers_five_gates(
             logs.append(GateDecisionLog(rule_id=r.rule_id, accepted_for_instant=False, accepted_for_post_purchase=False,
                                         rejected_gate="gate1_span_unverified", reason="raw_terms_span not verified"))
             continue
-        if r.is_upto_ambiguous or _UPTO_RE.search(r.raw_terms_span):
+        if r.is_upto_ambiguous or upto_problem(r.raw_terms_span, r.value, r.max_discount_cap):
             logs.append(GateDecisionLog(rule_id=r.rule_id, accepted_for_instant=False, accepted_for_post_purchase=False,
                                         rejected_gate="gate1_upto_rejected", reason="ambiguous 'up to' claim rejected"))
             continue
@@ -220,7 +236,6 @@ def ingest_terms_markdown_to_rule(
     """Deterministically parse bank T&C text/markdown (e.g. converted via markitdown from a bank PDF)
     into a pending (`human_approved=False`) VersionedOfferRule."""
     span = " ".join(markdown_text.strip().split())
-    is_upto = bool(_UPTO_RE.search(span))
     is_cross = bool(_CROSS_SELL_RE.search(span))
     is_cashback = bool(re.search(r"\bcashback\b", span, re.I))
     is_emi = bool(re.search(r"\bemi\s+only|on\s+emi\s+transactions\b", span, re.I))
@@ -254,7 +269,7 @@ def ingest_terms_markdown_to_rule(
         max_discount_cap=cap,
         min_spend=min_s,
         emi_only=is_emi,
-        is_upto_ambiguous=is_upto,
+        is_upto_ambiguous=bool(upto_problem(span, val, cap)),
         is_cross_sell_bundle=is_cross,
         valid_from=valid_from,
         valid_to=valid_to,

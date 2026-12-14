@@ -310,7 +310,7 @@ def test_universal_15_domain_discovery_and_shopify_woocommerce_tier0():
 async def test_quick_commerce_unit_price_fees_and_pincode_location():
     """Verify Quick-Commerce unit-price (`₹/100g`, `₹/100ml`, `₹/unit`), fee math, and pincode resolver."""
     assert sanitize_pincode("411001") == "411001"
-    assert sanitize_pincode("invalid") == "411001"
+    assert sanitize_pincode("invalid") is None
     loc = await resolve_pincode_location("411001")
     assert loc["city"] == "Pune"
     assert loc["lat"] == pytest.approx(18.5204, abs=0.05)

@@ -101,11 +101,10 @@ PINCODE_PREFIX_REGIONS: dict[str, tuple[float, float, str]] = {
 }
 
 
-def sanitize_pincode(pincode: str | None) -> str:
-    raw = re.sub(r"\D", "", str(pincode or ""))
-    if len(raw) == 6 and raw[0] in "123456789":
-        return raw
-    return settings.default_pincode or "411001"
+def sanitize_pincode(pincode: str | None) -> str | None:
+    """A six digit Indian pincode, or None. There is no default: the server never picks an address."""
+    raw = re.sub(r"\s", "", str(pincode or ""))
+    return raw if re.fullmatch(r"[1-9]\d{5}", raw) else None
 
 
 async def resolve_pincode_location(
@@ -117,6 +116,8 @@ async def resolve_pincode_location(
 ) -> dict[str, Any]:
     """Resolve Indian 6-digit pincode to `(lat, lon, city, area)` with 30-day Redis cache."""
     pin = sanitize_pincode(pincode)
+    if pin is None:
+        return {"pincode": None, "lat": lat, "lon": lon, "city": None, "area": None}
     if lat is not None and lon is not None:
         return {"pincode": pin, "lat": float(lat), "lon": float(lon), "city": "Custom", "area": pin}
 
@@ -136,7 +137,7 @@ async def resolve_pincode_location(
             pass
 
     prefix = pin[:2]
-    plat, plon, city = PINCODE_PREFIX_REGIONS.get(prefix, (18.5204, 73.8567, "India"))
+    plat, plon, city = PINCODE_PREFIX_REGIONS.get(prefix, (None, None, None))
     loc = {"pincode": pin, "lat": plat, "lon": plon, "city": city, "area": f"Pincode {pin}"}
 
     if redis_client is not None:
@@ -274,7 +275,7 @@ def detect_qc_platform_key(url_or_retailer: str) -> str | None:
 def build_qc_quote_from_payload(
     payload: ClientPayload,
     *,
-    pincode: str,
+    pincode: str | None,
     platform_key: str | None = None,
     eta_override: str | None = None,
     surge_fee: float = 0.0,
@@ -335,6 +336,8 @@ async def discover_quick_commerce_quotes(
     from app.services.shopping_discovery import build_normalized_query
 
     pin = sanitize_pincode(pincode)
+    if pin is None:  # delivery apps are only meaningful for an address the user gave
+        return []
     await resolve_pincode_location(pin, redis_client=redis_client)
     query = build_normalized_query(payload)
     if len(query) < 3:

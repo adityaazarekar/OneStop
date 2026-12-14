@@ -222,7 +222,8 @@ async def run_quick_commerce_compare(
     await publish_sse_event(
         job_id,
         "progress",
-        {"stage": "quick_commerce_started", "message": f"Checking quick delivery apps for pincode {pin}..."},
+        {"stage": "quick_commerce_started",
+         "message": f"Checking quick delivery apps for pincode {pin}..." if pin else "Set your pincode to check quick delivery apps."},
         redis_client=r,
     )
     quotes = await discover_quick_commerce_quotes(

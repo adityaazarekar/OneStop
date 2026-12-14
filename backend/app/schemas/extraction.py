@@ -150,7 +150,7 @@ class QuickCommerceQuote(BaseModel):
     app_name: str
     title: str
     url: str
-    pincode: str = "411001"
+    pincode: str | None = None
     selling_price: float
     mrp: float | None = None
     pack_size: str | None = None
@@ -578,13 +578,13 @@ class DiscoverStoresResponse(BaseModel):
 
 class CompareAllStoresRequest(BaseModel):
     payload: ClientPayload
-    pincode: str = "411001"
+    pincode: str | None = None
     user_card_ids: list[str] = Field(default_factory=list)
 
 
 class CompareAllStoresResponse(BaseModel):
     job_id: str
-    pincode: str
+    pincode: str | None = None
     cached_stores: list[CompetitorQuote] = Field(default_factory=list)
     cached_quick_commerce: list[QuickCommerceQuote] = Field(default_factory=list)
 

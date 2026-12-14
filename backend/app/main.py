@@ -13,6 +13,7 @@ from fastapi.responses import JSONResponse
 
 from app.fetch.guards import ServerFetchRefused
 from app.api.v1.routes import router as api_v1_router
+from app.api.v1.savings import router as savings_router
 from app.config import settings
 from app.scrapers.base_scraper import close_scraper_sessions
 from app.services.llm_parser import get_llm_parser, get_llm_status
@@ -93,6 +94,7 @@ app.add_middleware(
 )
 
 app.include_router(api_v1_router)
+app.include_router(savings_router)
 
 
 @app.get("/health")

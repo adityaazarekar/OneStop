@@ -101,6 +101,11 @@ router = APIRouter(prefix="/api/v1", tags=["v1"])
 # ── Helpers ──────────────────────────────────
 
 
+def _counted_live_offers(offers: list | None) -> list:
+    """Offer text from a store page only ever adds its fees. Discounts count through approved rules."""
+    return [o for o in offers or [] if o.offer_type == "fee"]
+
+
 def _card_to_cardlike(card: CreditCard) -> CardLike:
     """Adapt SQLAlchemy CreditCard → CardLike protocol."""
     cl = CardLike()
@@ -363,7 +368,7 @@ async def _run_analysis_pipeline(
         listed_price=listed,
         coupon_discount=0.0,
         platform_fee=round((payload.delivery_fee or 0.0) + (payload.handling_fee or 0.0), 2),
-        bank_offers=parsed_offers,
+        bank_offers=[],
         user_cards=user_cards,
         retailer=payload.retailer,
         all_cards=all_cards,
@@ -374,11 +379,11 @@ async def _run_analysis_pipeline(
     try:
         stacked_offers = compute_stacked_offer_price(
             listed_price=listed,
-            raw_coupons=payload.raw_coupons or [],
-            bank_offers=parsed_offers,
+            raw_coupons=[],
+            bank_offers=[],
             user_cards=user_cards,
             retailer=payload.retailer or "amazon_in",
-            raw_live_offers=payload.raw_live_offers or [],
+            raw_live_offers=_counted_live_offers(payload.raw_live_offers),
             delivery_fee=payload.delivery_fee or 0.0,
             handling_fee=payload.handling_fee or 0.0,
             all_cards=all_cards,
@@ -408,12 +413,12 @@ async def _run_analysis_pipeline(
         )
         cash_vs_points = compute_cash_vs_points_report(
             listed_price=listed,
-            raw_coupons=payload.raw_coupons or [],
-            bank_offers=parsed_offers,
+            raw_coupons=[],
+            bank_offers=[],
             user_cards=user_cards,
             retailer=payload.retailer or "amazon_in",
             verified_rules=verified_rules,
-            raw_live_offers=payload.raw_live_offers or [],
+            raw_live_offers=_counted_live_offers(payload.raw_live_offers),
             delivery_fee=payload.delivery_fee or 0.0,
             handling_fee=payload.handling_fee or 0.0,
             unowned_cards=unowned_cards,
@@ -660,7 +665,7 @@ async def _run_analysis_pipeline(
     qc_quotes: list[QuickCommerceQuote] = []
     qc_key = detect_qc_platform_key(payload.url) or detect_qc_platform_key(payload.retailer)
     if qc_key:
-        qc_q = build_qc_quote_from_payload(payload, pincode=payload.pincode or "411001", platform_key=qc_key)
+        qc_q = build_qc_quote_from_payload(payload, pincode=sanitize_pincode(payload.pincode), platform_key=qc_key)
         if qc_q:
             qc_quotes.append(qc_q)
 
@@ -900,9 +905,9 @@ async def calculate_effective_price(
 
     opt = calculate_effective_prices(
         listed_price=req.listed_price,
-        coupon_discount=req.coupon_discount,
+        coupon_discount=0.0,
         platform_fee=req.platform_fee,
-        bank_offers=req.bank_offers,
+        bank_offers=[],
         user_cards=user_cards,
         retailer=req.retailer,
         all_cards=all_cards,
@@ -1068,38 +1073,14 @@ async def get_product_details(
         cheapest_price = cheapest_listing.current_listed_price
         parser = await get_llm_parser()
 
-        bank_offer_schemas = [
-            BankOfferRule(
-                bank_name=bo.bank_name,
-                card_type=bo.card_type if bo.card_type in ("credit", "debit", "both", "emi") else None,
-                min_txn_amount=bo.min_txn_amount or 0.0,
-                discount_flat=bo.discount_flat or 0.0,
-                discount_pct=bo.discount_pct or 0.0,
-                max_discount_cap=bo.max_discount_cap or 0.0,
-                excluded_cards=(bo.excluded_cards or {}).get("excluded", []) if isinstance(bo.excluded_cards, dict) else [],
-                summary=bo.raw_terms or f"{bo.bank_name} discount",
-            )
-            for bo in (cheapest_listing.bank_offer_rules or [])
-        ]
-
-        live_offers_for_stack = [
-            LiveOfferRaw(
-                title=f"{bo.bank_name} Instant Discount",
-                offer_type="bank",
-                raw_text=bo.raw_terms or f"{bo.bank_name} discount",
-                source="live_page",
-                conditions=f"Min txn ₹{bo.min_txn_amount}",
-            )
-            for bo in (cheapest_listing.bank_offer_rules or [])
-        ]
         try:
             stacked = compute_stacked_offer_price(
                 listed_price=cheapest_price,
                 raw_coupons=[],
-                bank_offers=bank_offer_schemas,
+                bank_offers=[],
                 user_cards=wallet_cards,
                 retailer=cheapest_listing.retailer,
-                raw_live_offers=live_offers_for_stack,
+                raw_live_offers=[],
                 delivery_fee=0.0,
                 handling_fee=0.0,
                 all_cards=all_db_cards,
@@ -1126,11 +1107,11 @@ async def get_product_details(
             cvp_obj = compute_cash_vs_points_report(
                 listed_price=cheapest_price,
                 raw_coupons=[],
-                bank_offers=bank_offer_schemas,
+                bank_offers=[],
                 user_cards=wallet_cards,
                 retailer=cheapest_listing.retailer,
                 verified_rules=verified_rules,
-                raw_live_offers=live_offers_for_stack,
+                raw_live_offers=[],
                 delivery_fee=0.0,
                 handling_fee=0.0,
                 unowned_cards=unowned_cards,

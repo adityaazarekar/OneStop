@@ -71,7 +71,8 @@ export default function ProductDecisionPage({ params }: PageProps) {
   const [effectiveData, setEffectiveData] = useState<any>(null);
   const [refreshingTerms, setRefreshingTerms] = useState(false);
 
-  const [pincode, setPincode] = useState<string>("411001");
+  const [pincode, setPincode] = useState<string>("");
+  const pinOk = /^[1-9]\d{5}$/.test(pincode);
   const [storePhase, setStorePhase] = useState<ComparePhase>("idle");
   const [searchMessage, setSearchMessage] = useState<string>("");
   const [storesListed, setStoresListed] = useState(false);
@@ -84,7 +85,17 @@ export default function ProductDecisionPage({ params }: PageProps) {
   const esRef = useRef<EventSource | null>(null);
   const runRef = useRef(0);
   const startedRef = useRef(0);
-  const lastPinRef = useRef("");
+  const lastPinRef = useRef<string | null>(null);
+
+  // The pincode the user typed, from the extension's link or saved in this browser. Never a default.
+  useEffect(() => {
+    const fromLink = new URLSearchParams(window.location.hash.slice(1)).get("pincode");
+    const saved = fromLink || localStorage.getItem("onestop_pincode") || "";
+    if (/^[1-9]\d{5}$/.test(saved)) setPincode(saved);
+  }, []);
+  useEffect(() => {
+    if (pinOk) localStorage.setItem("onestop_pincode", pincode);
+  }, [pincode, pinOk]);
   const autoRanRef = useRef<string | null>(null);
   const [quickCommerceQuotes, setQuickCommerceQuotes] = useState<QuickCommerceQuote[]>([]);
 
@@ -168,8 +179,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
   const handleStreamAllStores = async () => {
     if (!product) return;
     const primaryListing = product.listings?.[0];
-    const cleanPin = pincode.replace(/\D/g, "").slice(0, 6) || "411001";
-    setPincode(cleanPin);
+    const cleanPin = pinOk ? pincode : "";
 
     // A newer run makes any earlier stream irrelevant
     const runId = ++runRef.current;
@@ -214,7 +224,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
           brand: product.brand,
           listed_price: primaryListing?.current_listed_price,
           variant_specs: product.variant_specs || {},
-          pincode: cleanPin,
+          pincode: cleanPin || null,
         },
         cleanPin,
         selectedIds
@@ -316,7 +326,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
 
   // Re-check when the delivery pincode changes
   useEffect(() => {
-    if (pincode.length !== 6 || !lastPinRef.current || pincode === lastPinRef.current) return;
+    if (!pinOk || lastPinRef.current === null || pincode === lastPinRef.current) return;
     const t = setTimeout(handleStreamAllStores, 700);
     return () => clearTimeout(t);
   }, [pincode]);
@@ -496,7 +506,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
           store: s.store_name || retailerLabel(s.retailer),
           subtext: s.seller_name || "Seller not stated",
           price,
-          delivery: s.in_stock === false ? "Out of stock" : eta,
+          delivery: !pinOk ? "Set your pincode" : s.in_stock === false ? "Out of stock" : eta,
           trustScore: s.peace_of_mind_score ?? null,
           inStock: s.in_stock !== false,
           isBest: false,
@@ -509,7 +519,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
       store: qc.app_name,
       subtext: "Quick delivery app · variant not checked",
       price: qc.total_payable_inr,
-      delivery: qc.in_stock ? qc.eta_minutes_label : "Out of stock",
+      delivery: !pinOk ? "Set your pincode" : qc.in_stock ? qc.eta_minutes_label : "Out of stock",
       trustScore: null,
       inStock: qc.in_stock,
       isBest: false,
@@ -665,6 +675,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
             <h2 className="text-[20px] font-semibold text-text">Store comparison</h2>
             <p className="text-[13px] text-muted mt-0.5">
               {`${unifiedRows.length} verified price${unifiedRows.length === 1 ? "" : "s"}`}
+              {!pinOk && " · Set your pincode for delivery and quick delivery apps"}
             </p>
           </div>
 
@@ -676,7 +687,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
               value={pincode}
               onChange={(e) => setPincode(e.target.value.replace(/\D/g, ""))}
               className="w-20 min-h-[40px] px-2.5 rounded-[8px] border border-border bg-surface text-center font-mono text-[13px] tabular-nums text-text focus:border-accent focus:outline-none"
-              placeholder="411001"
+              placeholder="Pincode"
             />
 
             <Button

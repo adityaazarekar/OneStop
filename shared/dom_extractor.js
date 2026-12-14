@@ -1399,8 +1399,36 @@
     data.url = window.location.href;
     data.extracted_at = new Date().toISOString();
     data.source = "extension";
+    data.page_pincode = readPagePincode(document);
     return data;
   }
+
+  // The pincode the store page itself shows. Only delivery widgets are read, never the whole page.
+  var PINCODE_SELECTORS = [
+    "#glow-ingress-line2", "#contextualIngressPtLabel_deliveryShortLine", "input#pincodeInputId",
+    'input[placeholder*="incode" i]', 'input[name*="incode" i]', '[class*="delivery-location" i]',
+    '[data-testid*="pincode" i]'
+  ];
+  function validPincode(v) {
+    return /^[1-9]\d{5}$/.test(String(v || ""));
+  }
+  function readPagePincode(doc) {
+    for (var i = 0; i < PINCODE_SELECTORS.length; i++) {
+      var els = [];
+      try { els = Array.from(doc.querySelectorAll(PINCODE_SELECTORS[i])); } catch (_) {}
+      for (var j = 0; j < els.length; j++) {
+        var m = String(els[j].value || els[j].textContent || "").match(/(?:^|\D)([1-9]\d{2}\s?\d{3})(?!\d)/);
+        if (m) return m[1].replace(/\s/g, "");
+      }
+    }
+    return null;
+  }
+  function pincodeNote(saved, page) {
+    if (!validPincode(saved)) return "Set your pincode";
+    if (!page) return "Pincode not shown on this page";
+    return page === saved ? "Confirmed for your pincode" : "Page used pincode " + page;
+  }
+  window.OneStopPincode = { valid: validPincode, read: readPagePincode, note: pincodeNote };
 
   // Expose globally for content_script.js (SPA watcher) and popup scripting calls
   window.OneStopExtractDOM = extractDOM;

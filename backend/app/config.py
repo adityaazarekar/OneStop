@@ -26,7 +26,6 @@ class Settings(BaseSettings):
     serp_mode: Literal["live", "replay"] = "live"
     max_serper_credits_per_product: int = 3
     max_llm_usd_per_run: float = 0.50
-    default_pincode: str = "411001"
     price_obs_max_age_seconds: int = 3600
     domain_routing_overrides_json: str = ""
     flipkart_affiliate_id: str = ""
@@ -48,6 +47,7 @@ class Settings(BaseSettings):
     quickcommerce_api_key: str = ""
     scrapingdog_api_key: str = ""
     app_secret_key: str = "change-me-in-production"
+    admin_token: str = ""  # needed to import or approve offer rules; empty means nobody can
     cors_origins: list[str] = Field(default=["http://localhost:3000", "http://127.0.0.1:3000"])
     # Host header allow-list (stops DNS rebinding). "test"/"testserver" are the in-process test clients.
     allowed_hosts: list[str] = Field(default=["localhost", "127.0.0.1", "test", "testserver"])
