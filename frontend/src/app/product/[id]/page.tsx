@@ -77,6 +77,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
   const [storesListed, setStoresListed] = useState(false);
   const [storeProgress, setStoreProgress] = useState<StoreProgress[]>([]);
   const [liveStores, setLiveStores] = useState<StoreRankingChoice[]>([]);
+  const [confirmLinks, setConfirmLinks] = useState<{ store_name: string; url: string; title: string }[]>([]);
   const [elapsedMs, setElapsedMs] = useState(0);
   const [loadInfo, setLoadInfo] = useState<{ elapsedMs: number } | null>(null);
   const streamingStores = storePhase === "running";
@@ -181,7 +182,8 @@ export default function ProductDecisionPage({ params }: PageProps) {
     setSearchMessage("");
     setStoresListed(false);
     setStoreProgress([]);
-    setLiveStores([]);
+    setConfirmLinks([]);
+      setLiveStores([]);
     setQuickCommerceQuotes([]);
 
     const finish = (phase: ComparePhase) => {
@@ -238,6 +240,9 @@ export default function ProductDecisionPage({ params }: PageProps) {
           d.stores.forEach((s: { domain: string; label: string }) =>
             upsert({ domain: s.domain, label: s.label, status: "queued" })
           );
+        }
+        if (d.stage === "confirm_link") {
+          setConfirmLinks((prev) => (prev.some((x) => x.url === d.url) ? prev : [...prev, d]));
         }
         if (d.stage === "store_checking" || d.stage === "qc_checking") {
           upsert({ domain: d.domain, label: d.label, status: "checking", quick: d.stage === "qc_checking" });
@@ -844,6 +849,18 @@ export default function ProductDecisionPage({ params }: PageProps) {
           </>
         )}
 
+        {confirmLinks.length > 0 && (
+          <ul className="mt-3 space-y-1 text-[13px] text-muted">
+            {confirmLinks.map((c) => (
+              <li key={c.url} className="flex justify-between gap-3">
+                <span className="truncate">{c.store_name} · {c.title}</span>
+                <a href={c.url} target="_blank" rel="noopener noreferrer" className="text-accent">
+                  Open to confirm
+                </a>
+              </li>
+            ))}
+          </ul>
+        )}
         {otherVariantStores.length > 0 && (
           <details className="border-t border-border pt-3">
             <summary className="cursor-pointer text-[13px] font-medium text-muted">

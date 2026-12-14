@@ -51,6 +51,12 @@ def _resolve_ips(host: str) -> list[str]:
     return [info[4][0] for info in socket.getaddrinfo(host, None)]
 
 
+def extension_only(url: str) -> bool:
+    """A store whose terms forbid server reading; the user opens it and the extension reads it."""
+    host = (urlparse((url or "").strip()).hostname or "").lower().rstrip(".")
+    return any(host == d or host.endswith("." + d) for d in NO_SERVER_FETCH_DOMAINS)
+
+
 def server_fetch_refusal(url: str) -> str | None:
     """Reason the server must not request `url`, or None when it may."""
     try:
@@ -66,7 +72,7 @@ def check_server_fetch(url: str) -> None:
     host = (parsed.hostname or "").lower().rstrip(".")
     if parsed.scheme not in ("http", "https") or not host:
         raise ServerFetchRefused("only public http(s) URLs can be fetched")
-    if any(host == d or host.endswith("." + d) for d in NO_SERVER_FETCH_DOMAINS):
+    if extension_only(url):
         raise ServerFetchRefused(f"{host} is read only through the browser extension")
     if host == "localhost" or host.endswith((".localhost", ".local", ".internal")):
         raise ServerFetchRefused("private host")

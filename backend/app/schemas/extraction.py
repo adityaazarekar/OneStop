@@ -558,9 +558,18 @@ class DiscoverStoresRequest(BaseModel):
     pincode: str | None = None
 
 
+class ConfirmLink(BaseModel):
+    """A store page the server may not read: shown as "open to confirm", with no price, never ranked."""
+    retailer: str
+    store_name: str
+    url: str
+    title: str = ""
+
+
 class DiscoverStoresResponse(BaseModel):
     query: str
     quotes: list[CompetitorQuote] = Field(default_factory=list)
+    confirm_links: list[ConfirmLink] = Field(default_factory=list)
     quick_commerce_quotes: list[QuickCommerceQuote] = Field(default_factory=list)
     rejected_count: int = 0
     cached: bool = False

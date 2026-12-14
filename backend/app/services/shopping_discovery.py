@@ -26,10 +26,10 @@ import redis.asyncio as aioredis
 
 from app.config import settings
 from app.discovery.domain_reputation import learned_status, refresh_snapshot
+from app.fetch.guards import extension_only
 from app.matching.live_gate import gate_live_candidate, title_variant_alignment
 from app.matching.shadow import log_shadow_decision
-from app.schemas.extraction import ClientPayload, CompetitorQuote, DiscoverStoresResponse
-from app.scrapers import get_scraper
+from app.schemas.extraction import ClientPayload, CompetitorQuote, ConfirmLink, DiscoverStoresResponse
 from app.services.product_identity import extract_model_codes, induce_product_identity_sync, model_codes_match
 from app.services.product_matcher import (
     classify_store_candidate,
@@ -396,15 +396,6 @@ def _codes_in(*texts: str | None) -> set[str]:
 
 
 async def _extract_store_page(url: str, *, allow_tier2: bool, redis_client) -> tuple[ClientPayload | None, str]:
-    """Dedicated Amazon/Flipkart scrapers first (the generic path reads Amazon popups as titles)."""
-    retailer = detect_retailer_key(url)
-    if retailer in ("amazon_in", "flipkart"):
-        try:
-            result = await get_scraper(url).scrape(url)
-            if result.success and result.payload is not None and result.payload.listed_price:
-                return result.payload, "dedicated_scraper"
-        except Exception as exc:
-            logger.debug("Dedicated scraper failed for %s: %s", url, exc)
     return await extract_from_url(url, allow_tier2=allow_tier2, require_transactional=True, redis_client=redis_client)
 
 
@@ -444,7 +435,7 @@ async def discover_stores(
             except Exception:
                 pass
 
-    cache_key = f"discover:v6:{hashlib.sha256(f'{query.lower()}|{payload.retailer}|{payload.title.lower()}'.encode()).hexdigest()}"
+    cache_key = f"discover:v7:{hashlib.sha256(f'{query.lower()}|{payload.retailer}|{payload.title.lower()}'.encode()).hexdigest()}"
     r = redis_client or await _get_redis()
     if r is not None:
         try:
@@ -457,6 +448,8 @@ async def discover_stores(
                 for q, s in zip(cached.quotes, stores):
                     await _emit_quote(q)
                     await _emit("store_done", {**s, "status": "found", "price": q.listed_price})
+                for link in cached.confirm_links:
+                    await _emit("confirm_link", link.model_dump())
                 return cached
         except Exception:
             pass
@@ -482,6 +475,7 @@ async def discover_stores(
     )
 
     quotes: list[CompetitorQuote] = []
+    confirm_links: list[ConfirmLink] = []
     rejected_count = 0
     errors: list[str] = []
     stores = [
@@ -511,6 +505,14 @@ async def discover_stores(
                 rejected_count += 1
                 await _done("not_same_model")
                 return
+
+        if extension_only(url):
+            link = ConfirmLink(retailer=detect_retailer_key(url) or store["domain"], store_name=store["label"],
+                               url=url, title=hit_title)
+            confirm_links.append(link)
+            await _emit("confirm_link", link.model_dump())
+            await _done("open_to_confirm")
+            return
 
         await _emit("store_checking", store)
         extracted, tier_info = await _extract_store_page(url, allow_tier2=idx < 6, redis_client=r)
@@ -610,12 +612,13 @@ async def discover_stores(
     response = DiscoverStoresResponse(
         query=query,
         quotes=quotes,
+        confirm_links=confirm_links,
         rejected_count=rejected_count,
         cached=False,
         errors=errors,
     )
 
-    if r is not None and quotes:
+    if r is not None and (quotes or confirm_links):
         try:
             await r.set(cache_key, response.model_dump_json(), ex=DISCOVERY_CACHE_TTL_SECONDS)
         except Exception:

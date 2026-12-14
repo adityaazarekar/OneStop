@@ -155,6 +155,7 @@
   let currentPayload = null;
   let currentAnalysis = null;
   let competitorQuotes = null;
+  let confirmLinks = [];
   let quickCommerceQuotes = [];
   let isComparing = false;
   let streamProgressMsg = "";
@@ -628,6 +629,11 @@
           </table>
         </div>
       ` : ""}
+      ${confirmLinks.map((c) => safeHref(c.url) ? `
+        <div class="os-row" style="margin-top:6px;font-size:12px;">
+          <span style="color:var(--muted);">${esc(c.store_name)}</span>
+          <a href="${safeHref(c.url)}" target="_blank" rel="noopener noreferrer" class="os-link">Open to confirm</a>
+        </div>` : "").join("")}
     </div>`;
 
     const dashUrl = a.canonical_product_id
@@ -882,6 +888,7 @@
       isComparing = false;
       if (message.data?.analysis) currentAnalysis = message.data.analysis;
       competitorQuotes = message.data?.quotes || [];
+      confirmLinks = message.data?.confirm_links || [];
       if (currentAnalysis) {
         renderResult({ success: true, analysis: currentAnalysis, payload: currentPayload });
       }

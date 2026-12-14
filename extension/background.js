@@ -263,6 +263,7 @@ async function handleStageOnePayload(payload, tabId, requestUrl) {
 async function handleStageTwoCompare(payload, tabId, requestUrl) {
   try {
     let discoveredQuotes = [];
+    let confirmLinks = [];
     // 1. Primary: Backend SearXNG + 3-Tier Scrapling + RapidFuzz discovery
     try {
       const discResp = await fetch(`${API_BASE}/discover-stores`, {
@@ -274,6 +275,7 @@ async function handleStageTwoCompare(payload, tabId, requestUrl) {
       if (discResp.ok) {
         const discData = await discResp.json();
         discoveredQuotes = discData.quotes || [];
+        confirmLinks = discData.confirm_links || [];
       }
     } catch (discErr) {
       console.warn("[OneStop] Backend discover-stores unavailable, falling back to offscreen:", discErr.message);
@@ -305,7 +307,7 @@ async function handleStageTwoCompare(payload, tabId, requestUrl) {
     });
 
     const updatedAnalysis = resp.ok ? await resp.json() : null;
-    const result = { success: true, quotes: mergedQuotes, analysis: updatedAnalysis };
+    const result = { success: true, quotes: mergedQuotes, confirm_links: confirmLinks, analysis: updatedAnalysis };
     if (tabId) chrome.tabs.sendMessage(tabId, { type: "ONESTOP_COMPETITOR_RESULTS", data: result, requestUrl });
     return result;
   } catch (err) {

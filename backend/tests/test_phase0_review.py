@@ -206,3 +206,49 @@ def test_no_default_claims_remain_in_the_source():
             if banned.search(code):
                 hits.append(f"{path.relative_to(root)}:{number}: {code.strip()[:90]}")
     assert not hits, "\n".join(hits)
+
+
+# ── Finding 3: stores the server must not read are offered as "open to confirm" ──
+
+
+@pytest.mark.asyncio
+async def test_amazon_and_flipkart_hits_become_unpriced_confirm_links(monkeypatch):
+    from app.services import shopping_discovery as sd
+
+    title = "Apple iPhone 17 Pro 256GB Silver"
+    hits = [{"url": "https://www.amazon.in/dp/B0ABCDEFGH", "title": title, "price": 1.0},
+            {"url": "https://www.flipkart.com/apple-iphone-17-pro/p/itm123", "title": title}]
+    fetched, events = [], []
+
+    async def nothing(*a, **k):
+        return None
+
+    async def searx(*a, **k):
+        return hits
+
+    async def empty(*a, **k):
+        return []
+
+    async def extract(url, **k):
+        fetched.append(url)
+        return None, "no_price"
+
+    async def progress(event, data):
+        events.append((event, data))
+
+    monkeypatch.setattr(sd, "_get_redis", nothing)
+    monkeypatch.setattr(sd, "refresh_snapshot", nothing)
+    monkeypatch.setattr(sd, "_query_searxng", searx)
+    monkeypatch.setattr(sd, "_query_serper_shopping", empty)
+    monkeypatch.setattr(sd, "extract_from_url", extract)
+
+    response = await sd.discover_stores(
+        ClientPayload(retailer="croma", url="https://www.croma.com/p/1", title=title, listed_price=100000),
+        progress_callback=progress,
+    )
+
+    assert fetched == [] and response.quotes == []
+    assert {link.url for link in response.confirm_links} == {h["url"] for h in hits}
+    assert all("price" not in link.model_dump() for link in response.confirm_links)
+    assert sum(1 for e, _ in events if e == "confirm_link") == 2
+    assert all(d["price"] is None for e, d in events if e == "store_done")

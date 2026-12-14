@@ -16,6 +16,7 @@ export type StoreStatus =
   | "no_price"
   | "not_available"
   | "blocked"
+  | "open_to_confirm"
   | "timeout";
 
 export interface StoreProgress {
@@ -50,6 +51,7 @@ const STATUS_TEXT: Record<StoreStatus, string> = {
   no_price: "no price on page",
   not_available: "not sold there",
   blocked: "blocked the request",
+  open_to_confirm: "open to confirm",
   timeout: "too slow",
 };
 
