@@ -604,3 +604,72 @@ def test_migration_sets_aside_saved_offers_and_can_be_undone(monkeypatch):
     assert read() == []
     mig.downgrade()
     assert read() == [(1, 5000.0)]
+
+
+# ── Finding 8: every fetcher itself refuses a refused address, without sending a request ──
+
+REFUSED = ["https://www.amazon.in/dp/B0TEST", "https://www.flipkart.com/p/x", "http://127.0.0.1:6379/",
+           "http://169.254.169.254/latest/meta-data/", "file:///etc/passwd",
+           "https://amzn.in/d/abc", "https://fkrt.it/abc"]
+
+
+@pytest.fixture
+def network(monkeypatch):
+    """Record every attempt to reach the network through any client the fetchers use."""
+    import crawl4ai
+    import curl_cffi.requests
+    import httpx
+    import playwright.async_api
+    import scrapling.fetchers
+
+    sent = []
+
+    def sends(name):
+        def record(*a, **k):
+            sent.append(name)
+            raise AssertionError(f"{name} reached the network")
+
+        return record
+
+    for target, attr in [(scrapling.fetchers.Fetcher, "get"), (scrapling.fetchers, "StealthySession"),
+                         (crawl4ai, "AsyncWebCrawler"), (playwright.async_api, "async_playwright"),
+                         (curl_cffi.requests, "AsyncSession")]:
+        monkeypatch.setattr(target, attr, sends(attr))
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", sends("httpx-async"))
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", sends("httpx"))
+    return sent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("url", REFUSED)
+async def test_every_fetcher_refuses(network, monkeypatch, url):
+    from app.fetch import robots
+    from app.fetch.alterlab import AlterLabProvider
+    from app.fetch.guards import ServerFetchRefused
+    from app.fetch.providers import LocalProvider
+    from app.fetch.stores import InMemoryUsageStore
+    from app.scrapers import base_scraper
+    from app.scrapers.generic import GenericScraper
+    from app.services import live_terms_engine, universal_scraper
+
+    async def no_redis():
+        raise ConnectionError
+
+    monkeypatch.setattr(base_scraper, "get_redis", no_redis)
+    monkeypatch.setattr(base_scraper.settings, "scraper_mode", "live")
+
+    local = await LocalProvider().fetch(url)
+    assert local.html is None and local.error.startswith("refused:")
+    paid = await AlterLabProvider(InMemoryUsageStore(), api_key="k", enabled=True).fetch(url)
+    assert paid.html is None and paid.error.startswith("refused:")
+    with pytest.raises(ServerFetchRefused):
+        await GenericScraper().fetch_page(url)
+    assert universal_scraper._tier0_json_sync(url) == (0, None)
+    assert universal_scraper._tier1_fetch_sync(url)[2] == ""
+    assert (await universal_scraper._tier2_stealthy_fetch(url))[2] == ""
+    assert (await universal_scraper.extract_from_url(url))[0] is None
+    assert live_terms_engine._fast_http_tc_text_sync(url) == ""
+    assert await live_terms_engine._crawl_fit_markdown(url) == ""
+    with pytest.raises(Exception):
+        await robots._default_fetcher(url)
+    assert network == []
