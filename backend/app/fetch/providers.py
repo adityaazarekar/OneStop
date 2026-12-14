@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from app.fetch.guards import server_fetch_refusal
+from app.fetch.guards import ServerFetchRefused, follow_checked_async, server_fetch_refusal
 from app.config import settings
 from app.fetch.contracts import FetchAttempt, FetchProvider, FetchResult, FunnelOutcome
 from app.fetch.guards import CircuitBreaker, DomainLimiter
@@ -30,11 +30,13 @@ class LocalProvider:
         proxies = {"http": settings.scraper_proxy_url, "https": settings.scraper_proxy_url} if settings.scraper_proxy_url else None
         try:
             async with AsyncSession(impersonate="chrome", proxies=proxies) as s:
-                r = await s.get(url, timeout=self._timeout, allow_redirects=True)
+                r, final_url = await follow_checked_async(
+                    lambda u: s.get(u, timeout=self._timeout, allow_redirects=False), url
+                )
+        except ServerFetchRefused as exc:
+            return FetchResult(url=url, provider=self.name, error=f"refused:{exc}")
         except Exception as exc:  # network layer: classify, never raise
             return FetchResult(url=url, provider=self.name, error=f"network:{type(exc).__name__}")
-        if reason := server_fetch_refusal(str(getattr(r, "url", url) or url)):
-            return FetchResult(url=url, provider=self.name, error=f"refused:{reason}")
         html = r.text or ""
         blocked = r.status_code in (403, 429, 503) or (self._is_block is not None and self._is_block(html, "", url))
         return FetchResult(url=url, provider=self.name, html=html or None, status_code=r.status_code,

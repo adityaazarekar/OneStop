@@ -27,7 +27,7 @@ from datetime import datetime, timezone
 import httpx
 import redis.asyncio as aioredis
 
-from app.fetch.guards import server_fetch_refusal
+from app.fetch.guards import follow_checked, guard_browser_route, server_fetch_refusal
 from app.config import settings
 from app.schemas.extraction import VerifiedPaymentRule
 from app.services.card_optimizer import CardLike
@@ -181,7 +181,9 @@ def _fast_http_tc_text_sync(url: str, timeout: float = 7.0) -> str:
         from bs4 import BeautifulSoup
         from scrapling.fetchers import Fetcher
 
-        resp = Fetcher.get(url, stealthy_headers=True, follow_redirects=True, timeout=timeout)
+        resp, _ = follow_checked(
+            lambda u: Fetcher.get(u, stealthy_headers=True, follow_redirects=False, timeout=timeout), url
+        )
         status = int(getattr(resp, "status", 200) or 200)
         if status != 200:
             return ""
@@ -296,7 +298,12 @@ async def _crawl_fit_markdown(url: str, redis_client=None) -> str:
             page_timeout=12000,
             verbose=False,
         )
+        async def _guard_context(page, context, **_):
+            await context.route("**/*", guard_browser_route)
+            return page
+
         async with AsyncWebCrawler(config=browser_cfg) as crawler:
+            crawler.crawler_strategy.set_hook("on_page_context_created", _guard_context)
             res = await crawler.arun(url=url, config=run_cfg)
             if not res or not res.success:
                 logger.warning("Crawl4AI unsuccessful for %s (status=%s)", url, getattr(res, "status_code", "unknown"))

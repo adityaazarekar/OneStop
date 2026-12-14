@@ -252,3 +252,230 @@ async def test_amazon_and_flipkart_hits_become_unpriced_confirm_links(monkeypatc
     assert all("price" not in link.model_dump() for link in response.confirm_links)
     assert sum(1 for e, _ in events if e == "confirm_link") == 2
     assert all(d["price"] is None for e, d in events if e == "store_done")
+
+
+# ── Finding 4: no fetcher follows a redirect before checking it ──
+
+PRIVATE = "http://127.0.0.1:6379/"
+PUBLIC = "https://store.example.com/p/1"
+
+
+class _Site:
+    """A public page that redirects to a private address. Records every URL actually requested."""
+
+    def __init__(self):
+        self.requested = []
+
+    def get(self, url, follows):
+        self.requested.append(url)
+        if url != PUBLIC:
+            return SimpleNamespace(status=200, status_code=200, headers={}, url=url, text="private", html_content="private")
+        if follows:  # a real client would now request the target itself
+            return self.get(PRIVATE, follows)
+        return SimpleNamespace(status=302, status_code=302, headers={"location": PRIVATE}, url=url, text="",
+                               html_content="")
+
+
+def _curl_session(site):
+    class Session:
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def get(self, url, **kw):
+            return site.get(url, kw.get("allow_redirects", True))
+
+    return Session
+
+
+@pytest.mark.asyncio
+async def test_local_provider_checks_each_redirect(monkeypatch):
+    from app.fetch.providers import LocalProvider
+
+    site = _Site()
+    monkeypatch.setattr("curl_cffi.requests.AsyncSession", _curl_session(site))
+    result = await LocalProvider().fetch(PUBLIC)
+    assert PRIVATE not in site.requested and site.requested == [PUBLIC]
+    assert result.html is None and result.error.startswith("refused:")
+
+
+@pytest.mark.asyncio
+async def test_base_scraper_checks_each_redirect(monkeypatch):
+    from app.fetch.guards import ServerFetchRefused
+    from app.scrapers import base_scraper
+    from app.scrapers.generic import GenericScraper
+
+    site = _Site()
+    scraper = GenericScraper()
+
+    async def session(*a, **k):
+        return _curl_session(site)()
+
+    async def no_wait(*a, **k):
+        return None
+
+    async def no_redis():
+        raise ConnectionError
+
+    monkeypatch.setattr(base_scraper, "get_redis", no_redis)
+    monkeypatch.setattr(base_scraper, "acquire_domain_rate_limit", no_wait)
+    monkeypatch.setattr(base_scraper.settings, "scraper_mode", "live")
+    monkeypatch.setattr(scraper, "_get_or_create_session", session)
+    with pytest.raises(ServerFetchRefused):
+        await scraper._fetch_curl_cffi(PUBLIC, impersonate="chrome")
+    assert site.requested == [PUBLIC]
+
+
+@pytest.mark.parametrize("fetch", ["tier0", "tier1", "terms"])
+def test_scrapling_fetches_check_each_redirect(monkeypatch, fetch):
+    from scrapling.fetchers import Fetcher
+
+    from app.services import live_terms_engine, universal_scraper
+
+    site = _Site()
+    monkeypatch.setattr(Fetcher, "get", lambda url, **kw: site.get(url, kw.get("follow_redirects", True) is not False))
+    call = {"tier0": universal_scraper._tier0_json_sync, "tier1": universal_scraper._tier1_fetch_sync,
+            "terms": live_terms_engine._fast_http_tc_text_sync}[fetch]
+    result = call(PUBLIC)
+    assert site.requested == [PUBLIC]
+    assert "private" not in str(result)
+
+
+class _Route:
+    def __init__(self, url, site, navigation=True):
+        self.request = SimpleNamespace(url=url, is_navigation_request=lambda: navigation)
+        self.site, self.outcome = site, None
+
+    async def fetch(self, url, max_redirects):
+        return self.site.get(url, max_redirects != 0)
+
+    async def fulfill(self, response):
+        self.outcome = "fulfilled"
+
+    async def continue_(self):
+        self.outcome = "continued"
+
+    async def abort(self):
+        self.outcome = "aborted"
+
+
+class _SyncRoute(_Route):
+    def fetch(self, url, max_redirects):
+        return self.site.get(url, max_redirects != 0)
+
+    def fulfill(self, response):
+        self.outcome = "fulfilled"
+
+    def continue_(self):
+        self.outcome = "continued"
+
+    def abort(self):
+        self.outcome = "aborted"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("url,navigation,outcome", [
+    (PUBLIC, True, "aborted"), (PRIVATE, False, "aborted"), ("https://cdn.example.com/a.js", False, "continued"),
+    ("data:text/plain,x", False, "continued"),
+])
+async def test_browser_requests_are_checked(url, navigation, outcome):
+    from app.fetch.guards import guard_browser_route, guard_browser_route_sync
+
+    site = _Site()
+    route, sync_route = _Route(url, site, navigation), _SyncRoute(url, site, navigation)
+    await guard_browser_route(route)
+    guard_browser_route_sync(sync_route)
+    assert (route.outcome, sync_route.outcome) == (outcome, outcome)
+    assert PRIVATE not in site.requested
+
+
+@pytest.mark.asyncio
+async def test_every_browser_fetch_installs_the_guard(monkeypatch):
+    import crawl4ai
+    import playwright.async_api
+    import scrapling.fetchers
+
+    from app.fetch import guards
+    from app.scrapers.generic import GenericScraper
+    from app.services import live_terms_engine, universal_scraper
+
+    installed = {}
+
+    class Stop(Exception):
+        pass
+
+    class Context:
+        async def route(self, pattern, handler):
+            installed["playwright"] = handler
+
+        async def new_page(self):
+            raise Stop
+
+    class Browser:
+        async def new_context(self, **k):
+            return Context()
+
+        async def close(self):
+            pass
+
+    class Playwright:
+        async def __aenter__(self):
+            async def launch(**k):
+                return Browser()
+
+            return SimpleNamespace(chromium=SimpleNamespace(launch=launch))
+
+        async def __aexit__(self, *a):
+            return False
+
+    class Session:
+        def __init__(self, **k):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def fetch(self, url, **kw):
+            page = SimpleNamespace(route=lambda pattern, handler: installed.__setitem__("stealth", handler))
+            kw["page_setup"](page)
+            return SimpleNamespace(status=200, url=url, html_content="")
+
+    class Crawler:
+        def __init__(self, **k):
+            self.crawler_strategy = SimpleNamespace(set_hook=lambda name, fn: installed.__setitem__(name, fn))
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def arun(self, **k):
+            return None
+
+    monkeypatch.setattr(playwright.async_api, "async_playwright", Playwright)
+    monkeypatch.setattr(scrapling.fetchers, "StealthySession", Session)
+    monkeypatch.setattr(crawl4ai, "AsyncWebCrawler", Crawler)
+    monkeypatch.setattr(live_terms_engine, "_fast_http_tc_text_sync", lambda *a, **k: "")
+
+    with pytest.raises(Stop):
+        await GenericScraper()._fetch_playwright(PUBLIC)
+    await universal_scraper._tier2_stealthy_fetch(PUBLIC)
+    await live_terms_engine._crawl_fit_markdown(PUBLIC)
+
+    assert installed["playwright"] is guards.guard_browser_route
+    assert installed["stealth"] is guards.guard_browser_route_sync
+
+    async def route(pattern, handler):
+        installed["crawl4ai"] = handler
+
+    await installed["on_page_context_created"](object(), context=SimpleNamespace(route=route))
+    assert installed["crawl4ai"] is guards.guard_browser_route

@@ -19,7 +19,13 @@ import redis.asyncio as aioredis
 from bs4 import BeautifulSoup
 from curl_cffi.requests import AsyncSession
 
-from app.fetch.guards import check_server_fetch, guard_request_async, server_fetch_refusal
+from app.fetch.guards import (
+    check_server_fetch,
+    follow_checked_async,
+    guard_browser_route,
+    guard_request_async,
+    server_fetch_refusal,
+)
 from app.config import settings
 from app.schemas.extraction import ClientPayload, ScraperResult, SearchHit
 from app.fetch.guards import looks_like_challenge_page
@@ -465,7 +471,9 @@ class BaseScraper(ABC):
         sem = _get_retailer_semaphore(self.retailer or "generic")
         async with sem:
             session = await self._get_or_create_session(impersonate, force_new=force_fresh_session)
-            resp = await session.get(url, headers=headers, timeout=20)
+            resp, _ = await follow_checked_async(
+                lambda u: session.get(u, headers=headers, timeout=20, allow_redirects=False), url
+            )
             if resp.status_code in (403, 429, 503):
                 raise ScraperBlockedError(url, resp.status_code, parse_retry_after(resp.headers.get("retry-after")))
             if resp.status_code >= 400:
@@ -493,6 +501,7 @@ class BaseScraper(ABC):
                         "Chrome/131.0.0.0 Safari/537.36"
                     ),
                 )
+                await ctx.route("**/*", guard_browser_route)
                 page = await ctx.new_page()
                 resp = await page.goto(url, wait_until="domcontentloaded", timeout=25000)
                 if resp and resp.status in (403, 429, 503):

@@ -31,7 +31,13 @@ from bs4 import BeautifulSoup
 from price_parser import Price
 from pydantic import BaseModel, Field
 
-from app.fetch.guards import guard_request, server_fetch_refusal
+from app.fetch.guards import (
+    ServerFetchRefused,
+    follow_checked,
+    guard_browser_route_sync,
+    guard_request,
+    server_fetch_refusal,
+)
 from app.config import settings
 from app.schemas.extraction import ClientPayload, CompetitorQuote, LiveOfferRaw
 from app.services.product_identity import extract_model_codes
@@ -959,11 +965,8 @@ def _tier0_json_sync(json_url: str, timeout: float = 8.0) -> tuple[int, Any]:
     try:
         from scrapling.fetchers import Fetcher
 
-        resp = Fetcher.get(
-            json_url,
-            stealthy_headers=True,
-            follow_redirects=True,
-            timeout=timeout,
+        resp, _ = follow_checked(
+            lambda u: Fetcher.get(u, stealthy_headers=True, follow_redirects=False, timeout=timeout), json_url
         )
         status = int(getattr(resp, "status", 200) or 200)
         if status != 200:
@@ -997,20 +1000,16 @@ def _tier1_fetch_sync(url: str, timeout: float = 12.0) -> tuple[int, str, str, s
     try:
         from scrapling.fetchers import Fetcher
 
-        resp = Fetcher.get(
-            url,
-            stealthy_headers=True,
-            follow_redirects=True,
-            timeout=timeout,
+        resp, final_url = follow_checked(
+            lambda u: Fetcher.get(u, stealthy_headers=True, follow_redirects=False, timeout=timeout), url
         )
         status = int(getattr(resp, "status", 200) or 200)
-        final_url = str(getattr(resp, "url", url) or url)
-        if server_fetch_refusal(final_url):
-            return 0, final_url, "", None
         body = getattr(resp, "html_content", None) or getattr(resp, "text", None) or str(resp.body.decode("utf-8", "ignore") if hasattr(resp, "body") and isinstance(resp.body, (bytes, bytearray)) else "")
         headers = getattr(resp, "headers", None) or {}
         retry_after = next((str(v) for k, v in dict(headers).items() if str(k).lower() == "retry-after"), None)
         return status, final_url, body, retry_after
+    except ServerFetchRefused:
+        return 0, url, "", None
     except Exception as exc:
         logger.debug("Scrapling Fetcher error for %s (%s) — trying httpx fallback", url, exc)
         import httpx
@@ -1044,7 +1043,10 @@ async def _tier2_stealthy_fetch(url: str, timeout_ms: int = 18000) -> tuple[int,
             disable_resources=True,
             adaptive=True,
         ) as session:
-            page = session.fetch(url, timeout=timeout_ms, network_idle=False)
+            page = session.fetch(
+                url, timeout=timeout_ms, network_idle=False,
+                page_setup=lambda p: p.route("**/*", guard_browser_route_sync),
+            )
             status = int(getattr(page, "status", 200) or 200)
             final_url = str(getattr(page, "url", url) or url)
             body = getattr(page, "html_content", None) or getattr(page, "text", "") or ""

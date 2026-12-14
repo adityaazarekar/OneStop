@@ -8,7 +8,7 @@ import socket
 import time
 from collections.abc import Callable
 from decimal import Decimal, InvalidOperation
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 
 # Interstitial / challenge pages served with HTTP 200 by common WAFs. Real pages never contain these.
@@ -95,6 +95,82 @@ def guard_request(request) -> None:
 
 async def guard_request_async(request) -> None:
     check_server_fetch(str(request.url))
+
+
+REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+MAX_REDIRECTS = 5
+
+
+def _redirect_target(response, url: str) -> str | None:
+    status = getattr(response, "status_code", None) or getattr(response, "status", None)
+    if status not in REDIRECT_STATUSES:
+        return None
+    headers = {str(k).lower(): v for k, v in dict(getattr(response, "headers", None) or {}).items()}
+    location = headers.get("location")
+    return urljoin(url, location) if location else None
+
+
+def follow_checked(get, url: str):
+    """Follow redirects one hop at a time, checking each target before it is requested.
+
+    `get(url)` must NOT follow redirects itself. Returns (response, final_url)."""
+    for _ in range(MAX_REDIRECTS + 1):
+        check_server_fetch(url)
+        response = get(url)
+        target = _redirect_target(response, url)
+        if target is None:
+            return response, url
+        url = target
+    raise ServerFetchRefused("too many redirects")
+
+
+async def follow_checked_async(get, url: str):
+    for _ in range(MAX_REDIRECTS + 1):
+        check_server_fetch(url)
+        response = await get(url)
+        target = _redirect_target(response, url)
+        if target is None:
+            return response, url
+        url = target
+    raise ServerFetchRefused("too many redirects")
+
+
+def _is_web(url: str) -> bool:
+    return url.split(":", 1)[0].lower() in ("http", "https")
+
+
+async def guard_browser_route(route) -> None:
+    """Playwright route handler. Browsers do not re-route redirect hops, so pages are followed here."""
+    url = route.request.url
+    if not _is_web(url):
+        await route.continue_()
+        return
+    try:
+        if route.request.is_navigation_request():
+            response, _ = await follow_checked_async(lambda u: route.fetch(url=u, max_redirects=0), url)
+            await route.fulfill(response=response)
+        else:
+            # shortcut: a subresource redirect is not re-checked; its body never reaches us as page content.
+            check_server_fetch(url)
+            await route.continue_()
+    except Exception:
+        await route.abort()
+
+
+def guard_browser_route_sync(route) -> None:
+    url = route.request.url
+    if not _is_web(url):
+        route.continue_()
+        return
+    try:
+        if route.request.is_navigation_request():
+            response, _ = follow_checked(lambda u: route.fetch(url=u, max_redirects=0), url)
+            route.fulfill(response=response)
+        else:
+            check_server_fetch(url)
+            route.continue_()
+    except Exception:
+        route.abort()
 
 
 class DomainLimiter:
