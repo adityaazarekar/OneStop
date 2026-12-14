@@ -926,6 +926,11 @@ async def calculate_effective_price(
     )
 
 
+def _is_confirmed(listing) -> bool:
+    """Only an identity match (1.0) may supply a product's price, winner or history."""
+    return (listing.match_confidence or 0.0) >= 1.0
+
+
 @router.get("/products/recent")
 async def list_recent_products(
     limit: int = Query(default=12, ge=1, le=50),
@@ -964,7 +969,7 @@ async def list_recent_products(
         if is_junk:
             continue
 
-        prices = [l.current_listed_price for l in listings]
+        prices = [l.current_listed_price for l in listings if _is_confirmed(l)]
         mrps = [l.current_mrp for l in listings if l.current_mrp and l.current_mrp > 0]
         trust_scores = [l.trust_score for l in listings if l.trust_score is not None]
         out.append({
@@ -1027,7 +1032,7 @@ async def get_product_details(
     cheapest_listing = None
     if listings:
         cheapest_listing = min(
-            listings,
+            [l for l in listings if _is_confirmed(l)] or listings,
             key=lambda l: l.current_listed_price,
         )
 
@@ -1190,6 +1195,7 @@ async def get_product_details(
             current_url=cheapest_listing.listing_url or "",
             current_seller=seller_report.recommended_seller or cheapest_listing.seller_name or "Official Seller",
             current_peace_of_mind=cheapest_listing.trust_score or 75,
+            current_confirmed=_is_confirmed(cheapest_listing),
             competitors=[],
             existing_listings=listing_snaps,
             user_cards=wallet_cards,
@@ -1306,14 +1312,14 @@ async def product_price_history(
     except ValueError:
         raise HTTPException(status_code=404, detail=f"Invalid canonical product UUID: '{canonical_id}'")
     # Get all listings for this product
-    listings_stmt = select(RetailerListing.id, RetailerListing.retailer).where(
-        RetailerListing.canonical_product_id == product_uuid
-    )
+    listings_stmt = select(
+        RetailerListing.id, RetailerListing.retailer, RetailerListing.match_confidence
+    ).where(RetailerListing.canonical_product_id == product_uuid)
     listings = (await session.execute(listings_stmt)).all()
     if not listings:
         raise HTTPException(status_code=404, detail="Product not found")
 
-    listing_ids = [str(l.id) for l in listings]
+    listing_ids = [str(l.id) for l in listings if _is_confirmed(l)]
 
     rows = await session.execute(
         text("""

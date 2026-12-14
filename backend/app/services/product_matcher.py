@@ -370,6 +370,25 @@ def _variant_specs_match(incoming: dict, existing: dict, category: str = "electr
     return True
 
 
+# Attributes that must be equal, or absent on both sides, before a title joins a saved product.
+IDENTITY_SPEC_KEYS = (
+    "ram_gb", "storage_gb", "size", "screen_size_inches", "volume", "tonnage",
+    "color", "colour", "pack", "pack_size", "pack_quantity",
+)
+
+
+def _same_identity(title_a: str, specs_a: dict, title_b: str, specs_b: dict) -> bool:
+    """Same words ("+" counts, spacing and case do not) and the same variant attributes."""
+    def words(title: str) -> list[str]:
+        return sorted(re.findall(r"[a-z]+|\d+(?:\.\d+)?|\+", (title or "").lower()))
+
+    return (
+        bool(words(title_a))
+        and words(title_a) == words(title_b)
+        and all(str(specs_a.get(k)).lower() == str(specs_b.get(k)).lower() for k in IDENTITY_SPEC_KEYS)
+    )
+
+
 def compute_image_phash_from_bytes(image_bytes: bytes) -> str | None:
     """Compute perceptual image hash (`imagehash.phash`) via Pillow; returns hex string or None."""
     if not image_bytes:
@@ -611,8 +630,12 @@ async def match_or_create(
                     existing_prod.brand = brand
                 if (existing_prod.model_name or "").strip().lower() in {"", "add to your order", "unknown", "generic"} and model_name.lower() not in {"", "add to your order"}:
                     existing_prod.model_name = model_name
-                listing = await _upsert_listing(session, existing_prod, payload, 1.0, existing_listing=existing_listing)
-                return existing_prod, listing, 1.0
+                # A shared SKU does not prove the saved link to this product was right: re-check it.
+                confidence = 1.0 if _same_identity(
+                    model_name, specs, existing_prod.model_name, existing_prod.variant_specs or {}
+                ) else (existing_listing.match_confidence or 0.0)
+                listing = await _upsert_listing(session, existing_prod, payload, confidence, existing_listing=existing_listing)
+                return existing_prod, listing, confidence
 
     # ── 1. Exact MPN/EAN match ──
     if mpn:
@@ -638,20 +661,15 @@ async def match_or_create(
             {"q": model_name},
         )
         for row in rows.mappings():
-            existing_specs = row["variant_specs"] or {}
-            row_cat = row.get("category") or category
-            if _variant_specs_match(specs, existing_specs, category=row_cat, strict=True):
-                rf_score = fuzz.token_set_ratio(model_name.lower(), (row["model_name"] or "").lower())
-                if rf_score >= 65.0 or float(row["sim"]) >= 0.55:
-                    stmt = select(CanonicalProduct).where(CanonicalProduct.id == row["id"])
-                    product = (await session.execute(stmt)).scalar_one()
-                    # Repair legacy "Generic" brand on existing row if we now have a clean brand
-                    if (product.brand or "").lower() in {"", "generic", "unknown"} and brand.lower() != "unknown":
-                        product.brand = brand
-                    # Title similarity is never proof of identity: token_set_ratio scores a subset title 100.
-                    confidence = min(0.99, round(max(float(row["sim"]), rf_score / 100.0), 2))
-                    listing = await _upsert_listing(session, product, payload, confidence)
-                    return product, listing, confidence
+            if _same_identity(model_name, specs, row["model_name"], row["variant_specs"] or {}):
+                stmt = select(CanonicalProduct).where(CanonicalProduct.id == row["id"])
+                product = (await session.execute(stmt)).scalar_one()
+                # Repair legacy "Generic" brand on existing row if we now have a clean brand
+                if (product.brand or "").lower() in {"", "generic", "unknown"} and brand.lower() != "unknown":
+                    product.brand = brand
+                # A title is not a barcode: a title-joined listing is never "exact" (1.0).
+                listing = await _upsert_listing(session, product, payload, 0.99)
+                return product, listing, 0.99
 
     # ── 3. Create new ──
     product = CanonicalProduct(

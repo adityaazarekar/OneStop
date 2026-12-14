@@ -100,6 +100,7 @@ def rank_stores_fairly(
     target_brand: str | None = None,
     target_specs: dict | None = None,
     current_in_stock: bool = True,
+    current_confirmed: bool = True,
 ) -> list[StoreRankingChoice]:
     """
     Ranks transactional stores across uniform metrics (`checkout_cash_price` and
@@ -131,6 +132,8 @@ def rank_stores_fairly(
         if cur_dom:
             seen_domains.add(cur_dom)
         cur_bucket = "exact_match" if current_in_stock else "lesser_known_store"
+        if not current_confirmed:
+            cur_bucket = "unverified"
         stores.append(
             StoreRankingChoice(
                 retailer=cur_ret_norm,

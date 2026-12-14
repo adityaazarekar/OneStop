@@ -448,7 +448,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
           rank_badge: "",
           is_overall_winner: false,
           // Only the page the user opened is this product for certain
-          store_bucket: idx === 0 ? "exact_match" : "unverified",
+          store_bucket: idx === 0 && (l.match_confidence ?? 0) >= 1 ? "exact_match" : "unverified",
           eta_label: "Delivery not stated",
         }));
 
