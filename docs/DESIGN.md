@@ -263,13 +263,25 @@ Sign-up status could not be confirmed: the home page shows only a login, the reg
 
 ### Phase 0 status
 
-Done: fetch guard (private addresses, Amazon, Flipkart), origin and host checks, localhost binding, placeholder SKUs, title matches never "exact", ungated quotes unconfirmed, invented trust, warranty, ETA and exchange values removed from ranker and rows, model-made summary and price rescue removed, model offer amounts must appear in the source, extension no longer fetches store search pages.
+Branch `claude/phase0-safety`, 2026-12-14. `pytest -q`: 278 passed. `npx tsc --noEmit`: no errors. Tests are in `test_phase0_safety.py` (S) and `test_phase0_review.py` (R). Nothing was tried in a real browser or on the real database.
+
+| Done | Proof |
+|---|---|
+| Server refuses private, non-http, Amazon and Flipkart addresses (short links included) in each fetcher | R `test_every_fetcher_refuses`; it fails with the guard switched off |
+| Each redirect hop is checked before it is requested | R `..._checks_each_redirect`, `test_browser_requests_are_checked`, `test_every_browser_fetch_installs_the_guard` |
+| Foreign origin and foreign host refused; ports published on 127.0.0.1 | S `test_api_refuses_foreign_origin_and_host`; search of `docker-compose.yml`, `launch.ps1` |
+| Placeholder SKUs are not identity; listings merge by title only on identical words and attributes | S `test_placeholder_sku_...`; R `test_different_words_never_merge` and the three after it |
+| Rows that are not confirmed cannot win | S `test_quote_that_cannot_be_gated_...`; R `test_unconfirmed_current_listing_cannot_win` |
+| Listed default trust, warranty, return, ETA and fee texts removed | R `test_no_default_claims_remain_in_the_source` (a banned-phrase search, not proof that no other default exists) |
+| Amazon and Flipkart search hits: "open to confirm", no price, unranked | R `test_amazon_and_flipkart_hits_become_unpriced_confirm_links` |
+| Models never read bank offers or card terms; earlier cached and graph rules are ignored | R `..._never_read_by_a_model`, `test_card_terms_cached_...`, `test_stored_graph_rules_...` |
+| Dead extension fetchers and offscreen page removed; extension compare goes through the background worker | Search and `node --check`. No automated test |
+| Migration 008 unverifies saved listings and sets aside saved bank offers | R `test_migration_...` on SQLite only. **Not run on Postgres**; it runs at the next app start |
 
 Still open:
-- Redirect targets are checked only after the request for curl_cffi and Scrapling fetches; DNS rebinding between check and connect.
-- Any local process can still call the API. Any installed extension passes unless `EXTENSION_IDS` is set.
-- Model output still feeds variant parsing, invoice parsing and live card terms.
-- Trust or warranty text is still generated in `seller_forensics.py`, parts of `routes.py` and `universal_scraper.py`; quick-commerce fees and ETAs are still defaults.
-- Server fetch of other stores still uses browser impersonation and AlterLab, before the store terms registry exists.
-- Listings stored before this change may carry wrong identity or confidence 1.0.
-
+- Vault, domain review and feedback endpoints have no authentication (item 0.1 is only the origin and host check). Any local process can call the API; any installed extension passes unless `EXTENSION_IDS` is set.
+- DNS rebinding between the address check and the connection. In the browser fetchers, redirects of page sub-resources are not re-checked.
+- Models still read variant attributes, invoices, review signals and product identity.
+- Delivery fee 0 still means "none seen". Card processing fee falls back to 0. The extension assumes first-party seller names on Croma and Reliance Digital, and `croma.py` on Croma. `seller/risk.py` starts from 75 when it has reviews. `seller_forensics.py` still warns that warranty claims may be rejected for unknown sellers.
+- Other stores are still fetched with browser impersonation and AlterLab, before the store terms registry exists.
+- The pincode 411001 default is still in the code (Phase 1).
