@@ -7,6 +7,7 @@ No fake data, no silent mock fallback.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import time
 import uuid
@@ -25,6 +26,7 @@ from sqlalchemy.orm import selectinload
 
 logger = logging.getLogger(__name__)
 
+from app.fetch.guards import check_server_fetch, server_fetch_refusal
 from app.db.session import get_db
 from app.models.bank_offer_rule import BankOfferRule as BankOfferRuleModel
 from app.models.canonical_product import CanonicalProduct
@@ -74,7 +76,7 @@ from app.services.offer_stack_engine import (
     compute_cash_vs_points_report,
     compute_stacked_offer_price,
 )
-from app.services.product_matcher import match_or_create
+from app.services.product_matcher import PLACEHOLDER_SKUS, match_or_create
 from app.services.quick_commerce_engine import (
     build_qc_quote_from_payload,
     detect_qc_platform_key,
@@ -179,7 +181,8 @@ async def _process_competitor_quotes(
 
         # Upsert listing
         retailer_clean = (q.retailer or "generic")[:20]
-        sku = (q.sku or f"CQ-{retailer_clean}-{abs(hash(q.url)) % 10**8}")[:100]
+        sku = q.sku if q.sku not in PLACEHOLDER_SKUS else f"CQ-{retailer_clean}-{hashlib.sha1(q.url.encode()).hexdigest()[:16]}"
+        sku = sku[:100]
         stmt = select(RetailerListing).where(
             RetailerListing.retailer == retailer_clean,
             RetailerListing.external_sku == sku,
@@ -784,7 +787,7 @@ async def analyze_client_payload(
     """Primary ₹0 endpoint — Extension/App posts DOM-extracted payload."""
     from app.fetch.oracle import run_background_oracle_check
 
-    if req.payload.url and req.payload.listed_price and req.payload.listed_price > 0:
+    if req.payload.listed_price and req.payload.listed_price > 0 and not server_fetch_refusal(req.payload.url):
         asyncio.create_task(run_background_oracle_check(req.payload.url, req.payload.listed_price))
     return await _run_analysis_pipeline(
         req.payload,
@@ -803,6 +806,7 @@ async def analyze_url(
     """Server-side scrape for direct URL pastes: dedicated Amazon/Flipkart scrapers first, universal_scraper fallback/other stores."""
     from app.scrapers.base_scraper import detect_retailer, resolve_url_redirects
 
+    check_server_fetch(url)
     t_redir0 = time.perf_counter()
     canonical_url = await resolve_url_redirects(url)
     redirect_ms = (time.perf_counter() - t_redir0) * 1000
@@ -1171,7 +1175,7 @@ async def get_product_details(
                 in_stock=l.in_stock,
                 seller_name=l.seller_name,
                 trust_score=l.trust_score or 75,
-                match_confidence=l.match_confidence or 1.0,
+                match_confidence=l.match_confidence or 0.0,
             )
             for l in listings
             if l.current_listed_price and l.current_listed_price > 0

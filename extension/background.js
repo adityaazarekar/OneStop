@@ -200,94 +200,6 @@ function pickTargetsForCategory(payload) {
   return ["amazon_in", "flipkart", "croma", "reliance_digital", "vijaysales", "tatacliq", "jiomart"];
 }
 
-// ── Anti-Ban Offscreen Fallback Fetcher ──────
-
-async function fetchCompetitorsAntiBan(payload) {
-  const currentRetailer = payload.retailer;
-  const query = buildSearchQuery(payload);
-  if (!query || query.length < 3) return [];
-
-  const cached = await getCachedSearch(query);
-  if (cached) return cached;
-
-  const targets = pickTargetsForCategory(payload).filter(
-    (r) => r !== currentRetailer && SEARCH_URL_BUILDERS[r]
-  );
-
-  const quotes = [];
-  for (const retailer of targets) {
-    const breaker = await isRetailerPaused(retailer);
-    if (breaker) {
-      quotes.push({
-        retailer,
-        title: "Paused (Rate Limit Protection)",
-        listed_price: null,
-        url: "",
-        sku: "",
-        in_stock: false,
-        paused: true,
-      });
-      continue;
-    }
-
-    await sleep(Math.floor(900 + Math.random() * 700));
-
-    let parsedQuotes = [];
-    try {
-      const resp = await fetch(SEARCH_URL_BUILDERS[retailer](query), {
-        method: "GET",
-        headers: {
-          Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-          "Accept-Language": "en-IN,en-US;q=0.9,en;q=0.8",
-        },
-        credentials: "omit",
-        signal: AbortSignal.timeout(9000),
-      });
-
-      if (resp.status === 403 || resp.status === 429 || resp.status === 503) {
-        await triggerCircuitBreaker(retailer, `HTTP ${resp.status}`);
-      } else if (resp.ok) {
-        const html = await resp.text();
-        const lower = html.toLowerCase();
-        if (!/enter the characters you see below|captcha|unusual traffic|automated queries|robot check/.test(lower)) {
-          parsedQuotes = await parseViaOffscreen(retailer, html);
-        }
-      }
-    } catch (_) {}
-
-    if (!parsedQuotes || parsedQuotes.length === 0) {
-      const domain = RETAILER_DOMAINS[retailer];
-      if (domain) {
-        try {
-          const ddgResp = await fetch(
-            `https://html.duckduckgo.com/html/?q=site%3A${domain}+${encodeURIComponent(query)}`,
-            {
-              method: "GET",
-              headers: { Accept: "text/html", "Accept-Language": "en-IN,en;q=0.9" },
-              credentials: "omit",
-              signal: AbortSignal.timeout(9000),
-            }
-          );
-          if (ddgResp.ok) {
-            parsedQuotes = await parseDdgViaOffscreen(retailer, domain, await ddgResp.text());
-          }
-        } catch (_) {}
-      }
-    }
-
-    if (parsedQuotes && parsedQuotes.length > 0) {
-      const valid = parsedQuotes.filter((q) => isVariantMatch(payload, q.title) && q.listed_price > 0);
-      if (valid.length > 0) {
-        valid[0].source = "extension_offscreen";
-        quotes.push(valid[0]);
-      }
-    }
-  }
-
-  await setCachedSearch(query, quotes);
-  return quotes;
-}
-
 // ── Message Handlers ─────────────────────────
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -365,11 +277,6 @@ async function handleStageTwoCompare(payload, tabId, requestUrl) {
       }
     } catch (discErr) {
       console.warn("[OneStop] Backend discover-stores unavailable, falling back to offscreen:", discErr.message);
-    }
-
-    // 2. Fallback: Anti-ban offscreen fetch if backend returned 0 quotes
-    if (discoveredQuotes.length === 0) {
-      discoveredQuotes = await fetchCompetitorsAntiBan(payload);
     }
 
     // Deduplicate by URL

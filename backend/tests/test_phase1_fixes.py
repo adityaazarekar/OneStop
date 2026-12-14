@@ -114,7 +114,7 @@ async def test_never_cache_block_page_and_rotate_profiles():
         patch.object(scraper, "_fetch_playwright", side_effect=ScraperBlockedError("u", 200)),
     ):
         with pytest.raises(ScraperBlockedError):
-            await scraper.fetch_page("https://www.amazon.in/dp/B0FQF5DG3P", auto_cache=True)
+            await scraper.fetch_page("https://store.example.com/dp/B0FQF5DG3P", auto_cache=True)
 
     assert len(seen_profiles) == 3
     assert len(set(seen_profiles)) == 3  # rotated 3 distinct profiles

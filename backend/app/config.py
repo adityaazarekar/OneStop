@@ -49,6 +49,10 @@ class Settings(BaseSettings):
     scrapingdog_api_key: str = ""
     app_secret_key: str = "change-me-in-production"
     cors_origins: list[str] = Field(default=["http://localhost:3000", "http://127.0.0.1:3000"])
+    # Host header allow-list (stops DNS rebinding). "test"/"testserver" are the in-process test clients.
+    allowed_hosts: list[str] = Field(default=["localhost", "127.0.0.1", "test", "testserver"])
+    # Chrome extension ids allowed to call the API. Empty means any installed extension.
+    extension_ids: list[str] = Field(default=[])
 
     model_config = {
         "env_file": [

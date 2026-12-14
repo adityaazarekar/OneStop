@@ -106,7 +106,7 @@ if ($backendRunning) {
 } else {
     Write-Step "Starting FastAPI backend daemon on port 8000..."
     $py = if (Test-Path "$Root\backend\.venv\Scripts\python.exe") { "$Root\backend\.venv\Scripts\python.exe" } else { "python" }
-    $backendCmd = ". '$Root\scripts\dev-env.ps1'; Set-Location '$Root\backend'; & '$py' -m uvicorn app.main:app --host 0.0.0.0 --port 8000"
+    $backendCmd = ". '$Root\scripts\dev-env.ps1'; Set-Location '$Root\backend'; & '$py' -m uvicorn app.main:app --host 127.0.0.1 --port 8000"
     Start-Process powershell.exe -ArgumentList "-NoProfile", "-WindowStyle", "Minimized", "-Command", $backendCmd
     Start-Sleep -Seconds 2
     Write-Success "Backend started."

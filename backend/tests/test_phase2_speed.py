@@ -45,7 +45,10 @@ async def test_resolve_url_redirects_skips_canonical_and_resolves_shortlinks():
         mock_client.__aexit__ = AsyncMock(return_value=False)
         mock_client_cls.return_value = mock_client
 
-        resolved = await resolve_url_redirects("https://amzn.in/d/abc123")
+        assert await resolve_url_redirects("https://amzn.in/d/abc123") == "https://amzn.in/d/abc123"  # Amazon: never requested
+        mock_client.head.assert_not_called()
+
+        resolved = await resolve_url_redirects("https://bit.ly/abc123")
         assert resolved == "https://www.amazon.in/dp/B0FQF5DG3P?ref=short"
         mock_client.head.assert_called_once()
 

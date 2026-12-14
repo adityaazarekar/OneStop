@@ -561,11 +561,12 @@
       ...ranked.map((st) => ({
         store: st.store_name || retailerLabel(st.retailer),
         price: st.best_user_card_net_price || st.effective_price || st.listed_price,
-        eta: st.in_stock === false ? "Out of stock" : st.eta_label || "2–4 days",
+        eta: st.in_stock === false ? "Out of stock" : st.eta_label || "Delivery not stated",
         inStock: st.in_stock !== false,
         url: st.url,
         isCurrent: !!st.is_current_store,
         isBest: !!st.is_overall_winner && st.in_stock !== false,
+        confirmed: st.store_bucket === "exact_match" || st.store_bucket === "lesser_known_store",
       })),
       ...qcList.map((qc) => ({
         store: `${qc.app_name} (10-min)`,
@@ -575,8 +576,10 @@
         url: qc.url,
         isCurrent: false,
         isBest: false,
+        confirmed: false,
       })),
     ].sort((x, y) => {
+      if (x.confirmed !== y.confirmed) return x.confirmed ? -1 : 1;
       if (x.inStock !== y.inStock) return x.inStock ? -1 : 1;
       return (x.price || 9999999) - (y.price || 9999999);
     });
@@ -604,10 +607,11 @@
             </thead>
             <tbody>
               ${combinedRows.slice(0, 6).map((row, idx) => `
-                <tr class="${idx === 0 && row.inStock ? "os-win" : ""}">
+                <tr class="${idx === 0 && row.inStock && row.confirmed ? "os-win" : ""}">
                   <td>
                     <span style="font-weight:500;">${esc(row.store)}</span>
                     ${row.isCurrent ? `<span class="os-badge" style="margin-left:4px;">Here</span>` : ""}
+                    ${row.confirmed ? "" : `<span class="os-badge" style="margin-left:4px;">Not confirmed</span>`}
                   </td>
                   <td style="color:${row.inStock ? "var(--muted)" : "var(--danger)"};">${esc(row.eta)}</td>
                   <td class="os-mono">${fmt(row.price)}</td>
@@ -718,13 +722,13 @@
                   effective_price: cashP,
                   in_stock: q.in_stock !== false,
                   is_current_store: false,
-                  seller_name: q.seller_name || "Verified Store",
-                  peace_of_mind_score: 78,
-                  rank_badge: "Live Verified",
+                  seller_name: q.seller_name || "Seller not stated",
+                  peace_of_mind_score: null,
+                  rank_badge: "Live",
                   is_overall_winner: false,
-                  store_bucket: q.store_bucket || (q.in_stock === false ? "lesser_known_store" : "exact_match"),
+                  store_bucket: q.store_bucket || "unverified",
                   variant_diff_badges: q.variant_diff_badges || [],
-                  eta_label: q.eta_label || (q.in_stock === false ? "Out of stock" : "2-4 days"),
+                  eta_label: q.eta_label || (q.in_stock === false ? "Out of stock" : "Delivery not stated"),
                 });
                 currentAnalysis.ranked_store_choices = list;
                 streamProgressMsg = `Verified ${retailerLabel(q.retailer)} (${fmt(cashP)})...`;

@@ -332,6 +332,13 @@ class LLMParserError(Exception):
     """Raised when LLM parsing fails."""
 
 
+def _grounded_offers(offers: list, source: str) -> list:
+    """Keep only offers whose every amount is written in the source text: a model never supplies a number."""
+    written = {float(n) for n in re.findall(r"\d+(?:\.\d+)?", source.replace(",", ""))}
+    fields = ("min_txn_amount", "discount_flat", "discount_pct", "max_discount_cap")
+    return [o for o in offers if all(not getattr(o, f) or float(getattr(o, f)) in written for f in fields)]
+
+
 class LLMParser:
     """OpenRouter-backed LLM parser with SHA-256 Redis caching and deterministic fallbacks."""
 
@@ -451,7 +458,7 @@ class LLMParser:
         cached = await self._get_cached(key, BankOfferRuleList)
         if cached:
             logger.info("parse_bank_offers: llm_mode=llm cache_hit=true count=%d", len(cached.offers))
-            return cached.offers
+            return _grounded_offers(cached.offers, combined)
 
         fallback = _deterministic_bank_offers(cleaned_texts)
         if not settings.openrouter_api_key or self._client is None:
@@ -469,7 +476,7 @@ class LLMParser:
             result = await self._call(prompt, BankOfferRuleList, timeout=LLM_CALL_TIMEOUT_SECONDS)
             await self._set_cache(key, result)
             logger.info("parse_bank_offers: llm_mode=llm cache_hit=false count=%d", len(result.offers))
-            return result.offers
+            return _grounded_offers(result.offers, combined)
         except Exception as exc:
             logger.warning("parse_bank_offers: llm_mode=fallback reason=%s", exc)
             await self._set_cache(key, BankOfferRuleList(offers=fallback), ttl=300)
@@ -598,11 +605,6 @@ class LLMParser:
             f"{best_offer_stack}:{unowned_option_note or ''}:{excluded_stores_note or ''}"
         )
         key = self._hash(cache_key_content, "exec_summary")
-        cached = await self._get_cached(key, ExecutiveSummary)
-        if cached:
-            logger.info("generate_executive_summary: llm_mode=llm cache_hit=true")
-            return cached
-
         # Brutally Honest Deterministic Recommendation
         bullets = [
             f"Cheapest Guaranteed Upfront Checkout: Pay ₹{upfront_cash:,.0f} today on {best_store} (Seller: {best_seller}) using {best_offer_stack}.",
@@ -615,10 +617,6 @@ class LLMParser:
             bullets.append(unowned_option_note)
         if excluded_stores_note:
             bullets.append(excluded_stores_note)
-        bullets.append(
-            f"Seller Trust ({peace_of_mind_score}/100): Verified dispatch with manufacturer warranty coverage."
-        )
-
         caveat_text = (
             excluded_stores_note
             or (key_cons[0] if key_cons else "Verify serial number and package seal on delivery.")
@@ -632,43 +630,13 @@ class LLMParser:
             why_this_wins=(
                 f"Cheapest guaranteed upfront checkout of ₹{upfront_cash:,.0f} today"
                 + (f" (₹{effective_price:,.0f} net after verified rewards)" if effective_price < upfront_cash else "")
-                + f" on {best_store} with {peace_of_mind_score}/100 seller trust."
+                + f" on {best_store}."
             ),
             key_caveat=caveat_text,
             summary_bullets=bullets,
         )
 
-        if not settings.openrouter_api_key or self._client is None:
-            logger.info("generate_executive_summary: llm_mode=fallback reason=no_key")
-            return fallback
-
-        prompt = (
-            "You are India's brutally honest e-commerce consumer trust & price intelligence advisor.\n"
-            "Synthesize an authoritative 3-4 bullet Executive Recommendation:\n"
-            "1. Lead with the exact cheapest guaranteed upfront checkout action (Cash Paid Today).\n"
-            "2. Explicitly separate any post-purchase rewards or unowned-card option.\n"
-            "3. Explicitly state if any cheaper/equal store was excluded due to unconfirmed variant or out-of-stock status.\n"
-            f"Product: {product_title}\n"
-            f"Winning Store & Seller: {best_store} / {best_seller} (Trust: {peace_of_mind_score}/100)\n"
-            f"Upfront Cash Paid Today: ₹{upfront_cash:,.0f}\n"
-            f"Effective Net After Verified Rewards: ₹{effective_price:,.0f}\n"
-            f"Best Offer Stack: {best_offer_stack}\n"
-            f"Unowned Card Note: {unowned_option_note or 'None'}\n"
-            f"Excluded Stores Note: {excluded_stores_note or 'None'}\n\n"
-            "Return JSON matching this schema:\n"
-            "{\"best_store\":str,\"best_seller\":str,\"best_offer_stack\":str,\"final_net_price\":float,"
-            "\"why_this_wins\":str,\"key_caveat\":str,\"summary_bullets\":[str]}"
-        )
-
-        try:
-            result = await self._call(prompt, ExecutiveSummary, timeout=LLM_CALL_TIMEOUT_SECONDS)
-            await self._set_cache(key, result)
-            logger.info("generate_executive_summary: llm_mode=llm cache_hit=false")
-            return result
-        except Exception as exc:
-            logger.warning("generate_executive_summary: llm_mode=fallback reason=%s", exc)
-            await self._set_cache(key, fallback, ttl=300)
-            return fallback
+        return fallback
 
 
 # ── Singleton factory ────────────────────────

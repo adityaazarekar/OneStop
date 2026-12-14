@@ -27,6 +27,7 @@ from datetime import datetime, timezone
 import httpx
 import redis.asyncio as aioredis
 
+from app.fetch.guards import server_fetch_refusal
 from app.config import settings
 from app.schemas.extraction import VerifiedPaymentRule
 from app.services.card_optimizer import CardLike
@@ -174,6 +175,8 @@ def _fast_http_tc_text_sync(url: str, timeout: float = 7.0) -> str:
     (ultra-fast, zero browser RAM). Falls back to BeautifulSoup + `extract_markdown_with_fallback`
     before escalating to Crawl4AI (`AsyncWebCrawler`) if output is < 300 chars.
     """
+    if server_fetch_refusal(url):
+        return ""
     try:
         from bs4 import BeautifulSoup
         from scrapling.fetchers import Fetcher
@@ -259,6 +262,8 @@ async def _crawl_fit_markdown(url: str, redis_client=None) -> str:
     If `fit_markdown` is empty or < 200 chars, automatically falls back to `raw_markdown`
     sliced around high-signal T&C terms via `extract_markdown_with_fallback()`.
     """
+    if server_fetch_refusal(url):
+        return ""
     # Fast HTTP attempt first (saves Chromium budget on static issuer pages)
     try:
         fast_text = await asyncio.wait_for(

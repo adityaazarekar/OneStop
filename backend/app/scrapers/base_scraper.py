@@ -19,6 +19,7 @@ import redis.asyncio as aioredis
 from bs4 import BeautifulSoup
 from curl_cffi.requests import AsyncSession
 
+from app.fetch.guards import check_server_fetch, guard_request_async, server_fetch_refusal
 from app.config import settings
 from app.schemas.extraction import ClientPayload, ScraperResult, SearchHit
 from app.fetch.guards import looks_like_challenge_page
@@ -132,7 +133,7 @@ async def resolve_url_redirects(url: str, timeout: float = 3.0) -> str:
 
     parsed = urlparse(url)
     host = (parsed.hostname or "").lower()
-    if not any(sd in host for sd in _SHORTENER_DOMAINS):
+    if not any(host == sd or host.endswith("." + sd) for sd in _SHORTENER_DOMAINS) or server_fetch_refusal(url):
         return url
 
     headers = {
@@ -146,7 +147,9 @@ async def resolve_url_redirects(url: str, timeout: float = 3.0) -> str:
     try:
         import httpx
 
-        async with httpx.AsyncClient(follow_redirects=True, timeout=timeout) as client:
+        async with httpx.AsyncClient(
+            follow_redirects=True, timeout=timeout, event_hooks={"request": [guard_request_async]}
+        ) as client:
             resp = await client.head(url, headers=headers)
             if resp.status_code in (405, 403, 400):
                 async with client.stream("GET", url, headers=headers) as stream_resp:
@@ -372,6 +375,7 @@ class BaseScraper(ABC):
         if settings.scraper_mode == "mock":
             return self._load_mock_fixture()
 
+        check_server_fetch(url)
         key = _cache_key(url)
         try:
             redis = await get_redis()

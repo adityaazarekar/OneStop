@@ -188,3 +188,88 @@ Subagents, project skills and the test hook from the earlier brief are created i
 ## Not verified
 
 Croma, Amazon and Zingoy terms pages (refused or down). Reliance Digital, Vijay Sales, Tata CLiQ, HDFC, Axis, UNiDAYS terms (not read). Flipkart terms read only in part. Affiliate signup status and Creators API rules come from third parties. No new API was called. Pincode boundary download not tested.
+
+## 11. Architecture v2 (2026-12-14, replaces the recommendation in section 4 where they differ)
+
+Approved on 2026-12-14: architecture B and Phase 0. No server fetching of Amazon or Flipkart. Voucher and checkout payments modelled separately, with memberships, reward points and used caps. Offer rules are approved by the owner.
+
+### Idea
+
+Do not try to out-scrape anyone. Collect from sources that cannot block us, and make the user's own browser the source for stores we must not fetch.
+
+| Layer | Source | Ranks? |
+|---|---|---|
+| L0 | Extension, page the user opened (Amazon, Flipkart, any store): price, stock, delivery, offers at their pincode | Yes |
+| L1 | Open agent catalogs: Shopify Global Catalog (UCP) | Yes, after seller and variant gates |
+| L2 | Merchant structured data on stores whose robots and terms allow it (JSON-LD, Shopify and WooCommerce feeds) | Yes |
+| L3 | Affiliate and partner APIs, when approved | Yes |
+| L4 | Google Shopping provider: tells us who else sells it | No. "Open to confirm" |
+
+**Confirm loop.** An "open to confirm" row opens the store. The extension reads the page, the variant gate runs, and the row in the dashboard becomes ranked. This turns the fetch restriction into one click.
+
+**Where the model is used.** Query rewriting, same / different / unsure, drafting offer rules from terms text, grouping review complaints. Never prices, never arithmetic, never browsing at search time. The "loop" that keeps the system accurate is the golden-set run after every change, not an autonomous agent.
+
+### Measured: Shopify Global Catalog (one run, 2026-12-14, three queries, ships_to IN)
+
+| Query | Result |
+|---|---|
+| boAt Airdopes 141 | Brand store plus at least five other Indian sellers, INR, 1.05 s |
+| Mamaearth vitamin C face wash | Brand store, INR, 0.51 s; sizes differ from the query (150 ml), so the variant gate is required |
+| Galaxy S26 FE 256GB | Mostly foreign stores and currencies; one INR listing from an unknown seller |
+
+Cost: none, no key. Terms: price and availability cached at most 10 minutes, no standing product index or database without consent, no bulk harvesting, keep attribution links. So these prices are never written to `price_observations`. Production needs our own hosted agent profile; the test used Shopify's example profile. Verdict: strong for D2C, beauty, accessories; weak for flagship electronics.
+
+### Proposed, not approved: shared observations
+
+With opt-in, an extension observation (URL, price, pincode, time, variant; no account or history) could serve other users as "seen by a shopper N minutes ago". Rank only when two different installs agree. This is how we would cover Amazon and Flipkart without server fetching. It needs your decision on consent and on the store terms risk. Not built.
+
+### Flipkart Affiliate
+
+Sign-up status could not be confirmed: the home page shows only a login, the registration URL returned HTTP 400. Do not plan on it.
+
+## 12. Code changes
+
+### Phase 0, safety and honesty (in progress)
+
+| # | Change | Where |
+|---|---|---|
+| 0.1 | Protect vault, domain review and feedback endpoints | `api/v1/routes.py` |
+| 0.2 | Block private and non-http targets before any server fetch | new guard, used by URL endpoints |
+| 0.3 | Bind API and service ports to 127.0.0.1 | `launch.ps1`, `docker-compose.yml` |
+| 0.4 | Never treat placeholder SKUs as identity | `services/product_matcher.py` |
+| 0.5 | No server fetch of Amazon or Flipkart | fetch entry points |
+| 0.6 | Only gate-confirmed rows ranked or highlighted | `extension/content_script.js`, `product/[id]/page.tsx`, `services/store_ranker.py` |
+| 0.7 | Remove invented values (trust, warranty, ETA, returns, `1000`, exchange quotes) | `store_ranker.py`, `page.tsx` |
+| 0.8 | LLM numbers never become a price | `universal_scraper.py`, `routes.py`, `content_script.js` |
+
+### Later phases
+
+| Phase | Change | Where |
+|---|---|---|
+| 1 | One location record, pincode on rows and cache keys | `routes.py`, `worker.py`, `shopping_discovery.py`, extension |
+| 2 | Comparator on the live path, gated on precision and recall | `matching/`, `shopping_discovery.py` |
+| 3 | Shopify catalog source, store registry, coverage report | new `discovery/shopify_catalog.py` |
+| 4 | `offer_rules`, two-leg stacking with caps and memberships | `pricing/offers.py` |
+
+## 13. Changes after independent review (2026-12-14)
+
+| Finding | Change |
+|---|---|
+| The real edge is wallet-aware stacking on the open page; it needs no crawl or cross-store match | Do phase 4 (savings) before phases 2 and 3 |
+| No win metric | Add: share of 100 golden products where our effective price is correct and no higher than Save8's |
+| Most Serper rows are google.com links, so Amazon and Flipkart may not appear at all | Add store-search links the user clicks |
+| Confirm loop has no mechanism | Dashboard link carries a job id; the extension posts the observation back; the row updates over SSE |
+| Shared observations are easy to fake and there is no install identity | Dropped from section 11 |
+
+### Phase 0 status
+
+Done: fetch guard (private addresses, Amazon, Flipkart), origin and host checks, localhost binding, placeholder SKUs, title matches never "exact", ungated quotes unconfirmed, invented trust, warranty, ETA and exchange values removed from ranker and rows, model-made summary and price rescue removed, model offer amounts must appear in the source, extension no longer fetches store search pages.
+
+Still open:
+- Redirect targets are checked only after the request for curl_cffi and Scrapling fetches; DNS rebinding between check and connect.
+- Any local process can still call the API. Any installed extension passes unless `EXTENSION_IDS` is set.
+- Model output still feeds variant parsing, invoice parsing and live card terms.
+- Trust or warranty text is still generated in `seller_forensics.py`, parts of `routes.py` and `universal_scraper.py`; quick-commerce fees and ETAs are still defaults.
+- Server fetch of other stores still uses browser impersonation and AlterLab, before the store terms registry exists.
+- Listings stored before this change may carry wrong identity or confidence 1.0.
+

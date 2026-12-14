@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import re
+import socket
 import time
 from collections.abc import Callable
 from decimal import Decimal, InvalidOperation
@@ -35,6 +37,58 @@ def looks_like_challenge_page(html: str | None, scan_chars: int = 30_000) -> boo
 def registrable_host(url: str) -> str:
     host = (urlparse(url).hostname or "").lower()
     return host[4:] if host.startswith("www.") else host
+
+
+class ServerFetchRefused(ValueError):
+    """The server must not request this URL."""
+
+
+# Store terms forbid automated reading. Only the extension reads these, from pages the user opened.
+NO_SERVER_FETCH_DOMAINS = ("amazon.in", "amazon.com", "amzn.in", "amzn.to", "flipkart.com", "fkrt.it", "fkrt.cc")
+
+
+def _resolve_ips(host: str) -> list[str]:
+    return [info[4][0] for info in socket.getaddrinfo(host, None)]
+
+
+def server_fetch_refusal(url: str) -> str | None:
+    """Reason the server must not request `url`, or None when it may."""
+    try:
+        check_server_fetch(url)
+    except ServerFetchRefused as exc:
+        return str(exc)
+    return None
+
+
+def check_server_fetch(url: str) -> None:
+    """Raise ServerFetchRefused for non-http, private-network and terms-restricted targets."""
+    parsed = urlparse((url or "").strip())
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if parsed.scheme not in ("http", "https") or not host:
+        raise ServerFetchRefused("only public http(s) URLs can be fetched")
+    if any(host == d or host.endswith("." + d) for d in NO_SERVER_FETCH_DOMAINS):
+        raise ServerFetchRefused(f"{host} is read only through the browser extension")
+    if host == "localhost" or host.endswith((".localhost", ".local", ".internal")):
+        raise ServerFetchRefused("private host")
+    try:
+        ips = [ipaddress.ip_address(host)]
+    except ValueError:
+        try:
+            ips = [ipaddress.ip_address(ip) for ip in _resolve_ips(host)]
+        except (OSError, ValueError) as exc:
+            raise ServerFetchRefused(f"cannot resolve {host}") from exc
+    # shortcut: resolves once, so DNS rebinding between check and connect is possible; pin the IP if exposed.
+    if not ips or not all(ip.is_global for ip in ips):
+        raise ServerFetchRefused("private network address")
+
+
+def guard_request(request) -> None:
+    """httpx request hook: checks every hop, redirects included."""
+    check_server_fetch(str(request.url))
+
+
+async def guard_request_async(request) -> None:
+    check_server_fetch(str(request.url))
 
 
 class DomainLimiter:

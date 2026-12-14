@@ -436,13 +436,13 @@ class StoreRankingChoice(BaseModel):
     in_stock: bool = True
     is_current_store: bool = False
     seller_name: str = ""
-    peace_of_mind_score: int = 50
+    peace_of_mind_score: int | None = None
     return_terms: str = ""
     warranty_terms: str = ""
     overall_score: float = 0.0
     rank_badge: str = ""  # "Lowest Net Price", "Official & Peace of Mind", "Overall Best Choice"
     is_overall_winner: bool = False
-    store_bucket: Literal["exact_match", "unverified", "lesser_known_store", "variant_mismatch"] = "exact_match"
+    store_bucket: Literal["exact_match", "unverified", "lesser_known_store", "variant_mismatch"] = "unverified"
     variant_diff_badges: list[str] = Field(default_factory=list)
     eta_label: str = "2-4 days"
     unit_price_label: str | None = None

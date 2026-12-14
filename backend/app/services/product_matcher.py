@@ -9,6 +9,7 @@ Upgraded with:
 """
 from __future__ import annotations
 
+import hashlib
 import re
 import uuid
 from datetime import datetime, timezone
@@ -20,6 +21,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.canonical_product import CanonicalProduct
 from app.models.retailer_listing import RetailerListing
 from app.schemas.extraction import ClientPayload, VariantAttributes
+
+# Scraper fallbacks that look like SKUs but identify nothing.
+PLACEHOLDER_SKUS = frozenset({"", None, "UNKNOWN", "UNKNOWN_FSN", "UNKNOWN_CROMA", "UNKNOWN_RD", "SKU-WEB"})
 
 
 CRITICAL_VARIANT_KEYS = ("ram_gb", "storage_gb", "screen_size_inches", "color")
@@ -593,7 +597,7 @@ async def match_or_create(
     payload.seller_name = clean_seller
 
     # ── 0. Exact existing (retailer, external_sku) listing match — prevents orphan CanonicalProducts ──
-    if sku_clean and sku_clean not in ("UNKNOWN", "UNKNOWN_FSN", "SKU-WEB"):
+    if sku_clean and sku_clean not in PLACEHOLDER_SKUS:
         exist_stmt = select(RetailerListing).where(
             RetailerListing.retailer == retailer_clean,
             RetailerListing.external_sku == sku_clean,
@@ -644,7 +648,8 @@ async def match_or_create(
                     # Repair legacy "Generic" brand on existing row if we now have a clean brand
                     if (product.brand or "").lower() in {"", "generic", "unknown"} and brand.lower() != "unknown":
                         product.brand = brand
-                    confidence = round(max(float(row["sim"]), rf_score / 100.0), 2)
+                    # Title similarity is never proof of identity: token_set_ratio scores a subset title 100.
+                    confidence = min(0.99, round(max(float(row["sim"]), rf_score / 100.0), 2))
                     listing = await _upsert_listing(session, product, payload, confidence)
                     return product, listing, confidence
 
@@ -672,7 +677,9 @@ async def _upsert_listing(
     skip_lookup: bool = False,
 ) -> RetailerListing:
     retailer_clean = (payload.retailer or "generic")[:20]
-    sku_clean = (payload.sku or f"SKU-{abs(hash(payload.url or payload.title)) % 10**8}")[:100]
+    sku = "" if payload.sku in PLACEHOLDER_SKUS else payload.sku
+    # sha1, not hash(): hash() changes on every restart, which duplicated listings.
+    sku_clean = (sku or "URL-" + hashlib.sha1((payload.url or payload.title).encode()).hexdigest()[:16])[:100]
     url_clean = (payload.url or "")[:1000]
 
     listing = existing_listing

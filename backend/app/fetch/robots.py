@@ -30,7 +30,9 @@ class RobotsDisallowedError(Exception):
 async def _default_fetcher(robots_url: str) -> tuple[int, str]:
     import httpx
 
-    async with httpx.AsyncClient(timeout=5.0, follow_redirects=True, headers={
+    from app.fetch.guards import guard_request_async
+
+    async with httpx.AsyncClient(timeout=5.0, follow_redirects=True, event_hooks={"request": [guard_request_async]}, headers={
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
     }) as client:
         r = await client.get(robots_url)

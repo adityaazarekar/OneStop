@@ -434,7 +434,6 @@ async def discover_quick_commerce_quotes(
         extracted, _ = await extract_from_url(
             u,
             allow_tier2=False,
-            allow_tier3_llm=False,
             require_transactional=True,
             redis_client=redis_client,
         )

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
+from app.fetch.guards import server_fetch_refusal
 from app.config import settings
 from app.fetch.contracts import FetchAttempt, FetchProvider, FetchResult, FunnelOutcome
 from app.fetch.guards import CircuitBreaker, DomainLimiter
@@ -21,6 +22,9 @@ class LocalProvider:
         self._timeout = timeout
 
     async def fetch(self, url: str) -> FetchResult:
+        if reason := server_fetch_refusal(url):
+            return FetchResult(url=url, provider=self.name, error=f"refused:{reason}")
+
         from curl_cffi.requests import AsyncSession  # lazy: keeps import-time light
 
         proxies = {"http": settings.scraper_proxy_url, "https": settings.scraper_proxy_url} if settings.scraper_proxy_url else None
@@ -29,6 +33,8 @@ class LocalProvider:
                 r = await s.get(url, timeout=self._timeout, allow_redirects=True)
         except Exception as exc:  # network layer: classify, never raise
             return FetchResult(url=url, provider=self.name, error=f"network:{type(exc).__name__}")
+        if reason := server_fetch_refusal(str(getattr(r, "url", url) or url)):
+            return FetchResult(url=url, provider=self.name, error=f"refused:{reason}")
         html = r.text or ""
         blocked = r.status_code in (403, 429, 503) or (self._is_block is not None and self._is_block(html, "", url))
         return FetchResult(url=url, provider=self.name, html=html or None, status_code=r.status_code,

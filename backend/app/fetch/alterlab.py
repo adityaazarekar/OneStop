@@ -12,6 +12,7 @@ from typing import Any
 
 import httpx
 
+from app.fetch.guards import server_fetch_refusal
 from app.config import settings
 from app.fetch.contracts import FetchResult
 from app.fetch.stores import UsageStore
@@ -80,6 +81,8 @@ class AlterLabProvider:
         _, used = await self._usage.today(PROVIDER)
         if used + self._per_req > self._cap:
             return FetchResult(url=url, provider=PROVIDER, error="daily_cap_reached")
+        if reason := server_fetch_refusal(url):
+            return FetchResult(url=url, provider=PROVIDER, error=f"refused:{reason}")
 
         owns = self._client is None
         client = self._client or httpx.AsyncClient(timeout=95.0)

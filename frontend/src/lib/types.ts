@@ -111,7 +111,7 @@ export interface SellerAnalysisItem {
   rating: number | null;
   review_count: number | null;
   verdict: "Recommended" | "Proceed with Caution" | "High Risk";
-  peace_of_mind_score: number;
+  peace_of_mind_score: number | null;
   is_buy_box_winner: boolean;
   pros: string[];
   cons: string[];
@@ -138,7 +138,7 @@ export interface StoreRankingChoice {
   in_stock?: boolean;
   is_current_store?: boolean;
   seller_name: string;
-  peace_of_mind_score: number;
+  peace_of_mind_score: number | null;
   return_terms: string;
   warranty_terms: string;
   overall_score: number;

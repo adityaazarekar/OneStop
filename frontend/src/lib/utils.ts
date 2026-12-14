@@ -26,10 +26,11 @@ export function retailerLabel(retailer: string): string {
 
 export type SemanticTone = "accent" | "warn" | "danger" | "neutral";
 
-export function trustTone(score: number): {
+export function trustTone(score: number | null | undefined): {
   tone: SemanticTone;
   label: string;
 } {
+  if (score === null || score === undefined) return { tone: "neutral", label: "Not enough data" };
   if (score >= 75) return { tone: "accent", label: "Good" };
   if (score >= 45) return { tone: "warn", label: "Moderate" };
   return { tone: "danger", label: "Caution" };

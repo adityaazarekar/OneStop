@@ -1,13 +1,17 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+import re
 import logging
 import time
 from typing import Any
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.trustedhost import TrustedHostMiddleware
+from fastapi.responses import JSONResponse
 
+from app.fetch.guards import ServerFetchRefused
 from app.api.v1.routes import router as api_v1_router
 from app.config import settings
 from app.scrapers.base_scraper import close_scraper_sessions
@@ -58,10 +62,31 @@ async def timing_middleware(request: Request, call_next):
     logger.info("HTTP %s %s -> %d (%.1fms)", request.method, request.url.path, response.status_code, dur_ms)
     return response
 
+@app.exception_handler(ServerFetchRefused)
+async def _refused_fetch(_request, exc: ServerFetchRefused) -> JSONResponse:
+    return JSONResponse(status_code=422, content={"detail": str(exc)})
+
+
+EXTENSION_ORIGIN_RE = (
+    r"^chrome-extension://(" + "|".join(map(re.escape, settings.extension_ids)) + r")$"
+    if settings.extension_ids else r"^chrome-extension://.*$"
+)
+
+
+@app.middleware("http")
+async def _refuse_foreign_origins(request, call_next):
+    """CORS only hides responses; a no-preflight POST from any website would still run. Refuse it."""
+    origin = request.headers.get("origin")
+    if origin and origin not in settings.cors_origins and not re.match(EXTENSION_ORIGIN_RE, origin):
+        return JSONResponse(status_code=403, content={"detail": "origin not allowed"})
+    return await call_next(request)
+
+
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=settings.allowed_hosts)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origins,
-    allow_origin_regex=r"^chrome-extension://.*$",
+    allow_origin_regex=EXTENSION_ORIGIN_RE,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],

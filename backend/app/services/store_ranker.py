@@ -80,12 +80,7 @@ def _infer_eta_label(retailer: str, in_stock: bool, existing_eta: str | None = N
         return "Out of stock"
     if existing_eta:
         return existing_eta
-    low = (retailer or "").lower()
-    if low in ("blinkit", "zepto", "instamart", "bigbasket_now", "flipkart_minutes", "jiomart_quick"):
-        return "10-15 mins"
-    if low in ("croma", "reliance_digital", "vijaysales", "amazon_in", "flipkart"):
-        return "1-2 days"
-    return "2-5 days"
+    return "Delivery not stated"
 
 
 def rank_stores_fairly(
@@ -95,7 +90,7 @@ def rank_stores_fairly(
     current_best_user_card_net_price: float,
     current_url: str,
     current_seller: str | None,
-    current_peace_of_mind: int,
+    current_peace_of_mind: int | None,
     competitors: list[CompetitorQuote],
     existing_listings: list[ListingSnapshot] | None = None,
     user_cards: list[CardLike] | None = None,
@@ -147,10 +142,10 @@ def rank_stores_fairly(
                 effective_price=round(current_best_user_card_net_price, 2),
                 in_stock=current_in_stock,
                 is_current_store=True,
-                seller_name=current_seller or "Primary Store Seller",
+                seller_name=current_seller or "Seller not stated",
                 peace_of_mind_score=current_peace_of_mind,
-                return_terms="7-10 Days Replacement / Official Return Window",
-                warranty_terms="1 Year Brand Warranty",
+                return_terms="Not stated",
+                warranty_terms="Not stated",
                 overall_score=0.0,
                 rank_badge="",
                 is_overall_winner=False,
@@ -215,6 +210,8 @@ def rank_stores_fairly(
             if gate.bucket == "rejected":
                 continue
             bucket, diff_badges = gate.bucket, gate.badges
+        elif bucket in ("exact_match", "lesser_known_store"):
+            bucket = "unverified"  # nothing to check it against
 
         if q_price <= 0 and bucket != "variant_mismatch":
             continue
@@ -222,14 +219,6 @@ def rank_stores_fairly(
         seen_retailers.add(ret_norm)
         if dom:
             seen_domains.add(dom)
-
-        base_trust = 75
-        if ret_norm in ("croma", "reliance_digital", "tatacliq"):
-            base_trust = 85
-        elif ret_norm == "vijaysales":
-            base_trust = 80
-        elif ret_norm in ("amazon_in", "flipkart"):
-            base_trust = 78
 
         comp_checkout_cash = round(q_price + max(0.0, q.delivery_fee or 0.0), 2) if q_price > 0 else 0.0
         comp_best_net = (
@@ -249,10 +238,10 @@ def rank_stores_fairly(
                 effective_price=comp_best_net,
                 in_stock=q_in_stock,
                 is_current_store=False,
-                seller_name=q.seller_name or f"{ret_norm.replace('_', ' ').title()} Verified Seller",
-                peace_of_mind_score=base_trust,
-                return_terms=q.return_policy or "Standard Manufacturer Replacement Support",
-                warranty_terms=q.warranty_notes or "1 Year Manufacturer Warranty",
+                seller_name=q.seller_name or "Seller not stated",
+                peace_of_mind_score=None,
+                return_terms=q.return_policy or "Not stated",
+                warranty_terms=q.warranty_notes or "Not stated",
                 overall_score=0.0,
                 rank_badge="",
                 is_overall_winner=False,
@@ -295,10 +284,10 @@ def rank_stores_fairly(
                 effective_price=db_best_net,
                 in_stock=l_in_stock,
                 is_current_store=False,
-                seller_name=l.seller_name or "Verified Seller",
-                peace_of_mind_score=l.trust_score or 75,
-                return_terms="Standard Replacement Policy",
-                warranty_terms="1 Year Manufacturer Warranty",
+                seller_name=l.seller_name or "Seller not stated",
+                peace_of_mind_score=l.trust_score,
+                return_terms="Not stated",
+                warranty_terms="Not stated",
                 overall_score=0.0,
                 rank_badge="",
                 is_overall_winner=False,
@@ -331,7 +320,7 @@ def rank_stores_fairly(
             price_score = max(0.0, 100.0 - (price_diff_pct * 2.0))
         else:
             price_score = 0.0
-        base_overall = round((price_score * 0.55) + (s.peace_of_mind_score * 0.30) + 15.0, 1)
+        base_overall = round(price_score, 1)
         # Penalize variant_mismatch, unverified, and out_of_stock so they never rank above confirmed in-stock exact matches
         if s.store_bucket == "variant_mismatch":
             base_overall = round(max(1.0, base_overall - 50.0), 1)
@@ -349,7 +338,6 @@ def rank_stores_fairly(
     )
 
     cheapest = min(eligible_winners, key=lambda x: x.best_user_card_net_price) if eligible_winners else None
-    highest_trust = max(eligible_winners, key=lambda x: x.peace_of_mind_score) if eligible_winners else None
     overall_best = eligible_winners[0] if eligible_winners else None
     if eligible_winners:
         overall_best = max(eligible_winners, key=lambda x: x.overall_score)
@@ -370,8 +358,6 @@ def rank_stores_fairly(
                 s.is_overall_winner = True
             if cheapest is not None and s == cheapest:
                 badges.append("Lowest Net Price")
-            if highest_trust is not None and s == highest_trust and s != cheapest:
-                badges.append("Official & High Peace of Mind")
 
         s.rank_badge = " · ".join(badges) or "Verified Store"
 

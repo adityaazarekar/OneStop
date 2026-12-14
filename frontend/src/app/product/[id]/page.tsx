@@ -89,8 +89,8 @@ export default function ProductDecisionPage({ params }: PageProps) {
   const [storeSortMode, setStoreSortMode] = useState<"cheapest" | "fastest">("cheapest");
 
   const [newDevicePrice, setNewDevicePrice] = useState<number>(0);
-  const [marketplaceQuote, setMarketplaceQuote] = useState<number>(10000);
-  const [externalQuote, setExternalQuote] = useState<number>(11500);
+  const [marketplaceQuote, setMarketplaceQuote] = useState<number>(0);
+  const [externalQuote, setExternalQuote] = useState<number>(0);
   const [exchangeResult, setExchangeResult] = useState<ExchangeComparisonResponse | null>(null);
   const [exchangeLoading, setExchangeLoading] = useState(false);
 
@@ -208,10 +208,10 @@ export default function ProductDecisionPage({ params }: PageProps) {
       const job = await startCompareAllStores(
         {
           retailer: primaryListing?.retailer || "store",
-          url: primaryListing?.listing_url || "https://www.amazon.in",
+          url: primaryListing?.listing_url || "",
           title,
           brand: product.brand,
-          listed_price: primaryListing?.current_listed_price || 1000,
+          listed_price: primaryListing?.current_listed_price,
           variant_specs: product.variant_specs || {},
           pincode: cleanPin,
         },
@@ -267,16 +267,16 @@ export default function ProductDecisionPage({ params }: PageProps) {
           effective_price: cashP,
           in_stock: q.in_stock !== false,
           is_current_store: false,
-          seller_name: q.seller_name || "Verified seller",
-          peace_of_mind_score: 78,
-          return_terms: "Standard replacement",
-          warranty_terms: "1 Year Brand Warranty",
-          overall_score: 80,
+          seller_name: q.seller_name || "Seller not stated",
+          peace_of_mind_score: null,
+          return_terms: "Not stated",
+          warranty_terms: "Not stated",
+          overall_score: 0,
           rank_badge: "Live",
           is_overall_winner: false,
-          store_bucket: q.store_bucket || (q.in_stock === false ? "lesser_known_store" : "exact_match"),
+          store_bucket: q.store_bucket || "unverified",
           variant_diff_badges: q.variant_diff_badges || [],
-          eta_label: q.eta_label || (q.in_stock === false ? "Out of stock" : "2–4 days"),
+          eta_label: q.eta_label || (q.in_stock === false ? "Out of stock" : "Delivery not stated"),
         };
         setLiveStores((prev) => (prev.some((s) => s.url === row.url) ? prev : [...prev, row]));
       });
@@ -440,15 +440,16 @@ export default function ProductDecisionPage({ params }: PageProps) {
           effective_price: l.current_listed_price || l.listed_price,
           in_stock: l.in_stock,
           is_current_store: idx === 0,
-          seller_name: l.seller_name || "Official / Direct",
-          peace_of_mind_score: l.trust_score ?? 75,
-          return_terms: "Standard replacement",
-          warranty_terms: "1 Year Brand Warranty",
-          overall_score: 80,
-          rank_badge: idx === 0 ? "Best price" : "",
-          is_overall_winner: idx === 0 && l.in_stock,
-          store_bucket: "exact_match",
-          eta_label: "2–4 days",
+          seller_name: l.seller_name || "Seller not stated",
+          peace_of_mind_score: l.trust_score ?? null,
+          return_terms: "Not stated",
+          warranty_terms: "Not stated",
+          overall_score: 0,
+          rank_badge: "",
+          is_overall_winner: false,
+          // Only the page the user opened is this product for certain
+          store_bucket: idx === 0 ? "exact_match" : "unverified",
+          eta_label: "Delivery not stated",
         }));
 
   // Quotes arriving from the live stream are kept apart so a card-wallet refresh cannot wipe them
@@ -468,7 +469,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
     subtext: string;
     price: number;
     delivery: string;
-    trustScore: number;
+    trustScore: number | null;
     inStock: boolean;
     isBest: boolean;
     isQuick: boolean;
@@ -478,7 +479,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
 
   // Only confirmed exact variants are compared; other variants and unconfirmed listings are listed apart
   const isConfirmedVariant = (s: StoreRankingChoice) =>
-    !s.store_bucket || s.store_bucket === "exact_match" || s.store_bucket === "lesser_known_store";
+    s.store_bucket === "exact_match" || s.store_bucket === "lesser_known_store";
   const otherVariantStores = allStores.filter((s) => !isConfirmedVariant(s));
 
   const unifiedRows: UnifiedRow[] = [
@@ -486,7 +487,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
       .filter(isConfirmedVariant)
       .map((s) => {
         const price = s.best_user_card_net_price ?? s.effective_price ?? s.listed_price;
-        const eta = s.eta_label || (s.in_stock === false ? "Out of stock" : "2–4 days");
+        const eta = s.eta_label || (s.in_stock === false ? "Out of stock" : "Delivery not stated");
         const lowerEta = eta.toLowerCase();
         const etaRank =
           s.in_stock === false ? 9999 : lowerEta.includes("min") ? 1 : lowerEta.includes("1-2") ? 2 : 3;
@@ -496,7 +497,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
           subtext: s.seller_name || "Official / Direct",
           price,
           delivery: s.in_stock === false ? "Out of stock" : eta,
-          trustScore: s.peace_of_mind_score ?? 75,
+          trustScore: s.peace_of_mind_score ?? null,
           inStock: s.in_stock !== false,
           isBest: false,
           isQuick: false,
@@ -507,10 +508,10 @@ export default function ProductDecisionPage({ params }: PageProps) {
     ...quickCommerceQuotes.map((qc, idx) => ({
       key: `qc-${qc.platform}-${idx}`,
       store: qc.app_name,
-      subtext: "10-min delivery · fees included",
+      subtext: "10-min app · variant not checked",
       price: qc.total_payable_inr,
       delivery: qc.in_stock ? qc.eta_minutes_label : "Out of stock",
-      trustScore: 85,
+      trustScore: null,
       inStock: qc.in_stock,
       isBest: false,
       isQuick: true,
@@ -523,11 +524,9 @@ export default function ProductDecisionPage({ params }: PageProps) {
     return a.price - b.price;
   });
 
-  if (unifiedRows.length > 0 && unifiedRows[0].inStock) {
-    unifiedRows[0].isBest = true;
-  }
-
-  const cheapest = unifiedRows.find((r) => r.inStock);
+  // Quick-commerce rows have not passed the variant check, so they never win
+  const cheapest = unifiedRows.find((r) => r.inStock && !r.isQuick);
+  if (cheapest) cheapest.isBest = true;
 
   // ── Chart Data ──
   const chartPoints = (history?.observations || []).map((pt, idx) => ({
@@ -554,18 +553,18 @@ export default function ProductDecisionPage({ params }: PageProps) {
       : "No extra coupon or bank stack applied";
 
   const topSeller = product.seller_report?.sellers?.[0];
-  const sellerScore = topSeller?.peace_of_mind_score ?? primaryListing.trust_score ?? 75;
+  const sellerScore = topSeller?.peace_of_mind_score ?? primaryListing.trust_score ?? null;
   const sellerTrustInfo = trustTone(sellerScore);
-  const sellerSummary = `Seller trust: ${sellerTrustInfo.label} · ${sellerScore}/100${
+  const sellerSummary = `Seller trust: ${sellerTrustInfo.label}${sellerScore === null ? "" : ` · ${sellerScore}/100`}${
     topSeller?.seller_name || primaryListing.seller_name
       ? ` · ${topSeller?.seller_name || primaryListing.seller_name}`
       : ""
   }`;
 
   const warrantySummary =
-    baseStores[0]?.warranty_terms
+    baseStores[0]?.warranty_terms && baseStores[0].warranty_terms !== "Not stated"
       ? `${baseStores[0].warranty_terms} · ${baseStores[0].return_terms}`
-      : "1 Year Brand Warranty · Save your invoice in Vault";
+      : "Warranty not stated · Save your invoice in Vault";
 
   return (
     <div className="space-y-6">
@@ -762,13 +761,15 @@ export default function ProductDecisionPage({ params }: PageProps) {
                         </Td>
                         <Td>
                           <span
-                            title={`Seller trust score: ${row.trustScore}/100`}
+                            title={row.trustScore === null ? "No seller data" : `Seller trust score: ${row.trustScore}/100`}
                             className="inline-flex items-center gap-1.5 text-[13px]"
                           >
                             <Badge tone={trust.tone}>{trust.label}</Badge>
-                            <span className="font-mono text-[12px] text-muted tabular-nums">
-                              {row.trustScore}/100
-                            </span>
+                            {row.trustScore !== null && (
+                              <span className="font-mono text-[12px] text-muted tabular-nums">
+                                {row.trustScore}/100
+                              </span>
+                            )}
                           </span>
                         </Td>
                         <Td className="text-right">
@@ -820,7 +821,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
                         <span className={row.inStock ? "" : "text-danger"}>{row.delivery}</span>
                         <span>·</span>
                         <span>
-                          Trust: {trust.label} ({row.trustScore}/100)
+                          Trust: {trust.label}{row.trustScore === null ? "" : ` (${row.trustScore}/100)`}
                         </span>
                       </div>
                       {row.url && (
@@ -1076,7 +1077,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
                         </div>
                       </div>
                       <Badge tone={st.tone}>
-                        {st.label} · {s.peace_of_mind_score}/100
+                        {st.label}{s.peace_of_mind_score === null ? "" : ` · ${s.peace_of_mind_score}/100`}
                       </Badge>
                     </div>
                     {s.pros.length > 0 && (
@@ -1099,8 +1100,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
             </div>
           ) : (
             <p className="text-[13px] text-muted">
-              Primary seller: {primaryListing.seller_name || "Official / Direct"} (score{" "}
-              <span className="font-mono tabular-nums">{sellerScore}/100</span>).
+              Primary seller: {primaryListing.seller_name || "not stated"}.
             </p>
           )}
         </Accordion>
@@ -1124,7 +1124,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
                 <label className="block text-[12px] text-muted mb-1">Store exchange quote (₹)</label>
                 <input
                   type="number"
-                  value={marketplaceQuote}
+                  value={marketplaceQuote || ""}
                   onChange={(e) => setMarketplaceQuote(Number(e.target.value))}
                   className="w-full min-h-[44px] px-3 rounded-[8px] border border-border bg-surface font-mono text-[14px] tabular-nums text-text focus:border-accent focus:outline-none"
                 />
@@ -1133,14 +1133,14 @@ export default function ProductDecisionPage({ params }: PageProps) {
                 <label className="block text-[12px] text-muted mb-1">External buyback quote (₹)</label>
                 <input
                   type="number"
-                  value={externalQuote}
+                  value={externalQuote || ""}
                   onChange={(e) => setExternalQuote(Number(e.target.value))}
                   className="w-full min-h-[44px] px-3 rounded-[8px] border border-border bg-surface font-mono text-[14px] tabular-nums text-text focus:border-accent focus:outline-none"
                 />
               </div>
             </div>
 
-            <Button variant="outline" onClick={handleExchangeCompare} disabled={exchangeLoading}>
+            <Button variant="outline" onClick={handleExchangeCompare} disabled={exchangeLoading || !marketplaceQuote || !externalQuote}>
               {exchangeLoading ? "Calculating..." : "Compare trade-in options"}
             </Button>
 

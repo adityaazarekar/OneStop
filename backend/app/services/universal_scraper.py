@@ -31,6 +31,7 @@ from bs4 import BeautifulSoup
 from price_parser import Price
 from pydantic import BaseModel, Field
 
+from app.fetch.guards import guard_request, server_fetch_refusal
 from app.config import settings
 from app.schemas.extraction import ClientPayload, CompetitorQuote, LiveOfferRaw
 from app.services.product_identity import extract_model_codes
@@ -953,6 +954,8 @@ def parse_woocommerce_store_api_json(
 
 def _tier0_json_sync(json_url: str, timeout: float = 8.0) -> tuple[int, Any]:
     """Tier 0: Fetch Shopify `.json` or WooCommerce Store API JSON via Scrapling Fetcher."""
+    if server_fetch_refusal(json_url):
+        return 0, None
     try:
         from scrapling.fetchers import Fetcher
 
@@ -986,144 +989,11 @@ class _LLMRescuedBuyBox(BaseModel):
     is_real_checkout_store: bool = False
 
 
-def _build_compact_buybox_snippet(html: str, max_chars: int = 3800) -> str:
-    """Strip nav/footer/scripts and return a compact <4,000-char buy-box snippet around title, price & CTA."""
-    soup = BeautifulSoup(html, "lxml")
-    for tag in soup(["script", "style", "noscript", "svg", "nav", "footer", "iframe"]):
-        tag.decompose()
-    chunks: list[str] = []
-    if soup.title and soup.title.string:
-        chunks.append(f"PAGE_TITLE: {soup.title.string.strip()[:160]}")
-    for sel in (
-        "h1",
-        "[class*='price']",
-        "[id*='price']",
-        "[class*='buy']",
-        "[class*='cart']",
-        "[class*='stock']",
-        "button",
-        "form[action*='cart']",
-        "main",
-    ):
-        for el in soup.select(sel)[:6]:
-            t = " ".join(el.get_text(" ", strip=True).split())
-            if t and t not in chunks:
-                chunks.append(t[:500])
-            if sum(len(c) for c in chunks) >= max_chars:
-                break
-        if sum(len(c) for c in chunks) >= max_chars:
-            break
-    snippet = "\n".join(chunks)
-    if len(snippet) < 200:
-        snippet = " ".join(soup.get_text(" ", strip=True).split())
-    return snippet[:max_chars]
-
-
-async def _tier3_llm_buybox_rescue(
-    html: str,
-    final_url: str,
-    *,
-    redis_client=None,
-) -> ClientPayload | None:
-    """
-    Tier 3: Compact LLM Buy-Box Rescue for genuine smaller/custom stores lacking JSON-LD.
-    Uses `instructor` + OpenRouter on a <4,000-char buy-box snippet, cached in Redis by URL+day.
-    Strictly requires `is_real_checkout_store=True` AND `listed_price > 0`.
-    """
-    if not html or not settings.openrouter_api_key:
-        return None
-    if is_blocked_non_retailer_domain(final_url):
-        return None
-    if not has_transactional_checkout_signals(html, None):
-        return None
-
-    day_key = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    cache_key = f"llm_buybox:{hashlib.sha256(f'{final_url}|{day_key}'.encode()).hexdigest()}"
-    rescued: _LLMRescuedBuyBox | None = None
-
-    if redis_client is not None:
-        try:
-            cached_raw = await redis_client.get(cache_key)
-            if cached_raw:
-                rescued = _LLMRescuedBuyBox.model_validate_json(cached_raw)
-        except Exception:
-            pass
-
-    if rescued is None:
-        snippet = _build_compact_buybox_snippet(html, max_chars=3800)
-        if len(snippet) < 40:
-            return None
-        try:
-            import instructor
-            from openai import AsyncOpenAI
-
-            raw_client = AsyncOpenAI(
-                base_url="https://openrouter.ai/api/v1",
-                api_key=settings.openrouter_api_key,
-                timeout=8.0,
-            )
-            client = instructor.from_openai(raw_client, mode=instructor.Mode.JSON)
-            rescued = await asyncio.wait_for(
-                client.chat.completions.create(
-                    model=settings.openrouter_model,
-                    response_model=_LLMRescuedBuyBox,
-                    max_retries=1,
-                    temperature=0.0,
-                    messages=[
-                        {
-                            "role": "system",
-                            "content": (
-                                "Extract e-commerce buy-box data from this compact Indian store snippet. "
-                                "Set is_real_checkout_store=true ONLY if users can directly buy/add-to-cart on this site "
-                                "(NOT a review blog, news article, or price tracker). Never invent prices."
-                            ),
-                        },
-                        {"role": "user", "content": f"URL: {final_url}\n\nSnippet:\n{snippet}"},
-                    ],
-                ),
-                timeout=9.0,
-            )
-            if redis_client is not None:
-                try:
-                    await redis_client.set(cache_key, rescued.model_dump_json(), ex=24 * 60 * 60)
-                except Exception:
-                    pass
-        except Exception as exc:
-            logger.debug("Tier 3 LLM buy-box rescue failed for %s: %s", final_url, exc)
-            return None
-
-    if not rescued or not rescued.is_real_checkout_store or not rescued.listed_price or rescued.listed_price <= 0 or not rescued.title:
-        return None
-
-    retailer = detect_retailer_key(final_url)
-    domain = extract_domain(final_url)
-    clean_brand = extract_clean_brand(None, rescued.title, domain=domain)
-    clean_seller = sanitize_seller_name(rescued.seller_name, final_url, retailer)
-    soup = BeautifulSoup(html, "lxml")
-    delivery_fee, handling_fee, bank_offers, coupons, live_offers = _extract_mandatory_fees_and_offers(soup)
-
-    return ClientPayload(
-        retailer=retailer,
-        url=final_url,
-        title=rescued.title.strip()[:300],
-        brand=clean_brand or None,
-        sku=_extract_sku_from_url(final_url),
-        listed_price=round(float(rescued.listed_price), 2),
-        in_stock=bool(rescued.in_stock),
-        seller_name=clean_seller,
-        raw_bank_offers=bank_offers,
-        raw_coupons=coupons,
-        raw_live_offers=live_offers,
-        delivery_fee=delivery_fee,
-        handling_fee=handling_fee,
-        variant_specs={**extract_variant_specs_from_title(rescued.title), "extraction_tier": "tier3_llm_rescue"},
-        source="server",
-    )
-
-
 def _tier1_fetch_sync(url: str, timeout: float = 12.0) -> tuple[int, str, str, str | None]:
     """Tier 1: Fast HTTP/3 + browser TLS impersonation via Scrapling Fetcher.
     Returns (status, final_url, html, Retry-After header or None)."""
+    if server_fetch_refusal(url):
+        return 0, url, "", None
     try:
         from scrapling.fetchers import Fetcher
 
@@ -1135,6 +1005,8 @@ def _tier1_fetch_sync(url: str, timeout: float = 12.0) -> tuple[int, str, str, s
         )
         status = int(getattr(resp, "status", 200) or 200)
         final_url = str(getattr(resp, "url", url) or url)
+        if server_fetch_refusal(final_url):
+            return 0, final_url, "", None
         body = getattr(resp, "html_content", None) or getattr(resp, "text", None) or str(resp.body.decode("utf-8", "ignore") if hasattr(resp, "body") and isinstance(resp.body, (bytes, bytearray)) else "")
         headers = getattr(resp, "headers", None) or {}
         retry_after = next((str(v) for k, v in dict(headers).items() if str(k).lower() == "retry-after"), None)
@@ -1146,6 +1018,7 @@ def _tier1_fetch_sync(url: str, timeout: float = 12.0) -> tuple[int, str, str, s
         with httpx.Client(
             follow_redirects=True,
             timeout=timeout,
+            event_hooks={"request": [guard_request]},
             headers={
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
                 "Accept-Language": "en-IN,en;q=0.9",
@@ -1160,6 +1033,8 @@ async def _tier2_stealthy_fetch(url: str, timeout_ms: int = 18000) -> tuple[int,
     Tier 2: Escalate to pooled Scrapling StealthySession (max_pages=2, disable_resources=True,
     adaptive=True) under BROWSER_SEMAPHORE(2) ONLY on JS shells or bot blocks.
     """
+    if server_fetch_refusal(url):
+        return 0, url, ""
     def _run_sync() -> tuple[int, str, str]:
         from scrapling.fetchers import StealthySession
 
@@ -1182,7 +1057,6 @@ async def extract_from_url(
     url: str,
     *,
     allow_tier2: bool = True,
-    allow_tier3_llm: bool = True,
     require_transactional: bool = True,
     redis_client=None,
 ) -> tuple[ClientPayload | None, str]:
@@ -1194,6 +1068,8 @@ async def extract_from_url(
       Tier 3: Compact LLM Buy-Box Rescue (`<4,000` chars via `instructor` + OpenRouter, Redis-cached)
     Returns (payload_or_none, tier_used_or_error).
     """
+    if reason := server_fetch_refusal(url):
+        return None, reason
     if is_blocked_non_retailer_domain(url):
         return None, "blocked_non_retailer"
     domain = extract_domain(url)
@@ -1336,14 +1212,6 @@ async def extract_from_url(
             return None, f"blocked:{exc.status_code}"
         except Exception as exc:
             logger.warning("Tier 2 stealthy fetch failed for %s: %s", url, exc)
-
-    # ── Tier 3: Compact LLM Buy-Box Rescue (genuine unknown custom stores lacking JSON-LD) ──
-    if allow_tier3_llm and last_html:
-        rescued = await _tier3_llm_buybox_rescue(last_html, last_final_url, redis_client=redis_client)
-        if rescued and rescued.listed_price and rescued.listed_price > 0:
-            bad, _ = is_generic_or_invalid_listing(rescued.title, rescued.listed_price, rescued.url)
-            if not bad:
-                return rescued, "tier3_llm_rescue"
 
     return None, "extraction_failed"
 
