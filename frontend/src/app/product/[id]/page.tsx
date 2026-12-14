@@ -87,7 +87,6 @@ export default function ProductDecisionPage({ params }: PageProps) {
   const lastPinRef = useRef("");
   const autoRanRef = useRef<string | null>(null);
   const [quickCommerceQuotes, setQuickCommerceQuotes] = useState<QuickCommerceQuote[]>([]);
-  const [storeSortMode, setStoreSortMode] = useState<"cheapest" | "fastest">("cheapest");
 
   const [newDevicePrice, setNewDevicePrice] = useState<number>(0);
   const [marketplaceQuote, setMarketplaceQuote] = useState<number>(0);
@@ -479,7 +478,6 @@ export default function ProductDecisionPage({ params }: PageProps) {
     isBest: boolean;
     isQuick: boolean;
     url: string;
-    etaRank: number;
   };
 
   // Only confirmed exact variants are compared; other variants and unconfirmed listings are listed apart
@@ -493,9 +491,6 @@ export default function ProductDecisionPage({ params }: PageProps) {
       .map((s) => {
         const price = s.best_user_card_net_price ?? s.effective_price ?? s.listed_price;
         const eta = s.eta_label || (s.in_stock === false ? "Out of stock" : "Delivery not stated");
-        const lowerEta = eta.toLowerCase();
-        const etaRank =
-          s.in_stock === false ? 9999 : lowerEta.includes("min") ? 1 : lowerEta.includes("1-2") ? 2 : 3;
         return {
           key: `store-${s.url || s.retailer}`,
           store: s.store_name || retailerLabel(s.retailer),
@@ -507,7 +502,6 @@ export default function ProductDecisionPage({ params }: PageProps) {
           isBest: false,
           isQuick: false,
           url: s.url,
-          etaRank,
         };
       }),
     ...quickCommerceQuotes.map((qc, idx) => ({
@@ -521,11 +515,9 @@ export default function ProductDecisionPage({ params }: PageProps) {
       isBest: false,
       isQuick: true,
       url: qc.url,
-      etaRank: qc.in_stock ? 0 : 9999,
     })),
   ].sort((a, b) => {
     if (a.inStock !== b.inStock) return a.inStock ? -1 : 1;
-    if (storeSortMode === "fastest" && a.etaRank !== b.etaRank) return a.etaRank - b.etaRank;
     return a.price - b.price;
   });
 
@@ -677,16 +669,6 @@ export default function ProductDecisionPage({ params }: PageProps) {
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <Toggle
-              ariaLabel="Sort stores"
-              value={storeSortMode}
-              onChange={setStoreSortMode}
-              options={[
-                { value: "cheapest", label: "Cheapest" },
-                { value: "fastest", label: "Fastest" },
-              ]}
-            />
-
             <input
               type="text"
               aria-label="Delivery pincode"

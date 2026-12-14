@@ -558,7 +558,6 @@ class LLMParser:
         best_seller: str,
         effective_price: float,
         best_offer_stack: str,
-        peace_of_mind_score: int,
         key_pros: list[str],
         key_cons: list[str],
         *,
@@ -567,11 +566,6 @@ class LLMParser:
         excluded_stores_note: str | None = None,
     ) -> ExecutiveSummary:
         upfront_cash = checkout_payable_inr if (checkout_payable_inr is not None and checkout_payable_inr > 0) else effective_price
-        cache_key_content = (
-            f"{product_title}:{best_store}:{best_seller}:{upfront_cash}:{effective_price}:"
-            f"{best_offer_stack}:{unowned_option_note or ''}:{excluded_stores_note or ''}"
-        )
-        key = self._hash(cache_key_content, "exec_summary")
         # Brutally Honest Deterministic Recommendation
         bullets = [
             f"Cheapest Guaranteed Upfront Checkout: Pay ₹{upfront_cash:,.0f} today on {best_store} (Seller: {best_seller}) using {best_offer_stack}.",

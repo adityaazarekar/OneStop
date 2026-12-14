@@ -200,7 +200,7 @@ def test_no_default_claims_remain_in_the_source():
         r"""else 70\b|listed_price \* 0\.08|10-min(?!ute| Quick)"""
     )
     files = [p for d, ext in (("backend/app", "*.py"), ("frontend/src", "*.ts*"), ("extension", "*.js"))
-             for p in (root / d).rglob(ext) if p.name != "offscreen.js"]  # deleted in the cleanup commit
+             for p in (root / d).rglob(ext)]
     hits = []
     for path in files:
         for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):

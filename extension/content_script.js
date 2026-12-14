@@ -156,12 +156,9 @@
   let currentAnalysis = null;
   let competitorQuotes = null;
   let confirmLinks = [];
-  let quickCommerceQuotes = [];
   let isComparing = false;
   let streamProgressMsg = "";
   let userPincode = "411001";
-  let storeSortMode = "cheapest"; // "cheapest" | "fastest"
-  let activeCompareEventSource = null;
   let activeUrl = "";
   let activeRequestId = 0;
   let host = null;
@@ -553,10 +550,7 @@
 
     // ── Compare Across Stores ──
     const ranked = (a.ranked_store_choices || []).filter((s) => s.store_bucket !== "variant_mismatch");
-    const qcList =
-      quickCommerceQuotes && quickCommerceQuotes.length > 0
-        ? quickCommerceQuotes
-        : a.quick_commerce_quotes || [];
+    const qcList = a.quick_commerce_quotes || [];
 
     const combinedRows = [
       ...ranked.map((st) => ({
@@ -650,14 +644,6 @@
     `;
 
     shadow.getElementById("osClose")?.addEventListener("click", () => drawer.classList.remove("os-open"));
-    shadow.getElementById("osSortCheapest")?.addEventListener("click", () => {
-      storeSortMode = "cheapest";
-      renderResult(data);
-    });
-    shadow.getElementById("osSortFastest")?.addEventListener("click", () => {
-      storeSortMode = "fastest";
-      renderResult(data);
-    });
     const pinInput = shadow.getElementById("osPincodeInput");
     if (pinInput) {
       pinInput.addEventListener("change", (ev) => {
@@ -680,112 +666,17 @@
       isComparing = true;
       streamProgressMsg = `Checking stores & quick delivery apps for pincode ${userPincode}...`;
       renderResult(data);
-      startLiveSseComparison(data);
+      startComparison();
     });
   }
 
-  function startLiveSseComparison(data) {
-    if (activeCompareEventSource) {
-      try { activeCompareEventSource.close(); } catch (_) {}
-      activeCompareEventSource = null;
-    }
-    fetch("http://localhost:8000/api/v1/compare-all-stores", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ payload: currentPayload, pincode: userPincode }),
-    })
-      .then((r) => r.json())
-      .then((jobInfo) => {
-        if (!jobInfo || !jobInfo.job_id) throw new Error("No job_id");
-        const es = new EventSource(`http://localhost:8000/api/v1/stream-compare/${encodeURIComponent(jobInfo.job_id)}`);
-        activeCompareEventSource = es;
-
-        es.addEventListener("progress", (e) => {
-          try {
-            const d = JSON.parse(e.data);
-            if (d.message) {
-              streamProgressMsg = d.message;
-              renderResult(data);
-            }
-          } catch (_) {}
-        });
-
-        es.addEventListener("store_quote", (e) => {
-          try {
-            const d = JSON.parse(e.data);
-            const q = d.quote;
-            if (q && currentAnalysis) {
-              const list = currentAnalysis.ranked_store_choices || [];
-              if (!list.some((s) => s.url === q.url || s.retailer === q.retailer)) {
-                const cashP = Math.round((q.listed_price || 0) + (q.delivery_fee || 0));
-                list.push({
-                  retailer: q.retailer,
-                  store_name: retailerLabel(q.retailer),
-                  url: q.url,
-                  listed_price: q.listed_price,
-                  checkout_cash_price: cashP,
-                  best_user_card_net_price: cashP,
-                  effective_price: cashP,
-                  in_stock: q.in_stock !== false,
-                  is_current_store: false,
-                  seller_name: q.seller_name || "Seller not stated",
-                  peace_of_mind_score: null,
-                  rank_badge: "Live",
-                  is_overall_winner: false,
-                  store_bucket: q.store_bucket || "unverified",
-                  variant_diff_badges: q.variant_diff_badges || [],
-                  eta_label: q.eta_label || (q.in_stock === false ? "Out of stock" : "Delivery not stated"),
-                });
-                currentAnalysis.ranked_store_choices = list;
-                streamProgressMsg = `Verified ${retailerLabel(q.retailer)} (${fmt(cashP)})...`;
-                renderResult({ success: true, analysis: currentAnalysis, payload: currentPayload });
-              }
-            }
-          } catch (_) {}
-        });
-
-        es.addEventListener("quick_commerce_quote", (e) => {
-          try {
-            const d = JSON.parse(e.data);
-            const qc = d.quote;
-            if (qc) {
-              if (!quickCommerceQuotes.some((x) => x.platform === qc.platform)) {
-                quickCommerceQuotes.push(qc);
-                streamProgressMsg = `Found ${qc.app_name} (${qc.eta_minutes_label}: ${fmt(qc.total_payable_inr)})...`;
-                renderResult({ success: true, analysis: currentAnalysis, payload: currentPayload });
-              }
-            }
-          } catch (_) {}
-        });
-
-        es.addEventListener("complete", (e) => {
-          isComparing = false;
-          try {
-            const d = JSON.parse(e.data);
-            streamProgressMsg = `Completed: ${d.stores_count || 0} online stores + ${d.quick_commerce_count || 0} quick-commerce apps checked.`;
-          } catch (_) {
-            streamProgressMsg = "Multi-store & Quick-Commerce check complete.";
-          }
-          es.close();
-          activeCompareEventSource = null;
-          renderResult({ success: true, analysis: currentAnalysis, payload: currentPayload });
-        });
-
-        es.onerror = () => {
-          isComparing = false;
-          es.close();
-          activeCompareEventSource = null;
-          renderResult({ success: true, analysis: currentAnalysis, payload: currentPayload });
-        };
-      })
-      .catch(() => {
-        // Fallback to background worker message
-        chrome.runtime.sendMessage({
-          type: "ONESTOP_COMPARE_CROSS_STORE",
-          payload: currentPayload,
-          requestUrl: activeUrl,
-        });
-      });
+  // The background worker does the request: pages of other sites may not call the local API.
+  function startComparison() {
+    chrome.runtime.sendMessage({
+      type: "ONESTOP_COMPARE_CROSS_STORE",
+      payload: currentPayload,
+      requestUrl: activeUrl,
+    });
   }
 
   // ── Extraction Orchestration & Hydration Wait ──
@@ -886,6 +777,7 @@
       renderResult(message.data);
     } else if (message.type === "ONESTOP_COMPETITOR_RESULTS") {
       isComparing = false;
+      streamProgressMsg = message.data?.success === false ? message.data.error || "Could not compare across stores" : "";
       if (message.data?.analysis) currentAnalysis = message.data.analysis;
       competitorQuotes = message.data?.quotes || [];
       confirmLinks = message.data?.confirm_links || [];

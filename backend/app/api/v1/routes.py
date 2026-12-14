@@ -587,11 +587,6 @@ async def _run_analysis_pipeline(
         if (winner_choice and winner_choice.effective_price is not None)
         else (stacked_offers.best_stacked_price if stacked_offers else listed)
     )
-    peace_score = (
-        winner_choice.peace_of_mind_score
-        if winner_choice
-        else (trust_report.trust_score if trust_report else None)
-    )
     prod_title = f"{product.brand or ''} {product.model_name or ''}".strip() or (payload.title or "Product")
 
     unowned_note: str | None = None
@@ -627,7 +622,6 @@ async def _run_analysis_pipeline(
             best_seller=best_seller_name,
             effective_price=final_price,
             best_offer_stack=best_offer_str,
-            peace_of_mind_score=peace_score,
             key_pros=key_pros,
             key_cons=key_cons,
             checkout_payable_inr=upfront_cash_price,
@@ -1217,11 +1211,6 @@ async def get_product_details(
             if (best_choice and best_choice.effective_price is not None)
             else stacked.best_stacked_price
         )
-        peace_score = (
-            best_choice.peace_of_mind_score
-            if best_choice
-            else cheapest_listing.trust_score
-        )
         offer_stack_title = (
             stacked.applied_offers[0]["title"]
             if (stacked and stacked.applied_offers)
@@ -1234,7 +1223,6 @@ async def get_product_details(
                 best_seller=best_seller_name,
                 effective_price=final_price,
                 best_offer_stack=offer_stack_title,
-                peace_of_mind_score=peace_score,
                 key_pros=key_pros,
                 key_cons=key_cons,
             )
