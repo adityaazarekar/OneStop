@@ -183,7 +183,7 @@ class FlipkartScraper(BaseScraper):
                     price=listed_price,
                     rating=seller_rating,
                     fulfillment="Flipkart Assured" if state_data.get("is_fa") else "Marketplace Dispatch",
-                    return_policy="7 Days Replacement",
+                    return_policy=None,
                     is_buy_box_winner=True,
                 )
             )

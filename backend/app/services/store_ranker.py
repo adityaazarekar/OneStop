@@ -362,6 +362,6 @@ def rank_stores_fairly(
             if cheapest is not None and s == cheapest:
                 badges.append("Lowest Net Price")
 
-        s.rank_badge = " · ".join(badges) or "Verified Store"
+        s.rank_badge = " · ".join(badges) or ""
 
     return stores

@@ -156,7 +156,7 @@ class QuickCommerceQuote(BaseModel):
     pack_size: str | None = None
     unit_price_inr: float | None = None
     unit_price_label: str | None = None  # e.g. "₹24/100g" or "₹15/unit"
-    eta_minutes_label: str = "10 mins"
+    eta_minutes_label: str = "Delivery not stated"
     in_stock: bool = True
     handling_fee_inr: float = 0.0
     delivery_fee_inr: float = 0.0
@@ -321,7 +321,7 @@ class MissedSavingResponse(BaseModel):
 
 
 class TrustReportResponse(BaseModel):
-    trust_score: int
+    trust_score: int | None = None
     seller_name: str
     is_authorized: bool
     trust_tier: str
@@ -405,8 +405,8 @@ class SellerAnalysisItem(BaseModel):
     price: float | None = None
     rating: float | None = None
     review_count: int | None = None
-    verdict: Literal["Recommended", "Proceed with Caution", "High Risk"] = "Proceed with Caution"
-    peace_of_mind_score: int = 50  # 0 to 100
+    verdict: Literal["Recommended", "Proceed with Caution", "High Risk", "Not enough data"] = "Not enough data"
+    peace_of_mind_score: int | None = None  # 0 to 100
     is_buy_box_winner: bool = False
     pros: list[str] = Field(default_factory=list)
     cons: list[str] = Field(default_factory=list)
@@ -444,7 +444,7 @@ class StoreRankingChoice(BaseModel):
     is_overall_winner: bool = False
     store_bucket: Literal["exact_match", "unverified", "lesser_known_store", "variant_mismatch"] = "unverified"
     variant_diff_badges: list[str] = Field(default_factory=list)
-    eta_label: str = "2-4 days"
+    eta_label: str = "Delivery not stated"
     unit_price_label: str | None = None
     match_reasons: list[str] = Field(default_factory=list)
 

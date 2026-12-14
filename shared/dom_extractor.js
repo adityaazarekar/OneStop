@@ -10,7 +10,7 @@
  *          Reliance Digital, Vijay Sales, Tata CLiQ, JioMart, Myntra, Ajio, Nykaa, D2C).
  * Fixes:
  *   - Strictly scopes seller extraction to Buy Box containers & rejects UI/nav strings
- *     ("Become a Seller", "Sell on", "Login", "More", "Cart"). Defaults D2C to "Official Direct Store".
+ *     ("Become a Seller", "Sell on", "Login", "More", "Cart").
  *   - Captures mandatory fees (Protect Promise Fee, Secured Packaging Fee, Handling/Platform Fee,
  *     shipping) alongside exact raw_text in raw_live_offers.
  *   - Never emits "Generic" as brand when a real brand exists in JSON-LD / meta / title.
@@ -108,9 +108,6 @@
       if (!bad && !/^(seller|store|home|menu|search|account|offers)$/i.test(s)) {
         return s;
       }
-    }
-    if (retailer && !MARKETPLACE_RETAILERS[retailer] && retailer !== "croma" && retailer !== "reliance_digital" && retailer !== "vijaysales") {
-      return "Official Direct Store";
     }
     return null;
   }
@@ -776,7 +773,7 @@
     var data = extractUniversal(retailer);
     var bodyHead = ((document.body && (document.body.innerText || document.body.textContent)) || "").replace(/\s+/g, " ").substring(0, 15000);
     var etaM = bodyHead.match(/\b(\d{1,2}\s*(?:mins?|minutes?))\b/i);
-    var eta = etaM ? etaM[1].toLowerCase() : "10 mins";
+    var eta = etaM ? etaM[1].toLowerCase() : "";
     var packEl = txt("[data-testid*='pack'], [class*='unit'], [class*='weight'], [class*='pack-size']");
     var up = computeUnitPrice(data.listed_price, (packEl ? packEl + " " : "") + data.title);
     data.variant_specs = data.variant_specs || {};
@@ -872,9 +869,9 @@
     var fees = extractMandatoryFees(qs("#desktop_buybox") || document.body);
     var liveOffers = collectLiveOffers(bankOffers, coupons, fees.feeOffers);
 
-    var fulfillment = txt("#fulfillerInfo_feature_div") || txt("#tabular-buybox-truncate-0") || "Fulfilled by Amazon";
-    var returnPolicy = txt("#productSupportAndReturnPolicy-feature_div") || "10 Days Replacement / Warranty";
-    var warrantyNotes = txt("[data-feature-name='warranty']") || "1 Year Manufacturer Warranty";
+    var fulfillment = txt("#fulfillerInfo_feature_div") || txt("#tabular-buybox-truncate-0") || "";
+    var returnPolicy = txt("#productSupportAndReturnPolicy-feature_div") || "";
+    var warrantyNotes = txt("[data-feature-name='warranty']") || "";
 
     var sellers = sellerName ? [{
       seller_name: sellerName,
@@ -998,15 +995,15 @@
     var fees = extractMandatoryFees(document.body);
     var liveOffers = collectLiveOffers(bankOffers, coupons, fees.feeOffers);
 
-    var returnPolicy = txt("li._3XINqE") || "7 Days Service Center / Replacement";
-    var warrantyNotes = txt("div._3hSWtk") || txt("div._12k-EH") || "1 Year Manufacturer Warranty";
+    var returnPolicy = txt("li._3XINqE") || "";
+    var warrantyNotes = txt("div._3hSWtk") || txt("div._12k-EH") || "";
 
     var sellers = sellerName ? [{
       seller_name: sellerName,
       price: listedPrice,
       rating: sellerRating,
       review_count: null,
-      fulfillment: /assured/i.test(document.body.textContent.substring(0, 5000)) ? "Flipkart Assured" : "Standard Dispatch",
+      fulfillment: /assured/i.test(document.body.textContent.substring(0, 5000)) ? "Flipkart Assured" : "",
       return_policy: returnPolicy.substring(0, 100),
       warranty_notes: warrantyNotes.substring(0, 100),
       is_buy_box_winner: true,
@@ -1170,9 +1167,9 @@
       price: listedPrice,
       rating: null,
       review_count: null,
-      fulfillment: MARKETPLACE_RETAILERS[retailer] ? "Marketplace Dispatch" : "Official Direct Store",
-      return_policy: "Standard Return Policy",
-      warranty_notes: "Manufacturer Warranty",
+      fulfillment: "",
+      return_policy: "",
+      warranty_notes: "",
       is_buy_box_winner: true,
     }] : [];
 

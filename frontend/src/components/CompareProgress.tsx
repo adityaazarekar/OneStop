@@ -95,7 +95,7 @@ function StoreChip({ store }: { store: StoreProgress }) {
       ) : (
         <Minus strokeWidth={2} className="h-3 w-3" />
       )}
-      <span className="font-medium">{store.quick ? `${store.label} 10-min` : store.label}</span>
+      <span className="font-medium">{store.quick ? `${store.label} (quick)` : store.label}</span>
       {found && store.price ? (
         <span className="font-mono tabular-nums">{formatINR(store.price)}</span>
       ) : !active && !waiting ? (

@@ -41,7 +41,7 @@ export interface MissedSaving {
 }
 
 export interface TrustReport {
-  trust_score: number;
+  trust_score: number | null;
   seller_name: string;
   is_authorized: boolean;
   trust_tier: string;
@@ -110,7 +110,7 @@ export interface SellerAnalysisItem {
   price: number | null;
   rating: number | null;
   review_count: number | null;
-  verdict: "Recommended" | "Proceed with Caution" | "High Risk";
+  verdict: "Recommended" | "Proceed with Caution" | "High Risk" | "Not enough data";
   peace_of_mind_score: number | null;
   is_buy_box_winner: boolean;
   pros: string[];

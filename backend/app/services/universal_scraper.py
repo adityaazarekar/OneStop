@@ -835,7 +835,7 @@ def parse_shopify_product_json(
     domain = extract_domain(original_url)
     vendor = str(prod.get("vendor") or "").strip() or None
     brand = extract_clean_brand(vendor, full_title, domain=domain)
-    seller = sanitize_seller_name(vendor, original_url, retailer) or "Official Direct Store"
+    seller = sanitize_seller_name(vendor, original_url, retailer)
     in_stock = bool(chosen.get("available", True))
     sku = str(chosen.get("sku") or chosen.get("id") or prod.get("id") or _extract_sku_from_url(original_url))[:64]
 
@@ -943,7 +943,7 @@ def parse_woocommerce_store_api_json(
         mrp=mrp_val,
         image_url=img_url,
         in_stock=in_stock,
-        seller_name="Official Direct Store",
+        seller_name=None,
         variant_specs={
             **extract_variant_specs_from_title(title),
             "extraction_tier": "tier0_woocommerce_json",

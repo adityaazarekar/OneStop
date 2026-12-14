@@ -326,8 +326,8 @@ async def test_quick_commerce_unit_price_fees_and_pincode_location():
     assert unit_val_kg == 20.0
     assert unit_lbl_kg == "₹20/100g"
 
-    # Small cart (< ₹199 on Blinkit) adds ₹9 handling + ₹25 small-cart fee + surge
-    h, d, s, sc, total = compute_qc_checkout_payable("blinkit", 120.0, surge_fee=15.0)
+    # Only stated fees are added
+    h, d, s, sc, total = compute_qc_checkout_payable("blinkit", 120.0, handling_fee=9.0, small_cart_fee=25.0, surge_fee=15.0)
     assert h == 9.0
     assert sc == 25.0
     assert s == 15.0

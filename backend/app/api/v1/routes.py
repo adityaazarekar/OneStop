@@ -437,7 +437,7 @@ async def _run_analysis_pipeline(
         logger.warning(f"Trust score computation failed ({exc}) — using default score")
         from app.services.seller_forensics import TrustReport
         trust_report = TrustReport(
-            trust_score=70,
+            trust_score=None,
             seller_name=payload.seller_name or "Unknown",
             is_authorized=False,
             trust_tier="unverified",
@@ -507,7 +507,7 @@ async def _run_analysis_pipeline(
             mrp=getattr(l, "current_mrp", payload.mrp),
             in_stock=getattr(l, "in_stock", True),
             seller_name=getattr(l, "seller_name", payload.seller_name),
-            trust_score=getattr(l, "trust_score", 70),
+            trust_score=getattr(l, "trust_score", None),
             match_confidence=getattr(l, "match_confidence", 0.0) or 0.0,
         )
         for l in all_listings
@@ -539,8 +539,8 @@ async def _run_analysis_pipeline(
             current_checkout_cash_price=cur_checkout_cash,
             current_best_user_card_net_price=cur_best_net,
             current_url=payload.url or "",
-            current_seller=multi_seller_report.recommended_seller or payload.seller_name or "Official Seller",
-            current_peace_of_mind=trust_report.trust_score if trust_report else 70,
+            current_seller=multi_seller_report.recommended_seller or payload.seller_name,
+            current_peace_of_mind=trust_report.trust_score if trust_report else None,
             competitors=competitor_quotes or [],
             existing_listings=listing_snaps,
             user_cards=user_cards,
@@ -575,7 +575,7 @@ async def _run_analysis_pipeline(
         (winner_choice.seller_name if winner_choice else None)
         or (multi_seller_report.recommended_seller if multi_seller_report else None)
         or payload.seller_name
-        or "Official / Verified Seller"
+        or "Seller not stated"
     )
     upfront_cash_price = (
         winner_choice.checkout_cash_price
@@ -590,7 +590,7 @@ async def _run_analysis_pipeline(
     peace_score = (
         winner_choice.peace_of_mind_score
         if winner_choice
-        else (trust_report.trust_score if trust_report else 70)
+        else (trust_report.trust_score if trust_report else None)
     )
     prod_title = f"{product.brand or ''} {product.model_name or ''}".strip() or (payload.title or "Product")
 
@@ -1154,9 +1154,9 @@ async def get_product_details(
                         price=l.current_listed_price,
                         rating=l.seller_rating,
                         review_count=None,
-                        fulfillment="Authorized Retail Partner" if l.retailer in ("croma", "reliance_digital", "vijaysales", "tatacliq") else "Marketplace Dispatch",
-                        return_policy="7-14 Days Return Policy",
-                        warranty_notes="1 Year Manufacturer Warranty",
+                        fulfillment=None,
+                        return_policy=None,
+                        warranty_notes=None,
                         is_buy_box_winner=(l.id == cheapest_listing.id),
                     )
                 )
@@ -1179,7 +1179,7 @@ async def get_product_details(
                 mrp=l.current_mrp,
                 in_stock=l.in_stock,
                 seller_name=l.seller_name,
-                trust_score=l.trust_score or 75,
+                trust_score=l.trust_score,
                 match_confidence=l.match_confidence or 0.0,
             )
             for l in listings
@@ -1193,8 +1193,8 @@ async def get_product_details(
             current_checkout_cash_price=cur_cash_price,
             current_best_user_card_net_price=cur_net_price,
             current_url=cheapest_listing.listing_url or "",
-            current_seller=seller_report.recommended_seller or cheapest_listing.seller_name or "Official Seller",
-            current_peace_of_mind=cheapest_listing.trust_score or 75,
+            current_seller=seller_report.recommended_seller or cheapest_listing.seller_name,
+            current_peace_of_mind=cheapest_listing.trust_score,
             current_confirmed=_is_confirmed(cheapest_listing),
             competitors=[],
             existing_listings=listing_snaps,
@@ -1210,7 +1210,7 @@ async def get_product_details(
         best_seller_name = (
             seller_report.recommended_seller
             or cheapest_listing.seller_name
-            or "Official Partner"
+            or "Seller not stated"
         )
         final_price = (
             best_choice.effective_price
@@ -1220,7 +1220,7 @@ async def get_product_details(
         peace_score = (
             best_choice.peace_of_mind_score
             if best_choice
-            else (cheapest_listing.trust_score or 75)
+            else cheapest_listing.trust_score
         )
         offer_stack_title = (
             stacked.applied_offers[0]["title"]

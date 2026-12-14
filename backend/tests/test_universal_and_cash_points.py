@@ -403,8 +403,8 @@ def test_become_a_seller_rejection_and_d2c_default():
     assert sanitize_seller_name("Login", "https://www.flipkart.com/p/itm123", "flipkart") is None
     assert sanitize_seller_name("More", "https://www.flipkart.com/p/itm123", "flipkart") is None
     assert sanitize_seller_name("Appario Retail Private Ltd", "https://www.amazon.in/dp/B000000001", "amazon_in") == "Appario Retail Private Ltd"
-    assert sanitize_seller_name("Become a Seller", "https://www.lg.com/in/tvs/oled55", "lg_official") == "Official Direct Store"
-    assert sanitize_seller_name(None, "https://www.nike.com/in/t/air-force-1", "nike_official") == "Official Direct Store"
+    assert sanitize_seller_name("Become a Seller", "https://www.lg.com/in/tvs/oled55", "lg_official") is None
+    assert sanitize_seller_name(None, "https://www.nike.com/in/t/air-force-1", "nike_official") is None
 
 
 def test_generic_lg_brand_extraction_fix():
@@ -667,7 +667,7 @@ def test_discovery_blocks_aggregators_and_accepts_shopify_json_and_generic_d2c()
     d2c_payload = parse_html_to_payload(d2c_html, "https://smallreseller.in/product/iphone-17-256gb", require_transactional_signals=True)
     assert d2c_payload is not None
     assert d2c_payload.listed_price == 88900.0
-    assert d2c_payload.seller_name == "Official Direct Store"
+    assert d2c_payload.seller_name is None
 
     blog_html = "<html><body><h1>Apple iPhone 17 Review</h1><p>Expected price ₹89,100 in India.</p></body></html>"
     assert parse_html_to_payload(blog_html, "https://gadgetblog.in/iphone-17-review", require_transactional_signals=True) is None

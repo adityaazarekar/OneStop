@@ -494,7 +494,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
         return {
           key: `store-${s.url || s.retailer}`,
           store: s.store_name || retailerLabel(s.retailer),
-          subtext: s.seller_name || "Official / Direct",
+          subtext: s.seller_name || "Seller not stated",
           price,
           delivery: s.in_stock === false ? "Out of stock" : eta,
           trustScore: s.peace_of_mind_score ?? null,
@@ -508,7 +508,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
     ...quickCommerceQuotes.map((qc, idx) => ({
       key: `qc-${qc.platform}-${idx}`,
       store: qc.app_name,
-      subtext: "10-min app · variant not checked",
+      subtext: "Quick delivery app · variant not checked",
       price: qc.total_payable_inr,
       delivery: qc.in_stock ? qc.eta_minutes_label : "Out of stock",
       trustScore: null,
@@ -749,7 +749,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
                           <div className="flex items-center gap-2">
                             <span className="font-medium text-text">{row.store}</span>
                             {row.isBest && <Badge tone="accent">Best</Badge>}
-                            {row.isQuick && <Badge tone="neutral">10-min</Badge>}
+                            {row.isQuick && <Badge tone="neutral">Quick</Badge>}
                           </div>
                           <div className="text-[12px] text-muted">{row.subtext}</div>
                         </Td>
@@ -807,7 +807,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
                         <div className="flex flex-wrap items-center gap-1.5">
                           <span className="text-[14px] font-medium text-text">{row.store}</span>
                           {row.isBest && <Badge tone="accent">Best</Badge>}
-                          {row.isQuick && <Badge tone="neutral">10-min</Badge>}
+                          {row.isQuick && <Badge tone="neutral">Quick</Badge>}
                         </div>
                         <div className="text-[12px] text-muted truncate">{row.subtext}</div>
                       </div>

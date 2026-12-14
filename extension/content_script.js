@@ -569,9 +569,9 @@
         confirmed: st.store_bucket === "exact_match" || st.store_bucket === "lesser_known_store",
       })),
       ...qcList.map((qc) => ({
-        store: `${qc.app_name} (10-min)`,
+        store: `${qc.app_name} (quick)`,
         price: qc.total_payable_inr || qc.selling_price,
-        eta: qc.in_stock ? qc.eta_minutes_label || "10 mins" : "Out of stock",
+        eta: qc.in_stock ? qc.eta_minutes_label || "Delivery not stated" : "Out of stock",
         inStock: qc.in_stock !== false,
         url: qc.url,
         isCurrent: false,
@@ -672,7 +672,7 @@
       if (pinVal.length === 6) userPincode = pinVal;
       currentPayload.pincode = userPincode;
       isComparing = true;
-      streamProgressMsg = `Checking stores & 10-min apps for pincode ${userPincode}...`;
+      streamProgressMsg = `Checking stores & quick delivery apps for pincode ${userPincode}...`;
       renderResult(data);
       startLiveSseComparison(data);
     });

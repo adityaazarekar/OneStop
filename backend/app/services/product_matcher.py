@@ -205,7 +205,6 @@ def extract_clean_brand(
 def sanitize_seller_name(raw_seller: str | None, url: str | None = None, retailer: str | None = None) -> str | None:
     """
     Reject UI/navigation strings like 'Become a Seller', 'Login', 'More', 'Cart'.
-    Default official D2C brand sites to 'Official Direct Store'.
     """
     domain = ""
     if url:
@@ -229,14 +228,6 @@ def sanitize_seller_name(raw_seller: str | None, url: str | None = None, retaile
         )
         if not is_junk:
             return cleaned
-
-    # Official D2C brand stores default to "Official Direct Store"
-    if domain and any(domain.endswith(d) for d in OFFICIAL_D2C_DOMAINS):
-        return "Official Direct Store"
-
-    marketplace_keys = {"amazon_in", "flipkart", "myntra", "ajio", "nykaa", "meesho", "snapdeal", "tatacliq", "jiomart"}
-    if retailer and retailer not in marketplace_keys and retailer not in {"croma", "reliance_digital", "vijaysales"}:
-        return "Official Direct Store"
 
     return None
 

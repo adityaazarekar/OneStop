@@ -41,50 +41,26 @@ QUICK_COMMERCE_PLATFORMS: dict[str, dict[str, Any]] = {
     "blinkit": {
         "display_name": "Blinkit",
         "domain": "blinkit.com",
-        "default_eta": "10 mins",
-        "default_handling_fee": 9.0,
-        "small_cart_threshold": 199.0,
-        "small_cart_fee": 25.0,
     },
     "zepto": {
         "display_name": "Zepto",
         "domain": "zeptonow.com",
-        "default_eta": "10 mins",
-        "default_handling_fee": 9.99,
-        "small_cart_threshold": 149.0,
-        "small_cart_fee": 25.0,
     },
     "instamart": {
         "display_name": "Swiggy Instamart",
         "domain": "swiggy.com",
-        "default_eta": "12 mins",
-        "default_handling_fee": 9.0,
-        "small_cart_threshold": 199.0,
-        "small_cart_fee": 25.0,
     },
     "bigbasket_now": {
         "display_name": "BigBasket Now",
         "domain": "bigbasket.com",
-        "default_eta": "15 mins",
-        "default_handling_fee": 6.0,
-        "small_cart_threshold": 199.0,
-        "small_cart_fee": 20.0,
     },
     "flipkart_minutes": {
         "display_name": "Flipkart Minutes",
         "domain": "flipkart.com",
-        "default_eta": "15 mins",
-        "default_handling_fee": 5.0,
-        "small_cart_threshold": 199.0,
-        "small_cart_fee": 20.0,
     },
     "jiomart_quick": {
         "display_name": "JioMart Quick",
         "domain": "jiomart.com",
-        "default_eta": "20 mins",
-        "default_handling_fee": 0.0,
-        "small_cart_threshold": 99.0,
-        "small_cart_fee": 0.0,
     },
 }
 
@@ -253,16 +229,11 @@ def compute_qc_checkout_payable(
     Compute `(handling_fee, delivery_fee, surge_fee, small_cart_fee, total_payable_inr)`
     for a Quick-Commerce order.
     """
-    meta = QUICK_COMMERCE_PLATFORMS.get(platform_key, {})
-    h_fee = float(handling_fee if handling_fee is not None else meta.get("default_handling_fee", 0.0))
-    d_fee = float(delivery_fee if delivery_fee is not None else 0.0)
+    # Only fees the page stated. Nothing is assumed for a platform.
+    h_fee = max(0.0, float(handling_fee or 0.0))
+    d_fee = max(0.0, float(delivery_fee or 0.0))
     s_fee = max(0.0, float(surge_fee or 0.0))
-
-    if small_cart_fee is not None:
-        sc_fee = max(0.0, float(small_cart_fee))
-    else:
-        thresh = float(meta.get("small_cart_threshold", 0.0))
-        sc_fee = float(meta.get("small_cart_fee", 0.0)) if (0 < selling_price < thresh) else 0.0
+    sc_fee = max(0.0, float(small_cart_fee or 0.0))
 
     total = round(max(0.0, selling_price) + h_fee + d_fee + s_fee + sc_fee, 2)
     return round(h_fee, 2), round(d_fee, 2), round(s_fee, 2), round(sc_fee, 2), total
@@ -324,7 +295,7 @@ def build_qc_quote_from_payload(
         delivery_fee=payload.delivery_fee if payload.delivery_fee > 0 else None,
         surge_fee=surge_fee,
     )
-    eta = eta_override or str((payload.variant_specs or {}).get("eta") or meta["default_eta"])
+    eta = eta_override or str((payload.variant_specs or {}).get("eta") or "Delivery not stated")
 
     return QuickCommerceQuote(
         platform=pkey,

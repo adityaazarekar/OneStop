@@ -134,3 +134,75 @@ def test_migration_unverifies_saved_listings_and_can_be_undone(monkeypatch):
     assert read() == [0.0, 0.0, 0.0]
     mig.downgrade()
     assert read() == [1.0, 0.7, None]
+
+
+# ── Finding 2: nothing about trust, warranty, returns, delivery or fees is made up ──
+
+
+@pytest.mark.asyncio
+async def test_trust_score_is_empty_without_evidence():
+    from app.services.seller_forensics import compute_trust_score
+
+    class NoSellers:
+        async def execute(self, _stmt):
+            return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: []))
+
+    report = await compute_trust_score(NoSellers(), seller_name="Some Seller", retailer="croma")
+    assert report.trust_score is None
+    rated = await compute_trust_score(NoSellers(), seller_name="Some Seller", retailer="croma", seller_rating=4.6)
+    assert rated.trust_score is not None
+
+
+def test_seller_report_without_ratings_states_nothing():
+    from app.schemas.extraction import DynamicSellerInfo
+    from app.services.seller_forensics import analyze_dynamic_sellers
+
+    report = analyze_dynamic_sellers(
+        sellers=[DynamicSellerInfo(seller_name="Acme Retail", price=100)], review_signals=None,
+        retailer="croma", current_price=100, current_mrp=None,
+    )
+    item = report.sellers[0]
+    assert (item.peace_of_mind_score, item.verdict) == (None, "Not enough data")
+    assert item.return_policy == "Not stated" and "warranty" not in item.risk_assessment.lower()
+    empty = analyze_dynamic_sellers(sellers=[], review_signals=None, retailer="croma", current_price=100,
+                                    current_mrp=None)
+    assert empty.sellers == [] and empty.recommended_seller == ""
+
+
+def test_quick_commerce_adds_only_stated_fees_and_no_default_eta():
+    from app.services.quick_commerce_engine import build_qc_quote_from_payload, compute_qc_checkout_payable
+
+    assert compute_qc_checkout_payable("blinkit", 120.0) == (0.0, 0.0, 0.0, 0.0, 120.0)
+    quote = build_qc_quote_from_payload(ClientPayload(retailer="blinkit", url="https://blinkit.com/p/1",
+                                                      title="Milk 1 L", listed_price=70), pincode="411001")
+    assert (quote.eta_minutes_label, quote.total_payable_inr) == ("Delivery not stated", 70.0)
+
+
+def test_unknown_seller_is_not_called_official():
+    from app.services.product_matcher import sanitize_seller_name
+
+    assert sanitize_seller_name(None, "https://www.nike.com/in/t/x", "nike_official") is None
+    assert sanitize_seller_name(None, "https://smallshop.in/p/x", "generic") is None
+
+
+def test_no_default_claims_remain_in_the_source():
+    import re
+    from pathlib import Path
+
+    root = Path(__file__).parents[2]
+    banned = re.compile(
+        r"""Manufacturer Warranty|brand warranty|Standard (Platform )?Replacement|7-14 Days|7-Day Replacement|"""
+        r"""["']7 Days Replacement|Official (/ [A-Za-z]+ )?(Seller|Partner|Listing)|Official Direct Store|"""
+        r"""["']Official / Direct|["']Verified Store["']|["']1[02] mins["']|["']2-4 days["']|"""
+        r"""default_(eta|handling_fee)|small_cart_(fee|threshold)["']|trust_score (or|=) *[0-9]|"""
+        r"""else 70\b|listed_price \* 0\.08|10-min(?!ute| Quick)"""
+    )
+    files = [p for d, ext in (("backend/app", "*.py"), ("frontend/src", "*.ts*"), ("extension", "*.js"))
+             for p in (root / d).rglob(ext) if p.name != "offscreen.js"]  # deleted in the cleanup commit
+    hits = []
+    for path in files:
+        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            code = re.split(r"\s#\s|^\s*#|\s//\s|^\s*//", line)[0]
+            if banned.search(code):
+                hits.append(f"{path.relative_to(root)}:{number}: {code.strip()[:90]}")
+    assert not hits, "\n".join(hits)
