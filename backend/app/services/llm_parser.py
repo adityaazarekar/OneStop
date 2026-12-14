@@ -21,7 +21,6 @@ from pydantic import BaseModel
 from app.config import settings
 from app.schemas.extraction import (
     BankOfferRule,
-    BankOfferRuleList,
     ExecutiveSummary,
     InvoiceExtracted,
     ReviewScamSignals,
@@ -332,13 +331,6 @@ class LLMParserError(Exception):
     """Raised when LLM parsing fails."""
 
 
-def _grounded_offers(offers: list, source: str) -> list:
-    """Keep only offers whose every amount is written in the source text: a model never supplies a number."""
-    written = {float(n) for n in re.findall(r"\d+(?:\.\d+)?", source.replace(",", ""))}
-    fields = ("min_txn_amount", "discount_flat", "discount_pct", "max_discount_cap")
-    return [o for o in offers if all(not getattr(o, f) or float(getattr(o, f)) in written for f in fields)]
-
-
 class LLMParser:
     """OpenRouter-backed LLM parser with SHA-256 Redis caching and deterministic fallbacks."""
 
@@ -453,34 +445,9 @@ class LLMParser:
             if len(cleaned_texts) >= 12:
                 break
 
-        combined = "\n---\n".join(cleaned_texts)
-        key = self._hash(combined, "offer_rule")
-        cached = await self._get_cached(key, BankOfferRuleList)
-        if cached:
-            logger.info("parse_bank_offers: llm_mode=llm cache_hit=true count=%d", len(cached.offers))
-            return _grounded_offers(cached.offers, combined)
-
-        fallback = _deterministic_bank_offers(cleaned_texts)
-        if not settings.openrouter_api_key or self._client is None:
-            logger.info("parse_bank_offers: llm_mode=fallback reason=no_key count=%d", len(fallback))
-            return fallback
-
-        prompt = (
-            "Parse each Indian e-commerce bank/card offer into JSON.\n"
-            "Return: {\"offers\": [{\"bank_name\",\"card_type\"(credit/debit/both/emi),\"card_network\"(visa/mastercard/amex/rupay/any),"
-            "\"min_txn_amount\",\"discount_flat\",\"discount_pct\",\"max_discount_cap\","
-            "\"excluded_cards\":[],\"valid_until\",\"summary\"}]}\n\n"
-            "Raw texts:\n" + combined
-        )
-        try:
-            result = await self._call(prompt, BankOfferRuleList, timeout=LLM_CALL_TIMEOUT_SECONDS)
-            await self._set_cache(key, result)
-            logger.info("parse_bank_offers: llm_mode=llm cache_hit=false count=%d", len(result.offers))
-            return _grounded_offers(result.offers, combined)
-        except Exception as exc:
-            logger.warning("parse_bank_offers: llm_mode=fallback reason=%s", exc)
-            await self._set_cache(key, BankOfferRuleList(offers=fallback), ttl=300)
-            return fallback
+        # Fixed rules only. A model's reading may not move a price until the user has approved it,
+        # and there is no approval screen yet (offer_rules, Phase 4).
+        return _deterministic_bank_offers(cleaned_texts)
 
     # ── 2. Variant Attributes ────────────────
 

@@ -122,27 +122,3 @@ def test_ranker_states_nothing_it_was_not_told():
         assert "Verified" not in (row.seller_name or "")
 
 
-@pytest.mark.asyncio
-async def test_llm_offer_numbers_must_appear_in_the_source_text(monkeypatch):
-    from app.config import settings
-    from app.services import llm_parser
-
-    parser = llm_parser.LLMParser(redis_client=None)
-    invented = llm_parser.BankOfferRule(bank_name="HDFC", discount_flat=9999, min_txn_amount=5000)
-    real = llm_parser.BankOfferRule(bank_name="HDFC", discount_flat=1500, min_txn_amount=5000)
-
-    async def fake_call(*a, **k):
-        return llm_parser.BankOfferRuleList(offers=[invented, real])
-
-    async def nothing(*a, **k):
-        return None
-
-    monkeypatch.setattr(settings, "openrouter_api_key", "test-key")
-    monkeypatch.setattr(parser, "_client", object())
-    monkeypatch.setattr(parser, "_call", fake_call)
-    monkeypatch.setattr(parser, "_get_cached", nothing)
-    monkeypatch.setattr(parser, "_set_cache", nothing)
-
-    offers = await parser.parse_bank_offers(["HDFC Bank: flat Rs 1,500 off on orders above Rs 5,000"])
-
-    assert [o.discount_flat for o in offers] == [1500]

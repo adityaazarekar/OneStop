@@ -233,6 +233,7 @@ async def persist_verified_rule_to_kg(
             "plain_english_summary": rule.plain_english_summary,
             "source_urls": rule.source_urls,
             "verification_status": rule.verification_status,
+            "read_by": "rules",
         },
         source_url=primary_url,
     )
@@ -318,6 +319,8 @@ async def load_verified_rule_from_kg(
         return None
 
     attrs = earns_edge.attributes_json or {}
+    if attrs.get("read_by") != "rules":  # saved when a model could write rules; not approved
+        return None
     monthly_cap: float | None = None
     proc_fee = 0.0
     exclusions: list[str] = []

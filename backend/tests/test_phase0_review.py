@@ -123,6 +123,8 @@ def test_migration_unverifies_saved_listings_and_can_be_undone(monkeypatch):
     db = sqlite3.connect(":memory:")
     db.execute("CREATE TABLE retailer_listings (id INTEGER, match_confidence FLOAT)")
     db.executemany("INSERT INTO retailer_listings VALUES (?, ?)", [(1, 1.0), (2, 0.7), (3, None)])
+    db.execute("CREATE TABLE bank_offer_rules (id INTEGER)")
+    monkeypatch.setattr(mig.op, "drop_table", lambda t: db.execute(f"DROP TABLE {t}"))
     monkeypatch.setattr(mig.op, "add_column", lambda t, c: db.execute(f"ALTER TABLE {t} ADD COLUMN {c.name} FLOAT"))
     monkeypatch.setattr(mig.op, "drop_column", lambda t, c: db.execute(f"ALTER TABLE {t} DROP COLUMN {c}"))
     monkeypatch.setattr(mig.op, "execute", db.execute)
@@ -479,3 +481,126 @@ async def test_every_browser_fetch_installs_the_guard(monkeypatch):
 
     await installed["on_page_context_created"](object(), context=SimpleNamespace(route=route))
     assert installed["crawl4ai"] is guards.guard_browser_route
+
+
+# ── Finding 5: nothing a model reads changes a price until the user approves it (no approval screen yet) ──
+
+OFFER = "HDFC Bank: flat Rs 1,500 off on orders above Rs 5,000"
+
+
+@pytest.mark.asyncio
+async def test_bank_offers_are_never_read_by_a_model(monkeypatch):
+    from app.config import settings
+    from app.services import llm_parser
+
+    parser = llm_parser.LLMParser(redis_client=None)
+    asked = []
+
+    async def fake_call(*a, **k):
+        asked.append(a)
+        return llm_parser.BankOfferRuleList(offers=[llm_parser.BankOfferRule(bank_name="HDFC", discount_flat=5000)])
+
+    async def cached(*a, **k):
+        return await fake_call()
+
+    monkeypatch.setattr(settings, "openrouter_api_key", "test-key")
+    monkeypatch.setattr(parser, "_client", object())
+    monkeypatch.setattr(parser, "_call", fake_call)
+    monkeypatch.setattr(parser, "_get_cached", cached)
+    offers = await parser.parse_bank_offers([OFFER])
+    assert asked == []
+    assert [o.discount_flat for o in offers] == [o.discount_flat for o in llm_parser._deterministic_bank_offers([OFFER])]
+
+
+@pytest.mark.asyncio
+async def test_card_terms_are_never_read_by_a_model(monkeypatch):
+    import instructor
+
+    from app.config import settings
+    from app.services import live_terms_engine as lte
+
+    built = []
+    monkeypatch.setattr(settings, "openrouter_api_key", "test-key")
+    monkeypatch.setattr(instructor, "from_openai", lambda *a, **k: built.append(1))
+
+    async def urls(*a, **k):
+        return ["https://bank.example.com/terms"]
+
+    async def page(*a, **k):
+        return "Cardholders may receive benefits as the bank decides from time to time. " * 5
+
+    async def no_redis():
+        return None
+
+    monkeypatch.setattr(lte, "_discover_tc_urls", urls)
+    monkeypatch.setattr(lte, "_crawl_fit_markdown", page)
+    monkeypatch.setattr(lte, "_get_redis", no_redis)
+    rule = await lte.get_or_verify_rule(route_kind="card", method_name="HDFC Millennia", method_type="credit_card",
+                                        retailer="croma", search_query="x")
+    assert built == []
+    assert rule.verification_status == "no_verified_offer" and rule.instant_discount_inr == 0
+
+
+def test_card_terms_cached_before_this_change_are_not_reused():
+    from app.services.live_terms_engine import _route_cache_key
+
+    import hashlib
+
+    old = "tc_cache:" + hashlib.sha256(b"v2|card|hdfc millennia|croma").hexdigest()
+    assert _route_cache_key("card", "HDFC Millennia", "croma") != old
+
+
+@pytest.mark.asyncio
+async def test_stored_graph_rules_of_unknown_origin_are_ignored(monkeypatch):
+    import uuid
+    from datetime import datetime, timezone
+
+    from app.services import kg_service
+
+    class Session:
+        async def execute(self, *a, **k):
+            return SimpleNamespace(scalar_one_or_none=lambda: SimpleNamespace(id=uuid.uuid4()))
+
+    def edge(**extra):
+        return SimpleNamespace(relation="EARNS_ON", last_verified_at=datetime.now(timezone.utc), source_url=None,
+                               attributes_json={"instant_discount_inr": 5000, "verification_status": "live_tc_verified",
+                                                **extra})
+
+    async def load(edges):
+        async def active(*a, **k):
+            return edges
+
+        monkeypatch.setattr(kg_service, "query_active_edges", active)
+        return await kg_service.load_verified_rule_from_kg(Session(), method_name="HDFC", method_type="credit_card",
+                                                           retailer="croma")
+
+    assert await load([edge()]) is None
+    assert (await load([edge(read_by="rules")])).instant_discount_inr == 5000
+
+
+def test_migration_sets_aside_saved_offers_and_can_be_undone(monkeypatch):
+    import importlib.util
+    import sqlite3
+    from pathlib import Path
+
+    path = Path(__file__).parents[1] / "alembic" / "versions" / "008_unverify_legacy_listings.py"
+    spec = importlib.util.spec_from_file_location("m008b", path)
+    mig = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mig)
+
+    db = sqlite3.connect(":memory:")
+    db.execute("CREATE TABLE retailer_listings (id INTEGER, match_confidence FLOAT)")
+    db.execute("CREATE TABLE bank_offer_rules (id INTEGER, discount_flat FLOAT)")
+    db.execute("INSERT INTO bank_offer_rules VALUES (1, 5000)")
+    monkeypatch.setattr(mig.op, "add_column", lambda t, c: db.execute(f"ALTER TABLE {t} ADD COLUMN {c.name} FLOAT"))
+    monkeypatch.setattr(mig.op, "drop_column", lambda t, c: db.execute(f"ALTER TABLE {t} DROP COLUMN {c}"))
+    monkeypatch.setattr(mig.op, "drop_table", lambda t: db.execute(f"DROP TABLE {t}"))
+    monkeypatch.setattr(mig.op, "execute", db.execute)
+
+    def read():
+        return db.execute("SELECT id, discount_flat FROM bank_offer_rules").fetchall()
+
+    mig.upgrade()
+    assert read() == []
+    mig.downgrade()
+    assert read() == [(1, 5000.0)]
