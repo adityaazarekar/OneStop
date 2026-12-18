@@ -640,6 +640,28 @@ def _names_whole_model(target: CanonicalProductIdentity, candidate: CanonicalPro
     return wanted <= set(re.findall(r"[a-z0-9]+", c_title.lower()))
 
 
+def _same_object_priced_alike(
+    target: CanonicalProductIdentity, candidate: CanonicalProductIdentity, t_title: str, c_title: str,
+    price: float | None, ref: float | None,
+) -> bool:
+    """Store titles add nouns ("Galaxy S24 5G AI Smartphone"). Same object when the candidate names the target's
+    object word and all its model codes, at a similar price. Parts and accessories cost far less, so they fail."""
+    if not (price and ref and 0.5 <= price / ref <= 2.0):
+        return False
+    if target.product_type.startswith("accessory_or_part:") or candidate.product_type.startswith("accessory_or_part:"):
+        return False
+    t_words = [w.rstrip("s") for w in target.product_type.lower().split() if len(w) >= 2]
+    c_words = {w.lower().rstrip("s") for w in re.split(r"[^a-zA-Z0-9]+", c_title) if len(w) >= 2}
+    t_codes = _extract_core_alphanumeric_model_codes(t_title)
+    return bool(t_words) and t_words[-1] in c_words and bool(t_codes) and t_codes <= _extract_core_alphanumeric_model_codes(c_title)
+
+
+def _generations(title: str) -> set[str]:
+    """'Gen 2', '2nd Gen', '5th Generation' name different models of the same line."""
+    t = (title or "").lower()
+    return set(re.findall(r"\bgen(?:eration)?\s*(\d+)\b", t)) | set(re.findall(r"\b(\d+)(?:st|nd|rd|th)?\s*gen(?:eration)?\b", t))
+
+
 def _format_diff_badge(attr_key: str, cand_val: str) -> str:
     """Format an auto-generated human-readable variant diff badge from `(attr_key, cand_val)`."""
     v_clean = cand_val.strip()
@@ -688,8 +710,11 @@ def compare_product_identities(
     # 1. Brand check
     t_brand = (target.brand or "").strip().lower()
     c_brand = (candidate.brand or "").strip().lower()
+    # A title without a brand gets its first word as "brand" ("iPhone 16 ...", "Beardtrimmer series 3000").
+    # That word only conflicts when the target title does not contain it.
+    squash = lambda s: re.sub(r"[^a-z0-9]+", "", s.lower())  # noqa: E731
     if t_brand and t_brand != "unknown" and c_brand and c_brand != "unknown":
-        if t_brand != c_brand and t_brand not in c_title.lower():
+        if t_brand != c_brand and t_brand not in c_title.lower() and squash(c_brand) not in squash(t_title):
             return StoreBucketDecision(
                 accepted=False,
                 bucket="rejected",
@@ -701,6 +726,7 @@ def compare_product_identities(
     if not (
         _product_types_compatible(target.product_type, candidate.product_type, t_title, c_title)
         or _names_whole_model(target, candidate, t_title, c_title)
+        or _same_object_priced_alike(target, candidate, t_title, c_title, candidate_price, reference_median_price)
     ):
         return StoreBucketDecision(
             accepted=False,
@@ -719,6 +745,8 @@ def compare_product_identities(
         c_codes = _extract_core_alphanumeric_model_codes(c_title)
         # A candidate title without any model code cannot prove a mismatch; it is checked below.
         same_model = bool(t_strong) or not (t_codes and c_codes) or bool(t_codes & c_codes)
+    if _generations(t_title) != _generations(c_title):
+        t_codes, c_codes, same_model = _generations(t_title), _generations(c_title), False
     if not same_model:
         return StoreBucketDecision(
             accepted=False,

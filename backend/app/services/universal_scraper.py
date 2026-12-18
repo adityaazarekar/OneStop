@@ -356,7 +356,8 @@ def _flatten_jsonld_products(items: list[dict]) -> list[dict]:
             continue
         t = item.get("@type")
         types = [t] if isinstance(t, str) else (t if isinstance(t, list) else [])
-        if any(str(x).lower() == "product" for x in types):
+        # "Product" and the full form "http://schema.org/Product" (MyG and others) are the same type
+        if any(str(x).lower().rsplit("/", 1)[-1] == "product" for x in types):
             products.append(item)
         if "@graph" in item and isinstance(item["@graph"], list):
             products.extend(_flatten_jsonld_products(item["@graph"]))
@@ -958,6 +959,43 @@ def parse_woocommerce_store_api_json(
     )
 
 
+def build_tatacliq_api_url(url: str) -> str | None:
+    """Tata CLiQ pages are an empty app shell; the page's own product endpoint carries title, price and stock."""
+    m = re.search(r"/p-(mp\d{6,})", urlparse(url).path, re.I)
+    if not m or not extract_domain(url).endswith("tatacliq.com"):
+        return None
+    return (f"https://www.tatacliq.com/marketplacewebservices/v2/mpl/products/productDetails/"
+            f"{m.group(1).upper()}?isPwa=true&isMDE=true&isDynamicVar=true")
+
+
+def parse_tatacliq_product_json(data: dict, original_url: str) -> ClientPayload | None:
+    if not isinstance(data, dict) or data.get("status") != "SUCCESS":
+        return None
+    title = str(data.get("productTitle") or data.get("productName") or "").strip()
+    price = parse_price_decimal((data.get("winningSellerPrice") or {}).get("value"))
+    if not title or not price or price <= 0:
+        return None
+    mrp = parse_price_decimal((data.get("mrpPrice") or {}).get("value"))
+    images = data.get("galleryImagesList") or []
+    img = None
+    if images and isinstance(images[0], dict):
+        img = next((g.get("value") for g in images[0].get("galleryImages") or [] if isinstance(g, dict)), None)
+    return ClientPayload(
+        retailer=detect_retailer_key(original_url),
+        url=original_url,
+        title=title[:300],
+        brand=str(data.get("brandName") or "").strip() or None,
+        sku=str(data.get("productListingId") or "")[:64] or None,
+        listed_price=float(price),
+        mrp=float(mrp) if mrp and mrp >= price else None,
+        image_url=("https:" + img) if isinstance(img, str) and img.startswith("//") else img,
+        in_stock=not bool(data.get("allOOStock")),
+        seller_name=str(data.get("winningSellerName") or "").strip() or None,
+        variant_specs={**extract_variant_specs_from_title(title), "extraction_tier": "tier0_tatacliq_json"},
+        source="server",
+    )
+
+
 def _tier0_json_sync(json_url: str, timeout: float = 8.0) -> tuple[int, Any]:
     """Tier 0: Fetch Shopify `.json` or WooCommerce Store API JSON via Scrapling Fetcher."""
     if server_fetch_refusal(json_url):
@@ -971,9 +1009,10 @@ def _tier0_json_sync(json_url: str, timeout: float = 8.0) -> tuple[int, Any]:
         status = int(getattr(resp, "status", 200) or 200)
         if status != 200:
             return status, None
-        raw = getattr(resp, "text", None) or getattr(resp, "html_content", None) or ""
-        if not raw and hasattr(resp, "body") and isinstance(resp.body, (bytes, bytearray)):
-            raw = resp.body.decode("utf-8", "ignore")
+        # Raw body first: Scrapling leaves `text` empty for JSON and wraps it in HTML in `html_content`
+        body = getattr(resp, "body", None)
+        raw = body.decode("utf-8", "ignore") if isinstance(body, (bytes, bytearray)) and body else ""
+        raw = raw or getattr(resp, "text", None) or getattr(resp, "html_content", None) or ""
         stripped = raw.lstrip()
         if stripped.startswith(("{", "[")):
             return status, json.loads(stripped)
@@ -1126,6 +1165,22 @@ async def extract_from_url(
             return None, f"circuit_open:{exc.reason}"
         except Exception as exc:
             logger.debug("Tier 0 WooCommerce JSON skipped for %s: %s", url, exc)
+
+    cliq_api_url = build_tatacliq_api_url(url)
+    if cliq_api_url:
+        try:
+            async def _do_tier0_cliq() -> tuple[int, Any]:
+                return await asyncio.to_thread(_tier0_json_sync, cliq_api_url, 10.0)
+
+            sc, cdata = await guarded_domain_call(
+                cliq_api_url, _do_tier0_cliq, use_browser_semaphore=False, max_attempts=1, redis_client=redis_client,
+            )
+            if sc == 200 and (pc := parse_tatacliq_product_json(cdata, url)):
+                return pc, "tier0_tatacliq_json"
+        except CircuitOpenError as exc:
+            return None, f"circuit_open:{exc.reason}"
+        except Exception as exc:
+            logger.debug("Tier 0 Tata CLiQ JSON skipped for %s: %s", url, exc)
 
     # ── Tier 1: Fast HTTP/3 + TLS impersonation ──
     try:

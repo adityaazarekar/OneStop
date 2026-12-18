@@ -241,7 +241,7 @@ async def test_amazon_and_flipkart_hits_become_unpriced_confirm_links(monkeypatc
     monkeypatch.setattr(sd, "_get_redis", nothing)
     monkeypatch.setattr(sd, "refresh_snapshot", nothing)
     monkeypatch.setattr(sd, "_query_searxng", searx)
-    monkeypatch.setattr(sd, "_query_serper_shopping", empty)
+    monkeypatch.setattr(sd, "_query_serper_organic", empty)
     monkeypatch.setattr(sd, "extract_from_url", extract)
 
     response = await sd.discover_stores(
@@ -673,3 +673,36 @@ async def test_every_fetcher_refuses(network, monkeypatch, url):
     with pytest.raises(Exception):
         await robots._default_fetcher(url)
     assert network == []
+
+
+@pytest.mark.asyncio
+async def test_discovery_searches_google_organic_for_store_pages(monkeypatch):
+    """SearXNG's engines get suspended and Serper /shopping gives google.com links, so neither names a store page.
+    Organic results do. The query keeps the variant, and the credit cap holds."""
+    import httpx
+    from app.services import shopping_discovery as sd
+
+    sent = []
+
+    class Resp:
+        status_code = 200
+
+        def json(self):
+            return {"organic": [
+                {"link": "https://www.croma.com/samsung-galaxy-s24-5g-8gb-ram-256gb-onyx-black-/p/303849", "title": "Buy SAMSUNG Galaxy S24", "snippet": "₹74,999"},
+                {"link": "https://www.sathyamobiles.com/product/samsung-galaxy-s24-256gb", "title": "Galaxy S24 256GB"},
+            ]}
+
+    async def post(self, url, **kw):
+        sent.append((url, kw["json"]["q"]))
+        return Resp()
+
+    monkeypatch.setattr(sd.settings, "serper_api_key", "k")
+    monkeypatch.setattr(sd.settings, "max_serper_credits_per_product", 2)
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    p = ClientPayload(retailer="croma", url="https://www.croma.com/x/p/1", listed_price=74999,
+                      title="Samsung Galaxy S24 5G (Onyx Black, 8GB RAM, 256GB Storage)")
+    hits = await sd._query_serper_organic(p, "Samsung Galaxy S24 5G")
+    assert {u for u, _ in sent} == {"https://google.serper.dev/search"} and len(sent) == 2
+    assert any("256GB" in q for _, q in sent)
+    assert [h["source"] for h in hits] == ["serper"] * 2 and hits[0]["url"].startswith("https://www.croma.com/")

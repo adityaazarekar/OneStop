@@ -30,7 +30,13 @@ from app.fetch.guards import extension_only
 from app.matching.live_gate import gate_live_candidate, title_variant_alignment
 from app.matching.shadow import log_shadow_decision
 from app.schemas.extraction import ClientPayload, CompetitorQuote, ConfirmLink, DiscoverStoresResponse
-from app.services.product_identity import extract_model_codes, induce_product_identity_sync, model_codes_match
+from app.services.product_identity import (
+    _extract_core_alphanumeric_model_codes,
+    _generations,
+    extract_model_codes,
+    induce_product_identity_sync,
+    model_codes_match,
+)
 from app.services.product_matcher import (
     classify_store_candidate,
     extract_clean_brand,
@@ -300,6 +306,39 @@ async def _query_searxng(
         return []
 
 
+async def _query_serper_organic(payload: ClientPayload, query: str) -> list[dict[str, Any]]:
+    """Google organic results via Serper: these link straight to store product pages.
+
+    Serper /shopping links to google.com and SearXNG's engines get suspended, so neither finds stores.
+    One query keeps the page title (with its variant), the other the core model. Capped per product."""
+    if not settings.serper_api_key:
+        return []
+    title = re.sub(r"[()|,]", " ", payload.title or "")
+    queries = list(dict.fromkeys(q for q in (" ".join(title.split()[:14]), f"{query} price") if q.strip()))
+    queries = queries[: max(0, settings.max_serper_credits_per_product)]
+    out: list[dict[str, Any]] = []
+
+    async def one(client: httpx.AsyncClient, q: str) -> None:
+        try:
+            resp = await client.post(
+                "https://google.serper.dev/search",
+                headers={"X-API-KEY": settings.serper_api_key, "Content-Type": "application/json"},
+                json={"q": q, "gl": "in", "hl": "en"},  # no retry: a failed query just finds fewer stores
+            )
+            if resp.status_code != 200:
+                logger.warning("Serper search returned %s", resp.status_code)
+                return
+            for item in resp.json().get("organic") or []:
+                out.append({"url": item.get("link", ""), "title": item.get("title", ""),
+                            "snippet": item.get("snippet", ""), "source": "serper"})
+        except Exception as exc:
+            logger.warning("Serper search failed: %s", exc)
+
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        await asyncio.gather(*(one(client, q) for q in queries))
+    return list({h["url"]: h for h in out if h["url"]}.values())
+
+
 async def _query_serper_shopping(query: str, max_results: int = 30) -> list[dict[str, Any]]:
     """Angle 1 — Optional Google Shopping Graph via Serper API if SERPER_API_KEY is configured."""
     if not settings.serper_api_key:
@@ -336,6 +375,35 @@ async def _get_redis() -> aioredis.Redis | None:
         return None
 
 
+_HARD_TITLE_CONFLICTS = ("Brand mismatch", "Core model mismatch", "Product type mismatch (accessory")
+
+
+def title_conflicts(payload: ClientPayload, url: str, title: str) -> bool:
+    """A search-result title may rule a page out only when it names a different brand, model, generation,
+    tier or an accessory. Truncated marketing titles prove nothing else, so the page itself is checked."""
+    if not title:
+        return False
+    if _generations(title) and _generations(title) != _generations(payload.title):
+        return True
+    target_codes = extract_model_codes(payload.title)
+    if target_codes and model_codes_match(target_codes, _codes_in(urlparse(url).path, title)):
+        return False
+    d = classify_store_candidate(payload.title, title, target_brand=payload.brand,
+                                 target_specs=payload.variant_specs, candidate_price=payload.listed_price or 1.0)
+    if not d.accepted and (d.reject_reason or "").startswith(_HARD_TITLE_CONFLICTS):
+        return True
+    tier = extract_variant_specs_from_title(title).get("tier")
+    return tier is not None and tier != extract_variant_specs_from_title(payload.title).get("tier")
+
+
+def names_target_model(payload: ClientPayload, url: str, title: str) -> bool:
+    """A hit whose title and link name none of the product's model numbers (S24, 141, BT3221) is not about it."""
+    codes = _extract_core_alphanumeric_model_codes(payload.title)
+    squash = lambda s: re.sub(r"[^a-z0-9]+", "", (s or "").lower())  # noqa: E731
+    text = squash(f"{title} {urlparse(url).path}")
+    return not codes or any(squash(c) in text for c in codes)
+
+
 def select_diverse_candidates(
     hits: list[dict[str, Any]],
     current_domain: str,
@@ -358,6 +426,12 @@ def select_diverse_candidates(
             continue
         dom = extract_root_domain(u) or extract_domain(u)
         if not dom or dom == cur_root:
+            continue
+        # Drop a conflicting hit before the one-page-per-store pick, so a store's right page is not lost to it
+        if source_payload is not None and (
+            title_conflicts(source_payload, u, hit.get("title") or "")
+            or not names_target_model(source_payload, u, hit.get("title") or "")
+        ):
             continue
         if source_payload is not None and "_variant_align" not in hit:
             try:
@@ -461,7 +535,7 @@ async def discover_stores(
     target_codes = extract_model_codes(payload.title)
     searx_hits, serper_hits = await asyncio.gather(
         _query_searxng(query, max_results=20, brand=clean_brand, model_codes=target_codes),
-        _query_serper_shopping(query, max_results=30),
+        _query_serper_organic(payload, query),
     )
 
     combined = serper_hits + searx_hits
@@ -491,20 +565,6 @@ async def discover_stores(
 
         async def _done(status: str, price: float | None = None) -> None:
             await _emit("store_done", {**store, "status": status, "price": price})
-
-        # A search title alone may only reject a page that does not itself name our model
-        if hit_title and not (target_codes and model_codes_match(target_codes, url_codes)):
-            pre_decision = classify_store_candidate(
-                payload.title,
-                hit_title,
-                target_brand=payload.brand,
-                target_specs=payload.variant_specs,
-                candidate_price=payload.listed_price or 1.0,
-            )
-            if not pre_decision.accepted:
-                rejected_count += 1
-                await _done("not_same_model")
-                return
 
         if extension_only(url):
             link = ConfirmLink(retailer=detect_retailer_key(url) or store["domain"], store_name=store["label"],

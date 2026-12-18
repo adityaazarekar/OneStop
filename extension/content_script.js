@@ -253,7 +253,8 @@
       ${r.savings.length ? `<ol style="margin:6px 0;padding-left:18px;">${r.steps.map((x) => `<li>${esc(x)}</li>`).join("")}</ol>` : `<div>No approved offer applies to this page.</div>`}
       ${proof}
       ${r.lose_if.length ? `<div style="margin-top:6px;">You lose this if ${r.lose_if.map(esc).join("; or ")}.</div>` : ""}
-      ${r.locked.map((l) => `<div style="margin-top:4px;">Not counted, ${esc(l.reason)}.</div>`).join("")}`;
+      ${r.locked.map((l) => `<div style="margin-top:4px;">Not counted, ${esc(l.reason)}.</div>`).join("")}
+      ${(r.pending || []).map((l) => `<div style="margin-top:4px;color:var(--muted);">Pending your approval, not counted: “${esc(l.clause)}”</div>`).join("")}`;
   }
 
   function drawSavings() {

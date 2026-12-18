@@ -101,6 +101,7 @@ class Savings(BaseModel):
     savings: list[Saving] = Field(default_factory=list)
     lose_if: list[str] = Field(default_factory=list)
     locked: list[Locked] = Field(default_factory=list)
+    pending: list[Locked] = Field(default_factory=list)  # drafts that apply here, not counted until approved
 
 
 _NUMBER = re.compile(r"\d[\d,]*(?:\.\d+)?")
@@ -180,8 +181,14 @@ def best_savings(price: Decimal, store: str, rules: list[OfferRule], wallet: Wal
     memberships = {m.casefold() for m in wallet.memberships}
     usable: list[OfferRule] = []
     locked: list[Locked] = []
+    pending: list[Locked] = []
     for r in rules:
-        if r.status != "approved" or not r.valid_from <= today <= r.valid_to or store not in r.stores:
+        if not r.valid_from <= today <= r.valid_to or store not in r.stores:
+            continue
+        if r.status == "draft":
+            pending.append(Locked(rule_id=r.id, reason="waiting for your approval", clause=r.clause,
+                                  source_url=r.source_url))
+        if r.status != "approved":
             continue
         excluded = {c.casefold() for c in r.excluded_categories}
         if excluded and (category is None or category.casefold() in excluded):
@@ -265,4 +272,4 @@ def best_savings(price: Decimal, store: str, rules: list[OfferRule], wallet: Wal
 
     return Savings(price=price, pay_now=pay_now, effective=effective, steps=steps, savings=savings,
                    back_later=BackLater(cashback=total["cashback"], points=total["points"], voucher=total["voucher"]),
-                   lose_if=list(dict.fromkeys(lose_if)), locked=locked)
+                   lose_if=list(dict.fromkeys(lose_if)), locked=locked, pending=pending)

@@ -161,7 +161,7 @@ def test_discover_stores_never_marks_other_variant_as_match(monkeypatch):
         return None
 
     monkeypatch.setattr(sd, "_query_searxng", fake_searx)
-    monkeypatch.setattr(sd, "_query_serper_shopping", fake_serper)
+    monkeypatch.setattr(sd, "_query_serper_organic", fake_serper)
     monkeypatch.setattr(sd, "_extract_store_page", fake_extract)
     monkeypatch.setattr(sd, "_get_redis", no_redis)
     from app.discovery import domain_reputation as rep

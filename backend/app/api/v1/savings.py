@@ -13,7 +13,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.db.session import get_db
+from app.fetch.stores import DbUsageStore
 from app.models.offer_rule import OfferRuleRow
+from app.pricing import offer_drafter
 from app.pricing.savings import OfferRule, Savings, Wallet, best_savings, import_errors
 
 router = APIRouter(prefix="/api/v1", tags=["savings"])
@@ -30,6 +32,11 @@ def require_admin(x_admin_token: str = Header(default="")) -> None:
 class Draft(BaseModel):
     rule: OfferRule
     page_text: str = Field(min_length=1, max_length=500_000)
+
+
+class DraftRequest(BaseModel):
+    source_url: str = Field(pattern=r"^https?://", max_length=2000)
+    page_text: str | None = Field(default=None, max_length=500_000)  # leave out to read the link
 
 
 class SavingsRequest(BaseModel):
@@ -82,6 +89,33 @@ async def import_rule(draft: Draft, db: AsyncSession = Depends(get_db)) -> dict:
     return _view(row)
 
 
+@router.post("/offer-rules/draft", dependencies=[Depends(require_admin)])
+async def draft_from_terms(req: DraftRequest, db: AsyncSession = Depends(get_db)) -> dict:
+    """A model drafts rules from an official terms page. They are stored as drafts and count only once approved."""
+    import asyncio
+
+    from app.services.live_terms_engine import _fast_http_tc_text_sync
+
+    page = req.page_text or await asyncio.to_thread(_fast_http_tc_text_sync, req.source_url, 15.0)
+    if not page:
+        raise HTTPException(422, "could not read that page; paste its text instead")
+    try:
+        drafts, refused = await offer_drafter.draft_rules(page, req.source_url, usage=DbUsageStore(db))
+    except offer_drafter.DraftingUnavailable as exc:
+        raise HTTPException(503, str(exc))
+    saved = []
+    for rule in drafts:
+        if await db.get(OfferRuleRow, rule.id):
+            refused.append({"clause": rule.clause, "reason": f"already drafted as {rule.id}"})
+            continue
+        row = OfferRuleRow(id=rule.id)
+        _store(row, Draft(rule=rule, page_text=page))
+        db.add(row)
+        saved.append(_view(row))
+    await db.commit()
+    return {"drafted": saved, "refused": refused}
+
+
 @router.put("/offer-rules/{rule_id}", dependencies=[Depends(require_admin)])
 async def edit_rule(rule_id: str, draft: Draft, db: AsyncSession = Depends(get_db)) -> dict:
     row = await _get(db, rule_id)
@@ -111,5 +145,5 @@ async def savings(req: SavingsRequest, db: AsyncSession = Depends(get_db)) -> Sa
     words = [*w.memberships, *w.used, *(x for i in w.instruments for x in (i.bank, i.product))]
     if any(_CARD_NUMBER.search(x) for x in words):
         raise HTTPException(422, "remove the card number: the wallet takes bank and product names only")
-    rows = (await db.execute(select(OfferRuleRow).where(OfferRuleRow.status == "approved"))).scalars().all()
+    rows = (await db.execute(select(OfferRuleRow).where(OfferRuleRow.status.in_(("approved", "draft"))))).scalars().all()
     return best_savings(req.price, req.store, [OfferRule(**_view(r)) for r in rows], w, category=req.category)

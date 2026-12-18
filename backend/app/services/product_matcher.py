@@ -286,7 +286,8 @@ def extract_variant_specs_from_title(title: str) -> dict:
     ton_m = re.search(r"\b(0\.8|1\.0|1\.2|1\.5|1\.8|2\.0|1|2)\s*Ton\b", title, re.I)
     if ton_m:
         specs["tonnage"] = float(ton_m.group(1))
-    vol_m = re.search(r"\b(\d+(?:\.\d+)?)\s*(kg|kilograms?|g|gm|gms|grams?|l|ltr|litres?|liters?|ml)\b", title, re.I)
+    # "5G" / "4G" in a phone title is the network, not grams
+    vol_m = re.search(r"\b(?![345]G\b)(\d+(?:\.\d+)?)\s*(kg|kilograms?|g|gm|gms|grams?|l|ltr|litres?|liters?|ml)\b", title, re.I)
     if vol_m:
         qty = float(vol_m.group(1))
         u = vol_m.group(2).lower()

@@ -16,6 +16,21 @@ export default function OfferRulesPage() {
   const [draft, setDraft] = useState("");
   const [pageText, setPageText] = useState("");
   const [editing, setEditing] = useState<string | null>(null);
+  const [termsUrl, setTermsUrl] = useState("");
+  const [termsText, setTermsText] = useState("");
+  const [drafting, setDrafting] = useState(false);
+  const [refused, setRefused] = useState<{ clause: string; reason: string }[]>([]);
+
+  const draftFromTerms = async () => {
+    setDrafting(true);
+    setRefused([]);
+    const data = await send("/draft", "POST", { source_url: termsUrl, page_text: termsText || null });
+    setDrafting(false);
+    if (data) {
+      setRefused(data.refused || []);
+      setMessage(`${data.drafted.length} draft${data.drafted.length === 1 ? "" : "s"} added. Check each against its source, then approve.`);
+    }
+  };
 
   const load = async () => {
     try {
@@ -98,6 +113,30 @@ export default function OfferRulesPage() {
         );
       })}
       {rules.length === 0 && <p className="text-[13px] text-muted">No rules yet.</p>}
+
+      <Card className="space-y-2 p-4">
+        <h2 className="text-[16px] font-semibold text-text">Draft from an official terms page</h2>
+        <p className="text-[13px] text-muted">
+          The AI reads the page and drafts rules. A draft is refused unless its clause, numbers and expiry are copied from
+          the page, and no draft changes a price until you approve it.
+        </p>
+        <input aria-label="Terms page link" placeholder="https://… official terms page" value={termsUrl}
+          onChange={(e) => setTermsUrl(e.target.value)} className={FIELD} />
+        <textarea aria-label="Terms page text (optional)" rows={4} value={termsText}
+          placeholder="Optional: paste the page text if the link cannot be read"
+          onChange={(e) => setTermsText(e.target.value)} className={FIELD} />
+        <Button size="sm" onClick={draftFromTerms} disabled={!/^https?:\/\//.test(termsUrl) || drafting}>
+          {drafting ? "Reading the terms…" : "Draft rules"}
+        </Button>
+        {refused.length > 0 && (
+          <div className="text-[13px] text-text">
+            <p className="font-semibold">Not drafted</p>
+            {refused.map((r, i) => (
+              <p key={i}>“{r.clause || "(no clause)"}”: {r.reason}</p>
+            ))}
+          </div>
+        )}
+      </Card>
 
       <Card className="space-y-2 p-4">
         <h2 className="text-[16px] font-semibold text-text">{editing ? `Edit ${editing}` : "Import a draft"}</h2>

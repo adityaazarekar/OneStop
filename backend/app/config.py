@@ -48,6 +48,10 @@ class Settings(BaseSettings):
     scrapingdog_api_key: str = ""
     app_secret_key: str = "change-me-in-production"
     admin_token: str = ""  # needed to import or approve offer rules; empty means nobody can
+    offer_drafting_enabled: bool = False  # a model drafts offer rules from terms pages (paid, OpenRouter)
+    offer_drafts_daily_cap: int = 50
+    # "gemini-…" goes straight to Google with GEMINI_API_KEY; anything else goes through OpenRouter.
+    offer_draft_model: str = "gemini-3.1-flash-lite"
     cors_origins: list[str] = Field(default=["http://localhost:3000", "http://127.0.0.1:3000"])
     # Host header allow-list (stops DNS rebinding). "test"/"testserver" are the in-process test clients.
     allowed_hosts: list[str] = Field(default=["localhost", "127.0.0.1", "test", "testserver"])
