@@ -43,18 +43,8 @@ class ServerFetchRefused(ValueError):
     """The server must not request this URL."""
 
 
-# Store terms forbid automated reading. Only the extension reads these, from pages the user opened.
-NO_SERVER_FETCH_DOMAINS = ("amazon.in", "amazon.com", "amzn.in", "amzn.to", "flipkart.com", "fkrt.it", "fkrt.cc")
-
-
 def _resolve_ips(host: str) -> list[str]:
     return [info[4][0] for info in socket.getaddrinfo(host, None)]
-
-
-def extension_only(url: str) -> bool:
-    """A store whose terms forbid server reading; the user opens it and the extension reads it."""
-    host = (urlparse((url or "").strip()).hostname or "").lower().rstrip(".")
-    return any(host == d or host.endswith("." + d) for d in NO_SERVER_FETCH_DOMAINS)
 
 
 def server_fetch_refusal(url: str) -> str | None:
@@ -67,13 +57,11 @@ def server_fetch_refusal(url: str) -> str | None:
 
 
 def check_server_fetch(url: str) -> None:
-    """Raise ServerFetchRefused for non-http, private-network and terms-restricted targets."""
+    """Raise ServerFetchRefused for non-http and private-network targets."""
     parsed = urlparse((url or "").strip())
     host = (parsed.hostname or "").lower().rstrip(".")
     if parsed.scheme not in ("http", "https") or not host:
         raise ServerFetchRefused("only public http(s) URLs can be fetched")
-    if extension_only(url):
-        raise ServerFetchRefused(f"{host} is read only through the browser extension")
     if host == "localhost" or host.endswith((".localhost", ".local", ".internal")):
         raise ServerFetchRefused("private host")
     try:
@@ -155,22 +143,6 @@ async def guard_browser_route(route) -> None:
             await route.continue_()
     except Exception:
         await route.abort()
-
-
-def guard_browser_route_sync(route) -> None:
-    url = route.request.url
-    if not _is_web(url):
-        route.continue_()
-        return
-    try:
-        if route.request.is_navigation_request():
-            response, _ = follow_checked(lambda u: route.fetch(url=u, max_redirects=0), url)
-            route.fulfill(response=response)
-        else:
-            check_server_fetch(url)
-            route.continue_()
-    except Exception:
-        route.abort()
 
 
 class DomainLimiter:

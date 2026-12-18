@@ -26,7 +26,7 @@ import redis.asyncio as aioredis
 
 from app.config import settings
 from app.discovery.domain_reputation import learned_status, refresh_snapshot
-from app.fetch.guards import extension_only
+from app.discovery.store_search import search_stores
 from app.matching.live_gate import gate_live_candidate, title_variant_alignment
 from app.matching.shadow import log_shadow_decision
 from app.schemas.extraction import ClientPayload, CompetitorQuote, ConfirmLink, DiscoverStoresResponse
@@ -509,7 +509,9 @@ async def discover_stores(
             except Exception:
                 pass
 
-    cache_key = f"discover:v7:{hashlib.sha256(f'{query.lower()}|{payload.retailer}|{payload.title.lower()}'.encode()).hexdigest()}"
+    # Pincode is in the key: store-search prices depend on where the order is delivered
+    key_src = "|".join((query.lower(), payload.retailer, payload.title.lower(), payload.pincode or ""))
+    cache_key = f"discover:v8:{hashlib.sha256(key_src.encode()).hexdigest()}"
     r = redis_client or await _get_redis()
     if r is not None:
         try:
@@ -533,12 +535,13 @@ async def discover_stores(
     current_domain = extract_domain(payload.url)
     clean_brand = extract_clean_brand(payload.brand, payload.title, domain=payload.url)
     target_codes = extract_model_codes(payload.title)
-    searx_hits, serper_hits = await asyncio.gather(
+    searx_hits, serper_hits, store_hits = await asyncio.gather(
         _query_searxng(query, max_results=20, brand=clean_brand, model_codes=target_codes),
         _query_serper_organic(payload, query),
+        search_stores(query, payload.pincode),
     )
 
-    combined = serper_hits + searx_hits
+    combined = store_hits + serper_hits + searx_hits
     ranked_candidates = select_diverse_candidates(
         combined,
         current_domain,
@@ -566,16 +569,11 @@ async def discover_stores(
         async def _done(status: str, price: float | None = None) -> None:
             await _emit("store_done", {**store, "status": status, "price": price})
 
-        if extension_only(url):
-            link = ConfirmLink(retailer=detect_retailer_key(url) or store["domain"], store_name=store["label"],
-                               url=url, title=hit_title)
-            confirm_links.append(link)
-            await _emit("confirm_link", link.model_dump())
-            await _done("open_to_confirm")
-            return
-
         await _emit("store_checking", store)
-        extracted, tier_info = await _extract_store_page(url, allow_tier2=idx < 6, redis_client=r)
+        if cand.get("_payload") is not None:  # the store's own search already gave title, price and stock
+            extracted, tier_info = cand["_payload"], "tier0_store_search"
+        else:
+            extracted, tier_info = await _extract_store_page(url, allow_tier2=idx < 6, redis_client=r)
 
         if not (
             extracted

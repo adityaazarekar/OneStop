@@ -28,7 +28,7 @@ from app.fetch.guards import (
 )
 from app.config import settings
 from app.schemas.extraction import ClientPayload, ScraperResult, SearchHit
-from app.fetch.guards import looks_like_challenge_page
+from app.fetch.validator import Outcome, validate
 from app.fetch.robots import ensure_allowed
 from app.services.rate_guard import (
     acquire_domain_rate_limit,
@@ -44,33 +44,14 @@ logger = logging.getLogger(__name__)
 CACHE_TTL_SECONDS = 6 * 60 * 60  # 6 hours
 PAYLOAD_CACHE_TTL_SECONDS = 30 * 60  # 30 minutes
 IMPERSONATION_PROFILES = ["chrome", "chrome124", "safari180", "edge101"]
-BLOCK_PAGE_MARKERS = (
-    "captcha",
-    "robot check",
-    "type the characters",
-    "enter the characters you see below",
-)
 _FIXTURES_DIR = Path(__file__).resolve().parent.parent.parent / "tests" / "fixtures"
 
 
-def is_block_page(html: str | None, retailer: str = "", url: str = "") -> bool:
-    """Detect Amazon/retailer soft-block or CAPTCHA pages even when HTTP status is 200."""
-    if not html:
+def is_block_page(html: str | None, retailer: str = "", url: str = "") -> bool:  # noqa: ARG001
+    """True for a captcha, bot wall, decoy or too-small page, even when HTTP status is 200."""
+    if not html or len(html.encode("utf-8", errors="ignore")) < 20_000:
         return True
-    if looks_like_challenge_page(html):
-        return True
-    byte_len = len(html.encode("utf-8", errors="ignore"))
-    if byte_len < 20_000:
-        return True
-    if retailer == "amazon_in" and "/dp/" in (url or "") and "productTitle" not in html:
-        return True
-    # Only scan for captcha/bot-wall markers on small/medium pages (<120 KB) or in page <head>/top,
-    # so 1.5 MB+ JS bundles (e.g. Flipkart) mentioning "captcha" in client scripts do not false-trigger.
-    if byte_len < 120_000:
-        low = html.lower()
-        if any(marker in low for marker in BLOCK_PAGE_MARKERS):
-            return True
-    return False
+    return validate(200, html, url) is not Outcome.SUCCESS
 
 # ───────────────────────────────────────────
 # Error hierarchy

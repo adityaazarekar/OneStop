@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings
 
 _ROOT_DIR = Path(__file__).resolve().parent.parent.parent
@@ -13,10 +13,14 @@ _BACKEND_DIR = Path(__file__).resolve().parent.parent
 class Settings(BaseSettings):
     database_url: str = "postgresql+asyncpg://onestop:onestop_dev@localhost:5433/onestop"
     database_url_sync: str = "postgresql+psycopg2://onestop:onestop_dev@localhost:5433/onestop"
-    redis_url: str = "redis://localhost:6379/0"
+    redis_url: str = "redis://127.0.0.1:6379/0"
     env: Literal["development", "production", "test"] = "development"
     scraper_mode: Literal["live", "mock"] = "live"
     scraper_proxy_url: str = ""
+    # {"datacenter": ["http://user:pass@host:port"], "isp": [...], "residential": [...]}; empty means direct only
+    proxy_pools_json: str = ""
+    browser_pool_size: int = 2  # long-lived Chromium pages open at once
+    fetch_cache_ttl_s: int = 120  # a confirmed page is reused this long; 0 turns the cache off
     gemini_api_key: str = ""
     openrouter_api_key: str = ""
     openrouter_model: str = "google/gemini-3.5-flash-lite"
@@ -57,6 +61,13 @@ class Settings(BaseSettings):
     allowed_hosts: list[str] = Field(default=["localhost", "127.0.0.1", "test", "testserver"])
     # Chrome extension ids allowed to call the API. Empty means any installed extension.
     extension_ids: list[str] = Field(default=[])
+
+    @field_validator("redis_url")
+    @classmethod
+    def _redis_ipv4(cls, v: str) -> str:
+        # On Windows "localhost" tries IPv6 first; Docker's Redis never answers there, so every call
+        # waited the full 1.5 s connect timeout and then failed.
+        return v.replace("//localhost:", "//127.0.0.1:", 1)
 
     model_config = {
         "env_file": [

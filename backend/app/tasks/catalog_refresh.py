@@ -180,12 +180,10 @@ async def arq_refresh_popular_catalog(ctx: dict[str, Any]) -> dict[str, Any]:
     from sqlalchemy import select
 
     from app.db.session import async_session_factory
-    from app.fetch.alterlab import AlterLabProvider
-    from app.fetch.providers import LocalProvider
+    from app.fetch.providers import EngineProvider
     from app.fetch.routing import RoutedFetchFunnel
     from app.fetch.stores import DbFetchCache, DbUsageStore
     from app.models.matching import CatalogPriceObservation, CatalogProduct
-    from app.scrapers.base_scraper import is_block_page
 
     class _DbCatalogStore:
         def __init__(self, session):
@@ -226,9 +224,5 @@ async def arq_refresh_popular_catalog(ctx: dict[str, Any]) -> dict[str, Any]:
     async with async_session_factory() as session:
         usage = DbUsageStore(session)
         cache = DbFetchCache(session)
-        funnel = RoutedFetchFunnel(
-            {"local": LocalProvider(block_detector=is_block_page), "alterlab": AlterLabProvider(usage, block_detector=is_block_page)},
-            usage,
-            cache=cache,
-        )
+        funnel = RoutedFetchFunnel({"local": EngineProvider()}, usage, cache=cache)  # engine owns the paid tier
         return await refresh_popular_catalog(_DbCatalogStore(session), funnel)

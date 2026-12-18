@@ -536,6 +536,17 @@ def normalize_size(raw: str) -> tuple[str | None, Decimal | None, str | None]:
 
 # ── Condition & Core Model Normalization ──
 
+def normalize_gtin(raw: object) -> str | None:
+    """A barcode (GTIN-8/12/13/14, EAN, UPC) as 14 digits, or None when it is not a valid one.
+    Padding makes a 12-digit UPC equal to the same code written as a 13-digit EAN."""
+    digits = re.sub(r"[\s-]", "", str(raw or ""))
+    if not digits.isdigit() or len(digits) not in (8, 12, 13, 14) or not digits.strip("0"):
+        return None
+    code = digits.zfill(14)
+    total = sum(int(d) * (3 if i % 2 == 0 else 1) for i, d in enumerate(code[:13]))
+    return code if (10 - total % 10) % 10 == int(code[13]) else None
+
+
 def normalize_condition(raw: str) -> str | None:
     """Normalize product condition string to canonical enum (`new`, `refurbished`, `open_box`, `used`)."""
     if not raw or not str(raw).strip():

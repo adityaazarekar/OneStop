@@ -1,4 +1,5 @@
 """Regressions from a live discovery run on 6 products (2026-12-18): each case lost or downgraded a real store."""
+import json
 import pytest
 
 from app.matching.live_gate import gate_live_candidate
@@ -102,13 +103,84 @@ def test_tatacliq_page_reads_from_its_product_endpoint():
     assert parse_tatacliq_product_json({**data, "status": "FAILURE"}, url) is None
 
 
-def test_json_fast_path_reads_raw_body(monkeypatch):
-    from scrapling import fetchers
-    from app.services import universal_scraper as us
+@pytest.mark.asyncio
+async def test_shopify_page_is_read_from_its_json(fetch_engine):
+    from app.fetch.orchestrator import Tier
+    from app.services.universal_scraper import extract_from_url
 
-    class Resp:
-        status, text, html_content, headers = 200, "", "<html><body>wrapped</body></html>", {}
-        body = b'{"product": {"title": "x"}}'
-    monkeypatch.setattr(fetchers.Fetcher, "get", staticmethod(lambda *a, **k: Resp()))
-    monkeypatch.setattr(us, "follow_checked", lambda fn, u: (fn(u), u))
-    assert us._tier0_json_sync("https://shop.example.in/products/x.json") == (200, {"product": {"title": "x"}})
+    product = {"product": {"title": "Acme Mug", "vendor": "Acme", "variants": [
+        {"id": 7, "price": "499.00", "available": True, "title": "Default Title"}]}}
+
+    async def http(url, proxy, kind):
+        assert url.endswith(".json") and kind == "json"
+        return 200, url, json.dumps(product), None
+
+    fetch_engine._fetchers[Tier.HTTP] = http
+    p, tier = await extract_from_url("https://shop.example.in/products/acme-mug")
+    assert tier == "tier0_shopify_json" and p.listed_price == 499.0
+
+
+# ── 2026-12-18: Amazon and Flipkart are read by the server; free tiers fall through to the next one ──
+
+PRODUCT_HTML = ("<html><head><title>Acme Phone X1</title><script type='application/ld+json'>"
+                '{"@context":"https://schema.org","@type":"Product","name":"Acme Phone X1 (Black, 128 GB)",'
+                '"offers":{"@type":"Offer","price":"19999","priceCurrency":"INR","availability":"https://schema.org/InStock"}}'
+                "</script></head><body><h1>Acme Phone X1 (Black, 128 GB)</h1><span>₹19,999</span>"
+                "<button>Add to Cart</button><button>Buy Now</button>" + "<p>details</p>" * 60 + "</body></html>")
+
+
+def test_amazon_page_title_comes_from_its_adapter_not_a_popup():
+    from pathlib import Path
+    from app.services.universal_scraper import parse_html_to_payload
+
+    html = Path("tests/fixtures/live_snapshots/amazon_in/7d4fb325f5447f5f__local__2026-11-30.html").read_text(encoding="utf-8")
+    p = parse_html_to_payload(html, "https://www.amazon.in/dp/B0HFX8WCNF")
+    assert p.title.startswith("Google Pixel 11 5G") and p.listed_price == 74699.0
+
+
+def _answer(status, body=""):
+    async def fetcher(url, proxy, kind):
+        return status, url, body, None
+    return fetcher
+
+
+@pytest.mark.asyncio
+async def test_blocked_fast_tier_falls_through_to_browser(fetch_engine):
+    from app.fetch.orchestrator import Tier
+    from app.services.universal_scraper import extract_from_url
+
+    fetch_engine._fetchers.update({Tier.HTTP: _answer(403), Tier.SESSION: _answer(403),
+                                   Tier.BROWSER: _answer(200, PRODUCT_HTML)})
+    p, tier = await extract_from_url("https://shop-a.example.in/p/x1")
+    assert tier == "tier2_stealth" and p.listed_price == 19999.0
+
+
+@pytest.mark.asyncio
+async def test_paid_tier_only_for_pages_never_read(fetch_engine, monkeypatch):
+    from app.fetch import orchestrator
+    from app.fetch.orchestrator import Tier
+    from app.services.universal_scraper import extract_from_url
+
+    paid = []
+
+    async def paid_fetch(url, proxy, kind):
+        paid.append(url)
+        return 200, url, PRODUCT_HTML, None
+
+    monkeypatch.setattr(orchestrator, "paid_allowed", lambda url: True)
+    fetch_engine._fetchers.update({Tier.HTTP: _answer(503), Tier.SESSION: _answer(503), Tier.PAID: paid_fetch})
+    p, tier = await extract_from_url("https://shop-b.example.in/p/x1", allow_tier2=False)
+    assert tier == "tier3_alterlab" and p.listed_price == 19999.0 and len(paid) == 1
+
+    # A page that was read but has no price is not a block: paying again would buy the same page
+    plain = "<html><body>" + "<p>about us</p>" * 80 + "</body></html>"
+    fetch_engine._fetchers.update({Tier.HTTP: _answer(200, plain), Tier.SESSION: _answer(200, plain)})
+    assert await extract_from_url("https://shop-c.example.in/p/x1", allow_tier2=False) == (None, "extraction_failed")
+    assert len(paid) == 1
+
+
+def test_paid_tier_off_without_the_flag(monkeypatch):
+    from app.fetch import orchestrator
+
+    monkeypatch.setattr(orchestrator.settings, "alterlab_enabled", False)
+    assert orchestrator.paid_allowed("https://www.amazon.in/dp/B0HFX8WCNF") is False

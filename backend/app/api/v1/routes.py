@@ -724,6 +724,7 @@ async def _run_analysis_pipeline(
 async def discover_stores_endpoint(req: DiscoverStoresRequest):
     """Stage 2/3 universal cross-store + quick-commerce discovery via SearXNG + 4-Tier Scrapling + RapidFuzz."""
     pin = sanitize_pincode(req.pincode or req.payload.pincode)
+    req.payload.pincode = pin  # store search prices by this pincode
     stores_res, qc_quotes = await asyncio.gather(
         discover_stores(req.payload, max_stores=req.max_stores),
         discover_quick_commerce_quotes(req.payload, pincode=pin),

@@ -14,6 +14,8 @@ from pathlib import Path
 import httpx
 import pytest
 
+PLACEHOLDER = "not-a-real-credential"  # stand-in value for paid-client tests
+
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
@@ -35,7 +37,7 @@ from app.fetch.adapters import (
 from app.fetch.alterlab import AlterLabProvider
 from app.fetch.contracts import FetchResult, VerifiedField
 from app.fetch.guards import CircuitBreaker, DomainLimiter, price_in_page_text
-from app.fetch.providers import ExtensionPayloadProvider, FetchFunnel, StubProvider
+from app.fetch.routing import DomainRoutePolicy, RoutedFetchFunnel
 from app.fetch.stores import InMemoryFetchCache, InMemoryGstinCache, InMemoryUsageStore
 from app.matching.contracts import AttrKind, Bucket, VariantSpec
 from app.ops.metrics import AdapterMetricsRegistry, run_nightly_regression_gate
@@ -106,13 +108,13 @@ async def test_phase1_alterlab_recorded_fixture_caps_and_no_retry_loops():
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
 
     # 1. Default flag OFF -> 0 HTTP calls, 0 credits
-    prov_off = AlterLabProvider(usage, client, api_key="test_key", enabled=False)
+    prov_off = AlterLabProvider(usage, client, api_key=PLACEHOLDER, enabled=False)
     res_off = await prov_off.fetch("https://example.com")
     assert res_off.error == "disabled"
     assert call_count == 0
 
     # 2. Flag ON -> replays recorded response, records tier_used="1" and credits_used=200 microcents
-    prov_on = AlterLabProvider(usage, client, api_key="test_key", enabled=True, daily_cap=5000, per_request_max_credits=4000)
+    prov_on = AlterLabProvider(usage, client, api_key=PLACEHOLDER, enabled=True, daily_cap=5000, per_request_max_credits=4000)
     res_on = await prov_on.fetch("https://example.com")
     assert res_on.ok is True
     assert res_on.tier_used == "1"
@@ -121,7 +123,7 @@ async def test_phase1_alterlab_recorded_fixture_caps_and_no_retry_loops():
     assert (await usage.today("alterlab")) == (1, 200)
 
     # 3. Daily cap reached -> refuses call before hitting network
-    prov_capped = AlterLabProvider(usage, client, api_key="test_key", enabled=True, daily_cap=500, per_request_max_credits=400)
+    prov_capped = AlterLabProvider(usage, client, api_key=PLACEHOLDER, enabled=True, daily_cap=500, per_request_max_credits=400)
     res_cap = await prov_capped.fetch("https://example.com/2")
     assert res_cap.error == "daily_cap_reached"
     assert call_count == 1
@@ -137,7 +139,7 @@ async def test_phase1_alterlab_recorded_fixture_caps_and_no_retry_loops():
     prov_fail = AlterLabProvider(
         InMemoryUsageStore(),
         httpx.AsyncClient(transport=httpx.MockTransport(fail_handler)),
-        api_key="test_key",
+        api_key=PLACEHOLDER,
         enabled=True,
         daily_cap=50000,
     )
@@ -161,9 +163,19 @@ async def test_phase1_funnel_never_caches_failures_and_opens_circuit_breaker():
             self.calls += 1
             return FetchResult(url=url, provider=self.name, status_code=403, blocked=True, error="blocked")
 
+    class PagedProvider:
+        name = "extension"
+
+        async def fetch(self, url: str) -> FetchResult:
+            if url != "https://www.croma.com/p/1":
+                return FetchResult(url=url, provider=self.name, error="no_extension_payload")
+            return FetchResult(url=url, provider=self.name, status_code=200,
+                               html="<html><h1>iPhone 15</h1><span id='pdp-product-price'>68599</span></html>")
+
     flaky = FailingProvider()
-    ext = ExtensionPayloadProvider({"https://www.croma.com/p/1": "<html><h1>iPhone 15</h1><span id='pdp-product-price'>68599</span><button id='add_to_cart'>Add to Cart</button></html>"})
-    funnel = FetchFunnel([flaky, ext, StubProvider("zyte_stub")], cache=cache, limiter=limiter, breaker=breaker)
+    table = {"croma.com": DomainRoutePolicy(domain="croma.com", providers=["flaky", "extension"])}
+    funnel = RoutedFetchFunnel({"flaky": flaky, "extension": PagedProvider()}, InMemoryUsageStore(),
+                               routing_table=table, cache=cache, limiter=limiter, breaker=breaker)
 
     # Call 1 & Call 2 on blocked URL without extension payload -> flaky fails twice, circuit opens, nothing cached
     out1 = await funnel.fetch("https://www.croma.com/p/blocked1")
@@ -416,7 +428,7 @@ async def test_phase5_gstin_checksum_sandbox_fixture_cache_and_quota_stop():
     cache = InMemoryGstinCache()
     usage = InMemoryUsageStore()
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    svc = GstinService(cache, usage, client, api_key="test_gstin_key", enabled=True, hard_stop=2)
+    svc = GstinService(cache, usage, client, api_key=PLACEHOLDER, enabled=True, hard_stop=2)
 
     # 1. Missing GSTIN -> "GSTIN not available", 0 calls
     r_none = await svc.verify(None)

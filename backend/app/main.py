@@ -6,7 +6,7 @@ import logging
 import time
 from typing import Any
 
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import JSONResponse
@@ -15,6 +15,8 @@ from app.fetch.guards import ServerFetchRefused
 from app.api.v1.routes import router as api_v1_router
 from app.api.v1.savings import router as savings_router
 from app.config import settings
+from app.api.v1.savings import require_admin
+from app.fetch.orchestrator import close_orchestrator, get_orchestrator
 from app.scrapers.base_scraper import close_scraper_sessions
 from app.services.llm_parser import get_llm_parser, get_llm_status
 
@@ -45,6 +47,7 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
         logger.warning("LLMParser startup preload skipped: %s", exc)
     yield
     await close_scraper_sessions()
+    await close_orchestrator()  # browser pool, pinned sessions
 
 
 app = FastAPI(
@@ -104,6 +107,12 @@ async def health() -> dict[str, Any]:
         "scraper_mode": settings.scraper_mode,
         "llm": get_llm_status(),
     }
+
+
+@app.get("/internal/scraper/stats", dependencies=[Depends(require_admin)])
+async def scraper_stats() -> dict[str, Any]:
+    """Per store and tier: requests, outcomes, escalations, parser drift, p50/p95 latency, bytes; proxy health."""
+    return await get_orchestrator().stats()
 
 
 @app.get("/health/metrics")

@@ -35,10 +35,10 @@ def test_public_name_resolving_to_private_ip_refused(monkeypatch):
     "https://www.amazon.in/dp/B0ABC", "https://amzn.in/d/abc", "https://www.flipkart.com/x/p/itm1",
     "https://dl.flipkart.com/s/x", "https://fkrt.it/abc",
 ])
-def test_amazon_and_flipkart_never_fetched_by_server(monkeypatch, url):
+def test_amazon_and_flipkart_pages_are_fetched_like_any_store(monkeypatch, url):
+    # Owner decision 2026-12-18: server reads Amazon and Flipkart product pages (robots.txt still applies)
     _dns(monkeypatch, "93.184.216.34")
-    with pytest.raises(ServerFetchRefused):
-        check_server_fetch(url)
+    check_server_fetch(url)
 
 
 def test_ordinary_store_allowed(monkeypatch):

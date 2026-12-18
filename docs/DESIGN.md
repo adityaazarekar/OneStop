@@ -193,6 +193,8 @@ Croma, Amazon and Zingoy terms pages (refused or down). Reliance Digital, Vijay 
 
 Approved on 2026-12-14: architecture B and Phase 0. No server fetching of Amazon or Flipkart. Voucher and checkout payments modelled separately, with memberships, reward points and used caps. Offer rules are approved by the owner.
 
+Changed on 2026-12-18 by the owner: the server now reads Amazon and Flipkart product pages like any other store (robots.txt still applies: `/dp/` and `/p/` pages are allowed, Flipkart `/search?` is not). Their terms restrict automated reading; the owner accepts that risk.
+
 ### Idea
 
 Do not try to out-scrape anyone. Collect from sources that cannot block us, and make the user's own browser the source for stores we must not fetch.

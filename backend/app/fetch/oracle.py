@@ -129,21 +129,16 @@ async def run_background_oracle_check(url: str, ext_price_raw: float | Decimal |
         if ext_price <= 0:
             return None
         from app.db.session import async_session_factory
-        from app.fetch.alterlab import AlterLabProvider
-        from app.fetch.providers import LocalProvider
+        from app.fetch.providers import EngineProvider
         from app.fetch.routing import RoutedFetchFunnel
         from app.fetch.stores import DbFetchCache, DbUsageStore
         from app.models.matching import OracleCheck
-        from app.scrapers.base_scraper import is_block_page
 
         async with async_session_factory() as session:
             usage = DbUsageStore(session)
             cache = DbFetchCache(session)
-            providers = {
-                "local": LocalProvider(block_detector=is_block_page, timeout=18.0),
-                "alterlab": AlterLabProvider(usage, block_detector=is_block_page),
-            }
-            funnel = RoutedFetchFunnel(providers, usage, cache=cache)
+            # the engine owns every tier, the paid one included, so the server check fetches like discovery does
+            funnel = RoutedFetchFunnel({"local": EngineProvider()}, usage, cache=cache)
             f_out = await funnel.fetch(url)
             outcome = evaluate_oracle_outcome(url, ext_price, f_out)
             session.add(OracleCheck(

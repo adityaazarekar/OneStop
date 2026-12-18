@@ -32,6 +32,7 @@ from app.matching.contracts import (
 from app.matching.normalize import (
     normalize_color,
     normalize_condition,
+    normalize_gtin,
     normalize_quantity,
     normalize_size,
     parse_pack_and_quantity,
@@ -523,7 +524,7 @@ def build_variant_spec(
             kind = AttrKind.COLOR if dim == "color" else (AttrKind.SIZE if dim == "size" else AttrKind.QUANTITY)
             final_attrs[dim] = _make_unknown_attr(dim, kind, source=Source.DOM_SELECTED)
 
-    gtin = str(vspecs.get("gtin") or vspecs.get("gtin13") or vspecs.get("ean") or "").strip() or None
+    gtin = normalize_gtin(vspecs.get("gtin") or vspecs.get("gtin13") or vspecs.get("ean"))
     mpn = str(vspecs.get("mpn") or vspecs.get("model_number") or "").strip() or None
     images = list(payload.images or ([] if not payload.image_url else [payload.image_url]))
     price_dec = Decimal(str(payload.listed_price)) if payload.listed_price and payload.listed_price > 0 else None

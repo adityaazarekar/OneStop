@@ -32,6 +32,7 @@ from app.matching.normalize import (
     normalize_color,
     normalize_condition,
     normalize_core_model,
+    normalize_gtin,
     normalize_quantity,
     normalize_size,
     storage_values_match,
@@ -340,8 +341,9 @@ def decide(
     deciding_confidences: list[float] = []
 
     # ── 1. Identity Evaluation ──
-    src_gtin = _normalize_ident(src.gtin)
-    cand_gtin = _normalize_ident(cand.gtin)
+    # A valid barcode compares in its 14-digit form, so a UPC-12 equals the same code as EAN-13
+    src_gtin = normalize_gtin(src.gtin) or _normalize_ident(src.gtin)
+    cand_gtin = normalize_gtin(cand.gtin) or _normalize_ident(cand.gtin)
     both_gtin = bool(src_gtin and cand_gtin)
     gtin_equal = both_gtin and (src_gtin == cand_gtin)
 

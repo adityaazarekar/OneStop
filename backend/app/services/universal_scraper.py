@@ -1,16 +1,10 @@
 """
-Universal 4-Tier All-Store Scraping Engine.
+Universal product-page extraction for any store.
 
-Tier 0: Shopify Universal JSON Fast-Path (`<product_url>.json` via `scrapling.fetchers.Fetcher`)
-        with 0ms anti-bot friction across thousands of Shopify D2C stores.
-Tier 1: Fast HTTP/3 + browser TLS impersonation via `scrapling.fetchers.Fetcher`
-        (redirect-following for short URLs like amzn.in/d/...), parsed via `extruct`
-        (JSON-LD Product/Offer/Seller, Microdata, OpenGraph) + `price-parser` (Decimal).
-Tier 2: Pooled `scrapling.fetchers.StealthySession(max_pages=2, disable_resources=True)`
-        (adaptive=True) under `BROWSER_SEMAPHORE(2)`, triggered ONLY when Tier 1 hits
-        JS shells, bot walls, or misses a valid price.
-Tier 3: Compact LLM Buy-Box Rescue (`<4,000`-char buy-box snippet via `instructor` +
-        OpenRouter, cached in Redis by URL+day) for genuine custom stores lacking JSON-LD.
+Fetching lives in `app.fetch.orchestrator` (store JSON endpoints, then a fast request, a pinned session,
+the pooled browser, and the paid tier, each only when the one below fails). This module parses: JSON-LD,
+microdata and OpenGraph via `extruct`, embedded app state (__NEXT_DATA__ and the like), per-store adapters
+checked word-for-word against the page, and `price-parser` for amounts.
 Mandatory Transactional Gatekeeper: Rejects any page lacking valid `price > 0` AND
 real checkout signals (Add to Cart / Buy Now / Add to Bag / schema.org Offer+InStock / Shopify/Woo form).
 """
@@ -29,16 +23,8 @@ from urllib.parse import urlparse
 import extruct
 from bs4 import BeautifulSoup
 from price_parser import Price
-from pydantic import BaseModel, Field
 
-from app.fetch.guards import (
-    ServerFetchRefused,
-    follow_checked,
-    guard_browser_route_sync,
-    guard_request,
-    server_fetch_refusal,
-)
-from app.config import settings
+from app.fetch.guards import server_fetch_refusal
 from app.schemas.extraction import ClientPayload, CompetitorQuote, LiveOfferRaw
 from app.services.product_identity import extract_model_codes
 from app.services.product_matcher import (
@@ -47,30 +33,12 @@ from app.services.product_matcher import (
     is_generic_or_invalid_listing,
     sanitize_seller_name,
 )
-from app.services.rate_guard import (
-    CircuitOpenError,
-    RateLimitOrBlockedError,
-    extract_domain,
-    guarded_domain_call,
-    parse_retry_after,
-)
-from app.fetch.guards import looks_like_challenge_page
+from app.services.rate_guard import extract_domain
+from app.fetch.adapters import extract_tier_b_adapter
+from app.fetch.orchestrator import Tier, get_orchestrator
 from app.fetch.robots import RobotsDisallowedError
 
 logger = logging.getLogger(__name__)
-
-BOT_WALL_MARKERS = (
-    "enter the characters you see below",
-    "verify you are a human",
-    "checking your browser",
-    "cf-browser-verification",
-    "robot check",
-    "automated queries",
-    "unusual traffic",
-    "access denied",
-    "enable javascript and cookies",
-    "captcha",
-)
 
 # Strict non-retailer / aggregator / tracker / coupon / forum blocklist
 BLOCKED_NON_RETAILER_DOMAINS = (
@@ -290,17 +258,6 @@ def parse_price_decimal(raw: Any) -> Decimal | None:
     if parsed.amount is not None and parsed.amount > 0:
         return parsed.amount
     return None
-
-
-def _looks_like_bot_block(html: str, status_code: int | None = None) -> bool:
-    if status_code in (403, 429, 503):
-        return True
-    if not html or len(html) < 500:
-        return True
-    if looks_like_challenge_page(html):
-        return True
-    low = html[:8000].lower()
-    return any(m in low for m in BOT_WALL_MARKERS)
 
 
 def _extract_sku_from_url(url: str) -> str:
@@ -705,6 +662,19 @@ def parse_html_to_payload(
                     raw_seller = cand_seller
                     break
 
+    # A store adapter's fields are checked verbatim against the page, so they beat generic guesses
+    # (Amazon's structured data names a popup, "Add to your order", not the product)
+    adapter = extract_tier_b_adapter(html, final_url)
+    if adapter is not None:
+        if adapter.title.verified:
+            title = adapter.title.value
+        if adapter.price.verified:
+            listed_price = adapter.price.value
+            if mrp is not None and mrp < listed_price:
+                mrp = None
+        if adapter.in_stock.verified:
+            in_stock = adapter.in_stock.value == "in_stock"
+
     clean_brand = extract_clean_brand(None, title, jsonld_brand, domain=domain)
     clean_seller = sanitize_seller_name(raw_seller, final_url, retailer)
     delivery_fee, handling_fee, bank_offers, coupons, live_offers = _extract_mandatory_fees_and_offers(soup)
@@ -719,6 +689,10 @@ def parse_html_to_payload(
     model_codes = _page_model_codes(title, products)
     if model_codes:
         specs["model_codes"] = model_codes
+    # The page's own barcode; the matcher validates it and rejects a listing whose barcode differs
+    barcode = next((products[0].get(k) for k in ("gtin13", "gtin", "gtin12", "gtin14", "gtin8") if products and products[0].get(k)), None)
+    if barcode:
+        specs["gtin"] = str(barcode)
 
     return ClientPayload(
         retailer=retailer,
@@ -996,104 +970,6 @@ def parse_tatacliq_product_json(data: dict, original_url: str) -> ClientPayload 
     )
 
 
-def _tier0_json_sync(json_url: str, timeout: float = 8.0) -> tuple[int, Any]:
-    """Tier 0: Fetch Shopify `.json` or WooCommerce Store API JSON via Scrapling Fetcher."""
-    if server_fetch_refusal(json_url):
-        return 0, None
-    try:
-        from scrapling.fetchers import Fetcher
-
-        resp, _ = follow_checked(
-            lambda u: Fetcher.get(u, stealthy_headers=True, follow_redirects=False, timeout=timeout), json_url
-        )
-        status = int(getattr(resp, "status", 200) or 200)
-        if status != 200:
-            return status, None
-        # Raw body first: Scrapling leaves `text` empty for JSON and wraps it in HTML in `html_content`
-        body = getattr(resp, "body", None)
-        raw = body.decode("utf-8", "ignore") if isinstance(body, (bytes, bytearray)) and body else ""
-        raw = raw or getattr(resp, "text", None) or getattr(resp, "html_content", None) or ""
-        stripped = raw.lstrip()
-        if stripped.startswith(("{", "[")):
-            return status, json.loads(stripped)
-        return status, None
-    except Exception:
-        return 0, None
-
-
-class _LLMRescuedBuyBox(BaseModel):
-    """Compact LLM buy-box rescue output for unknown custom stores lacking JSON-LD."""
-
-    title: str = Field(default="")
-    listed_price: float | None = None
-    in_stock: bool = True
-    seller_name: str | None = None
-    is_real_checkout_store: bool = False
-
-
-def _tier1_fetch_sync(url: str, timeout: float = 12.0) -> tuple[int, str, str, str | None]:
-    """Tier 1: Fast HTTP/3 + browser TLS impersonation via Scrapling Fetcher.
-    Returns (status, final_url, html, Retry-After header or None)."""
-    if server_fetch_refusal(url):
-        return 0, url, "", None
-    try:
-        from scrapling.fetchers import Fetcher
-
-        resp, final_url = follow_checked(
-            lambda u: Fetcher.get(u, stealthy_headers=True, follow_redirects=False, timeout=timeout), url
-        )
-        status = int(getattr(resp, "status", 200) or 200)
-        body = getattr(resp, "html_content", None) or getattr(resp, "text", None) or str(resp.body.decode("utf-8", "ignore") if hasattr(resp, "body") and isinstance(resp.body, (bytes, bytearray)) else "")
-        headers = getattr(resp, "headers", None) or {}
-        retry_after = next((str(v) for k, v in dict(headers).items() if str(k).lower() == "retry-after"), None)
-        return status, final_url, body, retry_after
-    except ServerFetchRefused:
-        return 0, url, "", None
-    except Exception as exc:
-        logger.debug("Scrapling Fetcher error for %s (%s) — trying httpx fallback", url, exc)
-        import httpx
-
-        with httpx.Client(
-            follow_redirects=True,
-            timeout=timeout,
-            event_hooks={"request": [guard_request]},
-            headers={
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-                "Accept-Language": "en-IN,en;q=0.9",
-            },
-        ) as client:
-            r = client.get(url)
-            return r.status_code, str(r.url), r.text, r.headers.get("retry-after")
-
-
-async def _tier2_stealthy_fetch(url: str, timeout_ms: int = 18000) -> tuple[int, str, str]:
-    """
-    Tier 2: Escalate to pooled Scrapling StealthySession (max_pages=2, disable_resources=True,
-    adaptive=True) under BROWSER_SEMAPHORE(2) ONLY on JS shells or bot blocks.
-    """
-    if server_fetch_refusal(url):
-        return 0, url, ""
-    def _run_sync() -> tuple[int, str, str]:
-        from scrapling.fetchers import StealthySession
-
-        with StealthySession(
-            headless=True,
-            max_pages=2,
-            disable_resources=True,
-            adaptive=True,
-        ) as session:
-            page = session.fetch(
-                url, timeout=timeout_ms, network_idle=False,
-                page_setup=lambda p: p.route("**/*", guard_browser_route_sync),
-            )
-            status = int(getattr(page, "status", 200) or 200)
-            final_url = str(getattr(page, "url", url) or url)
-            body = getattr(page, "html_content", None) or getattr(page, "text", "") or ""
-            return status, final_url, body
-
-    return await asyncio.to_thread(_run_sync)
-
-
 async def extract_from_url(
     url: str,
     *,
@@ -1101,176 +977,72 @@ async def extract_from_url(
     require_transactional: bool = True,
     redis_client=None,
 ) -> tuple[ClientPayload | None, str]:
-    """
-    Universal 4-tier extraction for any e-commerce URL:
-      Tier 0: Shopify `<product_url>.json` fast-path (0ms anti-bot friction)
-      Tier 1: Fast HTTP/3 + TLS impersonation (`Scrapling Fetcher`) + `extruct` + `price-parser`
-      Tier 2: Pooled `StealthySession(max_pages=2, disable_resources=True, adaptive=True)` under `BROWSER_SEMAPHORE(2)`
-      Tier 3: Compact LLM Buy-Box Rescue (`<4,000` chars via `instructor` + OpenRouter, Redis-cached)
-    Returns (payload_or_none, tier_used_or_error).
-    """
+    """Fetch through the orchestrator and parse. Returns (payload_or_none, tier_used_or_failure).
+    `allow_tier2=False` keeps the browser out (the paid tier may still run after a block)."""
     if reason := server_fetch_refusal(url):
         return None, reason
     if is_blocked_non_retailer_domain(url):
         return None, "blocked_non_retailer"
-    domain = extract_domain(url)
-    last_html = ""
-    last_final_url = url
+    orch = get_orchestrator()
 
-    # ── Tier 0: Universal Shopify & WooCommerce JSON Fast-Path ──
-    shopify_json_url = build_shopify_json_url(url)
-    if shopify_json_url:
+    # ── Tier 0: stores that publish product JSON (Shopify, WooCommerce, Tata CLiQ) ──
+    for json_url, parse_json, label in (
+        (build_shopify_json_url(url), parse_shopify_product_json, "tier0_shopify_json"),
+        (build_woocommerce_store_api_url(url), parse_woocommerce_store_api_json, "tier0_woocommerce_json"),
+        (build_tatacliq_api_url(url), parse_tatacliq_product_json, "tier0_tatacliq_json"),
+    ):
+        if not json_url:
+            continue
         try:
-            async def _do_tier0() -> tuple[int, Any]:
-                return await asyncio.to_thread(_tier0_json_sync, shopify_json_url, 8.0)
-
-            s0, jdata = await guarded_domain_call(
-                shopify_json_url,
-                _do_tier0,
-                use_browser_semaphore=False,
-                max_attempts=1,
-                redis_client=redis_client,
-            )
-            if s0 == 200 and isinstance(jdata, dict):
-                p0 = parse_shopify_product_json(jdata, url)
-                if p0 and p0.listed_price and p0.listed_price > 0:
-                    bad, _ = is_generic_or_invalid_listing(p0.title, p0.listed_price, p0.url)
-                    if not bad:
-                        return p0, "tier0_shopify_json"
-        except CircuitOpenError as exc:
-            return None, f"circuit_open:{exc.reason}"
-        except Exception as exc:
-            logger.debug("Tier 0 Shopify JSON skipped for %s: %s", url, exc)
-
-    woo_json_url = build_woocommerce_store_api_url(url)
-    if woo_json_url:
+            jpage = await orch.fetch(json_url, kind="json", use_browser=False)
+        except RobotsDisallowedError:
+            continue
+        if (jpage.error or "").startswith("circuit_open"):
+            return None, jpage.error
+        if not jpage.ok:
+            continue
         try:
-            async def _do_tier0_woo() -> tuple[int, Any]:
-                return await asyncio.to_thread(_tier0_json_sync, woo_json_url, 8.0)
-
-            sw, wdata = await guarded_domain_call(
-                woo_json_url,
-                _do_tier0_woo,
-                use_browser_semaphore=False,
-                max_attempts=1,
-                redis_client=redis_client,
-            )
-            if sw == 200 and wdata:
-                pw = parse_woocommerce_store_api_json(wdata, url)
-                if pw and pw.listed_price and pw.listed_price > 0:
-                    bad, _ = is_generic_or_invalid_listing(pw.title, pw.listed_price, pw.url)
-                    if not bad:
-                        return pw, "tier0_woocommerce_json"
-        except CircuitOpenError as exc:
-            return None, f"circuit_open:{exc.reason}"
+            p0 = parse_json(json.loads(jpage.body), url)
         except Exception as exc:
-            logger.debug("Tier 0 WooCommerce JSON skipped for %s: %s", url, exc)
+            logger.debug("%s skipped for %s: %s", label, url, exc)
+            continue
+        if p0 and p0.listed_price and p0.listed_price > 0 \
+                and not is_generic_or_invalid_listing(p0.title, p0.listed_price, p0.url)[0]:
+            return p0, label
 
-    cliq_api_url = build_tatacliq_api_url(url)
-    if cliq_api_url:
-        try:
-            async def _do_tier0_cliq() -> tuple[int, Any]:
-                return await asyncio.to_thread(_tier0_json_sync, cliq_api_url, 10.0)
-
-            sc, cdata = await guarded_domain_call(
-                cliq_api_url, _do_tier0_cliq, use_browser_semaphore=False, max_attempts=1, redis_client=redis_client,
-            )
-            if sc == 200 and (pc := parse_tatacliq_product_json(cdata, url)):
-                return pc, "tier0_tatacliq_json"
-        except CircuitOpenError as exc:
-            return None, f"circuit_open:{exc.reason}"
-        except Exception as exc:
-            logger.debug("Tier 0 Tata CLiQ JSON skipped for %s: %s", url, exc)
-
-    # ── Tier 1: Fast HTTP/3 + TLS impersonation ──
+    # ── Tiers 1-4: fast request, pinned session, pooled browser, paid; each only when the one below fails ──
     try:
-        async def _do_tier1() -> tuple[int, str, str]:
-            status, final_url, html, retry_after = await asyncio.to_thread(_tier1_fetch_sync, url, 12.0)
-            if status in (403, 429, 503):
-                raise RateLimitOrBlockedError(
-                    domain, status_code=status, reason=f"HTTP {status}", retry_after=parse_retry_after(retry_after)
-                )
-            # A challenge page here falls through to Tier 2 (a real browser may pass it); Tier 2 trips the breaker
-            return status, final_url, html
-
-        status, final_url, html = await guarded_domain_call(
-            url,
-            _do_tier1,
-            use_browser_semaphore=False,
-            max_attempts=2,
-            redis_client=redis_client,
-        )
-        if is_blocked_non_retailer_domain(final_url):
-            return None, "blocked_non_retailer"
-        if not _looks_like_bot_block(html, status):
-            agg = _aggregator_rejection(html, final_url)
-            if agg:
-                return None, agg
-            last_html = html
-            last_final_url = final_url
-            payload = parse_html_to_payload(
-                html,
-                final_url,
-                extraction_tier="tier1_http",
-                require_transactional_signals=require_transactional,
-            )
-            if payload and payload.listed_price and payload.listed_price > 0:
-                bad, _ = is_generic_or_invalid_listing(payload.title, payload.listed_price, payload.url)
-                if not bad:
-                    return payload, "tier1_http"
-    except CircuitOpenError as exc:
-        return None, f"circuit_open:{exc.reason}"
-    except RateLimitOrBlockedError as exc:
-        return None, f"blocked:{exc.status_code}"
+        page = await orch.fetch(url, use_browser=allow_tier2)
     except RobotsDisallowedError:
         return None, "robots_disallowed"
-    except Exception as exc:
-        logger.debug("Tier 1 failed for %s: %s", url, exc)
-
-    # ── Tier 2: StealthySession headless fallback (semaphore-bounded) ──
-    if allow_tier2:
+    read_any = False
+    while page.ok:
+        if is_blocked_non_retailer_domain(page.final_url):
+            return None, "blocked_non_retailer"
+        if agg := _aggregator_rejection(page.body, page.final_url):
+            return None, agg
+        read_any = True
+        label = ("cached_" if page.from_cache else "") + _TIER_LABELS[page.tier]
+        payload = parse_html_to_payload(page.body, page.final_url, extraction_tier=label,
+                                        require_transactional_signals=require_transactional)
+        if payload and payload.listed_price and payload.listed_price > 0 \
+                and not is_generic_or_invalid_listing(payload.title, payload.listed_price, payload.url)[0]:
+            await orch.confirm(page)
+            return payload, label
+        if page.from_cache:
+            return None, "extraction_failed"
+        if page.tier >= Tier.BROWSER or not allow_tier2:
+            await orch.note_parser_drift(page)
+            return None, "extraction_failed"
         try:
-            async def _do_tier2() -> tuple[int, str, str]:
-                status2, final_url2, html2 = await _tier2_stealthy_fetch(url, timeout_ms=18000)
-                if status2 in (403, 429, 503):
-                    raise RateLimitOrBlockedError(domain, status_code=status2, reason=f"Tier2 HTTP {status2}")
-                if looks_like_challenge_page(html2):
-                    raise RateLimitOrBlockedError(domain, status_code=status2, reason="Tier2 challenge page")
-                return status2, final_url2, html2
+            page = await orch.fetch(url, after=page.tier, use_browser=allow_tier2)
+        except RobotsDisallowedError:
+            return None, "robots_disallowed"
+    return None, ("extraction_failed" if read_any and page.error == "no_tier_available" else page.failure)
 
-            status2, final_url2, html2 = await guarded_domain_call(
-                url,
-                _do_tier2,
-                use_browser_semaphore=True,
-                max_attempts=1,
-                redis_client=redis_client,
-            )
-            if is_blocked_non_retailer_domain(final_url2):
-                return None, "blocked_non_retailer"
-            if not _looks_like_bot_block(html2, status2):
-                agg2 = _aggregator_rejection(html2, final_url2)
-                if agg2:
-                    return None, agg2
-                last_html = html2
-                last_final_url = final_url2
-                payload2 = parse_html_to_payload(
-                    html2,
-                    final_url2,
-                    extraction_tier="tier2_stealth",
-                    require_transactional_signals=require_transactional,
-                )
-                if payload2 and payload2.listed_price and payload2.listed_price > 0:
-                    bad, _ = is_generic_or_invalid_listing(payload2.title, payload2.listed_price, payload2.url)
-                    if not bad:
-                        return payload2, "tier2_stealth"
-        except CircuitOpenError as exc:
-            return None, f"circuit_open:{exc.reason}"
-        except RateLimitOrBlockedError as exc:
-            return None, f"blocked:{exc.status_code}"
-        except Exception as exc:
-            logger.warning("Tier 2 stealthy fetch failed for %s: %s", url, exc)
 
-    return None, "extraction_failed"
+_TIER_LABELS = {Tier.HTTP: "tier1_http", Tier.SESSION: "tier1_session", Tier.BROWSER: "tier2_stealth",
+                Tier.PAID: "tier3_alterlab"}
 
 
 def payload_to_competitor_quote(

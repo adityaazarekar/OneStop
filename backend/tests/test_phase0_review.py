@@ -4,6 +4,8 @@ from types import SimpleNamespace
 
 import pytest
 
+PLACEHOLDER = "not-a-real-credential"  # stand-in value for paid-client tests
+
 from app.schemas.extraction import ClientPayload, ListingSnapshot
 from app.services.product_matcher import extract_variant_specs_from_title, match_or_create
 from app.services.store_ranker import rank_stores_fairly
@@ -210,11 +212,11 @@ def test_no_default_claims_remain_in_the_source():
     assert not hits, "\n".join(hits)
 
 
-# ── Finding 3: stores the server must not read are offered as "open to confirm" ──
+# ── Finding 3 (reversed 2026-12-18 by the owner): Amazon and Flipkart pages are read like any store ──
 
 
 @pytest.mark.asyncio
-async def test_amazon_and_flipkart_hits_become_unpriced_confirm_links(monkeypatch):
+async def test_amazon_and_flipkart_hits_are_read_like_any_store(monkeypatch):
     from app.services import shopping_discovery as sd
 
     title = "Apple iPhone 17 Pro 256GB Silver"
@@ -249,11 +251,9 @@ async def test_amazon_and_flipkart_hits_become_unpriced_confirm_links(monkeypatc
         progress_callback=progress,
     )
 
-    assert fetched == [] and response.quotes == []
-    assert {link.url for link in response.confirm_links} == {h["url"] for h in hits}
-    assert all("price" not in link.model_dump() for link in response.confirm_links)
-    assert sum(1 for e, _ in events if e == "confirm_link") == 2
-    assert all(d["price"] is None for e, d in events if e == "store_done")
+    assert sorted(fetched) == sorted(h["url"] for h in hits)
+    assert response.quotes == [] and response.confirm_links == []
+    assert not any(e == "confirm_link" for e, _ in events)
 
 
 # ── Finding 4: no fetcher follows a redirect before checking it ──
@@ -333,19 +333,36 @@ async def test_base_scraper_checks_each_redirect(monkeypatch):
     assert site.requested == [PUBLIC]
 
 
-@pytest.mark.parametrize("fetch", ["tier0", "tier1", "terms"])
-def test_scrapling_fetches_check_each_redirect(monkeypatch, fetch):
+def test_scrapling_fetches_check_each_redirect(monkeypatch):
     from scrapling.fetchers import Fetcher
 
-    from app.services import live_terms_engine, universal_scraper
+    from app.services import live_terms_engine
 
     site = _Site()
     monkeypatch.setattr(Fetcher, "get", lambda url, **kw: site.get(url, kw.get("follow_redirects", True) is not False))
-    call = {"tier0": universal_scraper._tier0_json_sync, "tier1": universal_scraper._tier1_fetch_sync,
-            "terms": live_terms_engine._fast_http_tc_text_sync}[fetch]
-    result = call(PUBLIC)
+    result = live_terms_engine._fast_http_tc_text_sync(PUBLIC)
     assert site.requested == [PUBLIC]
     assert "private" not in str(result)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tier", ["http", "session"])
+async def test_fetch_engine_checks_each_redirect(monkeypatch, tier):
+    from app.fetch.guards import ServerFetchRefused
+    from app.fetch.orchestrator import FetchOrchestrator
+
+    site = _Site()
+    Session = _curl_session(site)
+    Session.close = lambda self: _noop()
+    monkeypatch.setattr("curl_cffi.requests.AsyncSession", Session)
+    engine = FetchOrchestrator(cache_ttl_s=0)
+    with pytest.raises(ServerFetchRefused):
+        await getattr(engine, f"_{tier}")(PUBLIC, None, "html")
+    assert PRIVATE not in site.requested and PUBLIC in site.requested
+
+
+async def _noop():
+    return None
 
 
 class _Route:
@@ -366,33 +383,18 @@ class _Route:
         self.outcome = "aborted"
 
 
-class _SyncRoute(_Route):
-    def fetch(self, url, max_redirects):
-        return self.site.get(url, max_redirects != 0)
-
-    def fulfill(self, response):
-        self.outcome = "fulfilled"
-
-    def continue_(self):
-        self.outcome = "continued"
-
-    def abort(self):
-        self.outcome = "aborted"
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("url,navigation,outcome", [
     (PUBLIC, True, "aborted"), (PRIVATE, False, "aborted"), ("https://cdn.example.com/a.js", False, "continued"),
     ("data:text/plain,x", False, "continued"),
 ])
 async def test_browser_requests_are_checked(url, navigation, outcome):
-    from app.fetch.guards import guard_browser_route, guard_browser_route_sync
+    from app.fetch.guards import guard_browser_route
 
     site = _Site()
-    route, sync_route = _Route(url, site, navigation), _SyncRoute(url, site, navigation)
+    route = _Route(url, site, navigation)
     await guard_browser_route(route)
-    guard_browser_route_sync(sync_route)
-    assert (route.outcome, sync_route.outcome) == (outcome, outcome)
+    assert route.outcome == outcome
     assert PRIVATE not in site.requested
 
 
@@ -470,11 +472,9 @@ async def test_every_browser_fetch_installs_the_guard(monkeypatch):
 
     with pytest.raises(Stop):
         await GenericScraper()._fetch_playwright(PUBLIC)
-    await universal_scraper._tier2_stealthy_fetch(PUBLIC)
     await live_terms_engine._crawl_fit_markdown(PUBLIC)
 
     assert installed["playwright"] is guards.guard_browser_route
-    assert installed["stealth"] is guards.guard_browser_route_sync
 
     async def route(pattern, handler):
         installed["crawl4ai"] = handler
@@ -608,9 +608,7 @@ def test_migration_sets_aside_saved_offers_and_can_be_undone(monkeypatch):
 
 # ── Finding 8: every fetcher itself refuses a refused address, without sending a request ──
 
-REFUSED = ["https://www.amazon.in/dp/B0TEST", "https://www.flipkart.com/p/x", "http://127.0.0.1:6379/",
-           "http://169.254.169.254/latest/meta-data/", "file:///etc/passwd",
-           "https://amzn.in/d/abc", "https://fkrt.it/abc"]
+REFUSED = ["http://127.0.0.1:6379/", "http://169.254.169.254/latest/meta-data/", "file:///etc/passwd"]
 
 
 @pytest.fixture
@@ -646,6 +644,7 @@ async def test_every_fetcher_refuses(network, monkeypatch, url):
     from app.fetch import robots
     from app.fetch.alterlab import AlterLabProvider
     from app.fetch.guards import ServerFetchRefused
+    from app.fetch.orchestrator import FetchOrchestrator
     from app.fetch.providers import LocalProvider
     from app.fetch.stores import InMemoryUsageStore
     from app.scrapers import base_scraper
@@ -660,13 +659,15 @@ async def test_every_fetcher_refuses(network, monkeypatch, url):
 
     local = await LocalProvider().fetch(url)
     assert local.html is None and local.error.startswith("refused:")
-    paid = await AlterLabProvider(InMemoryUsageStore(), api_key="k", enabled=True).fetch(url)
+    paid = await AlterLabProvider(InMemoryUsageStore(), api_key=PLACEHOLDER, enabled=True).fetch(url)
     assert paid.html is None and paid.error.startswith("refused:")
     with pytest.raises(ServerFetchRefused):
         await GenericScraper().fetch_page(url)
-    assert universal_scraper._tier0_json_sync(url) == (0, None)
-    assert universal_scraper._tier1_fetch_sync(url)[2] == ""
-    assert (await universal_scraper._tier2_stealthy_fetch(url))[2] == ""
+    engine = FetchOrchestrator(cache_ttl_s=0)
+    assert (await engine.fetch(url)).error.startswith("refused:")
+    for tier_fetch in (engine._http, engine._session, engine._browser):
+        with pytest.raises(ServerFetchRefused):
+            await tier_fetch(url, None, "html")
     assert (await universal_scraper.extract_from_url(url))[0] is None
     assert live_terms_engine._fast_http_tc_text_sync(url) == ""
     assert await live_terms_engine._crawl_fit_markdown(url) == ""

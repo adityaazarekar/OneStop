@@ -282,7 +282,7 @@ async def launch_compare_all_stores_job(
     from app.services.quick_commerce_engine import sanitize_pincode
 
     pin = sanitize_pincode(pincode)
-    payload_dict = payload.model_dump(mode="json")
+    payload_dict = {**payload.model_dump(mode="json"), "pincode": pin}  # store search prices by this pincode
     loc = {"pincode": pin}
 
     async def _runner() -> None:
