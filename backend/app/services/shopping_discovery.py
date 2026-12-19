@@ -464,6 +464,18 @@ def store_label(url: str) -> str:
     return STORE_LABELS.get(root) or root.split(".")[0].replace("-", " ").title()
 
 
+def strip_store_name(title: str, url: str) -> str:
+    """Drop a trailing "| SHOP NAME" so the shop's own name is not read as a variant of the product."""
+    shop = re.sub(r"[^a-z0-9]+", "", extract_root_domain(url).split(".")[0].lower())
+    parts = re.split(r"(\s+[|\-–—]\s+)", title or "")
+    while len(parts) > 1:
+        last = re.sub(r"[^a-z0-9]+", "", parts[-1].lower())
+        if last and last not in (shop, shop + "in", shop + "com"):
+            break
+        parts = parts[:-2]
+    return "".join(parts)
+
+
 def _codes_in(*texts: str | None) -> set[str]:
     """Model codes named in URL slugs, titles or SKUs."""
     return extract_model_codes(re.sub(r"[/_.\-\(\)\[\]]", " ", " ".join(t or "" for t in texts)))
@@ -511,7 +523,7 @@ async def discover_stores(
 
     # Pincode is in the key: store-search prices depend on where the order is delivered
     key_src = "|".join((query.lower(), payload.retailer, payload.title.lower(), payload.pincode or ""))
-    cache_key = f"discover:v8:{hashlib.sha256(key_src.encode()).hexdigest()}"
+    cache_key = f"discover:v9:{hashlib.sha256(key_src.encode()).hexdigest()}"
     r = redis_client or await _get_redis()
     if r is not None:
         try:
@@ -590,6 +602,7 @@ async def discover_stores(
             return
 
         def _classify(title: str):
+            title = strip_store_name(title, url)
             return classify_store_candidate(
                 payload.title,
                 title,
@@ -634,6 +647,7 @@ async def discover_stores(
             source=cand.get("source", "searxng"),
             store_bucket=gate.bucket,
             variant_diff_badges=gate.badges,
+            variant_note=gate.variant_note,
         )
         # Appended here (not after gather) so a slow store cannot discard the finished ones
         quotes.append(quote)

@@ -622,6 +622,12 @@ async def match_or_create(
                     existing_prod.brand = brand
                 if (existing_prod.model_name or "").strip().lower() in {"", "add to your order", "unknown", "generic"} and model_name.lower() not in {"", "add to your order"}:
                     existing_prod.model_name = model_name
+                # Same store page, same title: take RAM the first read missed
+                saved = existing_prod.variant_specs or {}
+                if specs.get("ram_gb") and not saved.get("ram_gb") and _same_identity(
+                    model_name, {**specs, "ram_gb": None}, existing_prod.model_name, {**saved, "ram_gb": None}
+                ):
+                    existing_prod.variant_specs = {**saved, "ram_gb": specs["ram_gb"]}
                 # A shared SKU does not prove the saved link to this product was right: re-check it.
                 confidence = 1.0 if _same_identity(
                     model_name, specs, existing_prod.model_name, existing_prod.variant_specs or {}

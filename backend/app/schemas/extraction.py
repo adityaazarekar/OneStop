@@ -138,6 +138,7 @@ class CompetitorQuote(BaseModel):
     source: str | None = None  # "extension_offscreen" | "searxng" | "serper"
     store_bucket: Literal["exact_match", "unverified", "lesser_known_store", "variant_mismatch"] = "exact_match"
     variant_diff_badges: list[str] = Field(default_factory=list)
+    variant_note: str | None = None  # same model in another finish: shown with this label, never wins
     eta_label: str | None = None
     unit_price_label: str | None = None
     match_reasons: list[str] = Field(default_factory=list)
@@ -444,6 +445,7 @@ class StoreRankingChoice(BaseModel):
     is_overall_winner: bool = False
     store_bucket: Literal["exact_match", "unverified", "lesser_known_store", "variant_mismatch"] = "unverified"
     variant_diff_badges: list[str] = Field(default_factory=list)
+    variant_note: str | None = None  # same model in another finish: shown with this label, never wins
     eta_label: str = "Delivery not stated"
     unit_price_label: str | None = None
     match_reasons: list[str] = Field(default_factory=list)

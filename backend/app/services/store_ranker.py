@@ -170,6 +170,7 @@ def rank_stores_fairly(
         # Determine bucket & dynamic variant diff badges
         bucket = getattr(q, "store_bucket", "exact_match") or "exact_match"
         diff_badges = list(getattr(q, "variant_diff_badges", None) or [])
+        variant_note = getattr(q, "variant_note", None)
         q_in_stock = bool(getattr(q, "in_stock", True))
         q_price = float(q.listed_price or 0.0)
 
@@ -212,7 +213,7 @@ def rank_stores_fairly(
             gate = gate_live_candidate(target, q, legacy_bucket=bucket, legacy_badges=diff_badges)
             if gate.bucket == "rejected":
                 continue
-            bucket, diff_badges = gate.bucket, gate.badges
+            bucket, diff_badges, variant_note = gate.bucket, gate.badges, gate.variant_note
         elif bucket in ("exact_match", "lesser_known_store"):
             bucket = "unverified"  # nothing to check it against
 
@@ -250,6 +251,7 @@ def rank_stores_fairly(
                 is_overall_winner=False,
                 store_bucket=bucket,  # type: ignore[arg-type]
                 variant_diff_badges=diff_badges,
+                variant_note=variant_note if "Outlier Price" not in diff_badges else None,
                 eta_label=_infer_eta_label(ret_norm, q_in_stock, getattr(q, "eta_label", None)),
             )
         )

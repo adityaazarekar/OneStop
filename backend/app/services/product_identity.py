@@ -662,6 +662,11 @@ def _generations(title: str) -> set[str]:
     return set(re.findall(r"\bgen(?:eration)?\s*(\d+)\b", t)) | set(re.findall(r"\b(\d+)(?:st|nd|rd|th)?\s*gen(?:eration)?\b", t))
 
 
+def _is_se_model(title: str) -> bool:
+    """'Note 15 SE' / 'Note 15 5G SE' is a separate model from 'Note 15', not a variant of it."""
+    return bool(re.search(r"\b[a-z]?\d{1,4}\s+(?:[45]g\s+)?se\b", (title or "").lower()))
+
+
 def _format_diff_badge(attr_key: str, cand_val: str) -> str:
     """Format an auto-generated human-readable variant diff badge from `(attr_key, cand_val)`."""
     v_clean = cand_val.strip()
@@ -747,6 +752,8 @@ def compare_product_identities(
         same_model = bool(t_strong) or not (t_codes and c_codes) or bool(t_codes & c_codes)
     if _generations(t_title) != _generations(c_title):
         t_codes, c_codes, same_model = _generations(t_title), _generations(c_title), False
+    if _is_se_model(t_title) != _is_se_model(c_title):
+        t_codes, c_codes, same_model = {t_title[:60]}, {c_title[:60]}, False
     if not same_model:
         return StoreBucketDecision(
             accepted=False,

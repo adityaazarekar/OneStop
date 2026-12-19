@@ -217,6 +217,11 @@ class FlipkartScraper(BaseScraper):
         variant_specs = state_data.get("specs") or {}
         if not variant_specs:
             variant_specs = self._extract_specs_fast(title, tree)
+        if "ram_gb" not in variant_specs:
+            # The heading reads "<title> (8 GB RAM)". Anchored to this title so a suggested phone's RAM is never used.
+            ram_m = re.search(re.escape(title) + r"\s*\((\d{1,2})\s*GB\s*RAM\)", html, re.I)
+            if ram_m:
+                variant_specs["ram_gb"] = int(ram_m.group(1))
 
         return ClientPayload(
             retailer="flipkart",

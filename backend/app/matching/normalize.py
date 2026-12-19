@@ -270,6 +270,9 @@ def parse_ram_and_storage(
         return out
 
     combo_m = _RAM_STORAGE_COMBO_RE.search(raw)
+    # "256 GB, 12 GB RAM" lists storage first: leave it to the labelled patterns below
+    if combo_m and combo_m.group(3).upper() == "GB" and Decimal(combo_m.group(1)) > Decimal(combo_m.group(2)):
+        combo_m = None
     if combo_m:
         ram_val = Decimal(combo_m.group(1))
         stor_num = Decimal(combo_m.group(2))

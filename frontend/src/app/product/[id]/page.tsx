@@ -290,6 +290,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
           is_overall_winner: false,
           store_bucket: q.store_bucket || "unverified",
           variant_diff_badges: q.variant_diff_badges || [],
+          variant_note: q.variant_note || null,
           eta_label: q.eta_label || (q.in_stock === false ? "Out of stock" : "Delivery not stated"),
         };
         setLiveStores((prev) => (prev.some((s) => s.url === row.url) ? prev : [...prev, row]));
@@ -487,17 +488,19 @@ export default function ProductDecisionPage({ params }: PageProps) {
     inStock: boolean;
     isBest: boolean;
     isQuick: boolean;
+    variantNote: string | null;
     url: string;
   };
 
-  // Only confirmed exact variants are compared; other variants and unconfirmed listings are listed apart
+  // Only confirmed exact variants are compared. The same model in another finish is shown beside them with a
+  // label but cannot be best; everything else is listed apart.
   const isConfirmedVariant = (s: StoreRankingChoice) =>
     s.store_bucket === "exact_match" || s.store_bucket === "lesser_known_store";
-  const otherVariantStores = allStores.filter((s) => !isConfirmedVariant(s));
+  const otherVariantStores = allStores.filter((s) => !isConfirmedVariant(s) && !s.variant_note);
 
   const unifiedRows: UnifiedRow[] = [
     ...allStores
-      .filter(isConfirmedVariant)
+      .filter((s) => isConfirmedVariant(s) || s.variant_note)
       .map((s) => {
         const price = s.best_user_card_net_price ?? s.effective_price ?? s.listed_price;
         const eta = s.eta_label || (s.in_stock === false ? "Out of stock" : "Delivery not stated");
@@ -511,6 +514,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
           inStock: s.in_stock !== false,
           isBest: false,
           isQuick: false,
+          variantNote: isConfirmedVariant(s) ? null : s.variant_note || null,
           url: s.url,
         };
       }),
@@ -524,16 +528,19 @@ export default function ProductDecisionPage({ params }: PageProps) {
       inStock: qc.in_stock,
       isBest: false,
       isQuick: true,
+      variantNote: null,
       url: qc.url,
     })),
   ].sort((a, b) => {
     if (a.inStock !== b.inStock) return a.inStock ? -1 : 1;
+    if (!a.variantNote !== !b.variantNote) return a.variantNote ? 1 : -1;
     return a.price - b.price;
   });
 
   // Quick-commerce rows have not passed the variant check, so they never win
-  const cheapest = unifiedRows.find((r) => r.inStock && !r.isQuick);
+  const cheapest = unifiedRows.find((r) => r.inStock && !r.isQuick && !r.variantNote);
   if (cheapest) cheapest.isBest = true;
+  const verifiedCount = unifiedRows.filter((r) => !r.isQuick && !r.variantNote).length;
 
   // ── Chart Data ──
   const chartPoints = (history?.observations || []).map((pt, idx) => ({
@@ -674,7 +681,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
           <div>
             <h2 className="text-[20px] font-semibold text-text">Store comparison</h2>
             <p className="text-[13px] text-muted mt-0.5">
-              {`${unifiedRows.length} verified price${unifiedRows.length === 1 ? "" : "s"}`}
+              {`${verifiedCount} verified price${verifiedCount === 1 ? "" : "s"}`}
               {!pinOk && " · Set your pincode for delivery and quick delivery apps"}
             </p>
           </div>
@@ -750,6 +757,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
                             {row.isQuick && <Badge tone="neutral">Quick</Badge>}
                           </div>
                           <div className="text-[12px] text-muted">{row.subtext}</div>
+                          {row.variantNote && <div className="text-[12px] text-warn">{row.variantNote}</div>}
                         </Td>
                         <Td className="font-mono font-medium tabular-nums text-text">
                           {formatINR(row.price)}
@@ -808,6 +816,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
                           {row.isQuick && <Badge tone="neutral">Quick</Badge>}
                         </div>
                         <div className="text-[12px] text-muted truncate">{row.subtext}</div>
+                        {row.variantNote && <div className="text-[12px] text-warn">{row.variantNote}</div>}
                       </div>
                       <div className="font-mono text-[15px] font-semibold tabular-nums text-text flex-shrink-0">
                         {formatINR(row.price)}

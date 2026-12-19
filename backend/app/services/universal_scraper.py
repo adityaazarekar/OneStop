@@ -1052,6 +1052,7 @@ def payload_to_competitor_quote(
     source: str = "searxng",
     store_bucket: str = "exact_match",
     variant_diff_badges: list[str] | None = None,
+    variant_note: str | None = None,
 ) -> CompetitorQuote:
     return CompetitorQuote(
         retailer=payload.retailer,
@@ -1072,4 +1073,5 @@ def payload_to_competitor_quote(
         source=source,
         store_bucket=store_bucket,  # type: ignore[arg-type]
         variant_diff_badges=variant_diff_badges or [],
+        variant_note=variant_note,
     )

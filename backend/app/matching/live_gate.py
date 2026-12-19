@@ -15,15 +15,36 @@ neutralised and only its attribute verdicts are used.
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import urlparse
 
 from app.matching.comparator import decide
-from app.matching.contracts import AttrDiff, Verdict
+from app.matching.contracts import Attr, AttrDiff, AttrKind, Evidence, Source, VariantSpec, Verdict
 from app.matching.spec_builder import build_variant_spec
 
 # Store-local identifiers: another store never shows Amazon's ASIN, so "not stated" is not doubt.
 _STORE_LOCAL_ATTRS = frozenset({"asin", "fsn"})
+
+# Established retailers label every non-new item in its title or link, so a listing there that says
+# nothing is new. Any other shop must state the condition itself.
+_STATES_NON_NEW_DOMAINS = (
+    "amazon.in", "flipkart.com", "croma.com", "reliancedigital.in", "vijaysales.com",
+    "tatacliq.com", "jiomart.com", "myntra.com", "ajio.com", "nykaa.com",
+)
+_NON_NEW_RE = re.compile(
+    r"\b(?:refurb\w*|renewed|reconditioned|pre[\s\-_]?owned|second[\s\-_]?hand|used|open[\s\-_]?box|unboxed)\b", re.I
+)
+
+# A listing that differs only in these is still the same model in another finish.
+_FINISH_ATTRS = frozenset({"color"})
+# Extra detail that may be missing on the user's page without making the listing a different product.
+_EXTRA_DETAIL_ATTRS = frozenset({"ram"})
+# Legacy badges that are not the name of a finish ("Pro Tier", "Outlier Price").
+_NOT_A_FINISH_RE = re.compile(
+    r"\d|\b(?:tier|price|standard|pack|set|combo|refurb\w*|renewed|used|box|edition|wi-?fi|cellular|lte|gps)\b", re.I
+)
 
 _BUCKET_RANK = {"rejected": 3, "variant_mismatch": 2, "unverified": 1, "lesser_known_store": 0, "exact_match": 0}
 
@@ -50,6 +71,9 @@ class GateResult:
     bucket: str
     badges: list[str] = field(default_factory=list)
     reasons: list[str] = field(default_factory=list)
+    # Set when the listing is the same model in another finish, or only states extra detail.
+    # It is shown next to the confirmed prices with this text, and never wins.
+    variant_note: str | None = None
 
 
 def _label(name: str) -> str:
@@ -82,6 +106,72 @@ def _as_payload(obj: Any) -> Any:
     )
 
 
+def _assume_new_at_established_retailer(src: VariantSpec, cand: VariantSpec, payload: Any) -> VariantSpec:
+    """Fill a missing condition with "new" for established retailers whose title and link name no other."""
+    wanted = src.attrs.get("condition")
+    if wanted is None or wanted.norm != "new" or "condition" in cand.attrs:
+        return cand
+    url = getattr(payload, "url", "") or ""
+    host = (urlparse(url).hostname or "").lower()
+    if not any(host == d or host.endswith("." + d) for d in _STATES_NON_NEW_DOMAINS):
+        return cand
+    text = f"{getattr(payload, 'title', '') or ''} {re.sub(r'[/_-]+', ' ', urlparse(url).path)}"
+    if _NON_NEW_RE.search(text):
+        return cand
+    condition = Attr(
+        name="condition", kind=AttrKind.ENUM, raw="new", norm="new",
+        evidence=Evidence(source=Source.TITLE_PARSE, span="", confidence=0.8),
+    )
+    return cand.model_copy(update={"attrs": {**cand.attrs, "condition": condition}})
+
+
+def _read_colour_named_like_source(src: VariantSpec, cand: VariantSpec, payload: Any) -> VariantSpec:
+    """Read a marketing colour the parser does not know ("Frost") when the listing's title names the same one.
+
+    It must be a whole part of the title, so "Black" is not found in "Black Titanium"."""
+    wanted = src.attrs.get("color")
+    if wanted is None or not wanted.raw or "color" in cand.attrs:
+        return cand
+    parts = re.split(r"\s*[,;/|()\[\]]\s*|\s+[-–—]\s+", (getattr(payload, "title", "") or ""))
+    name = " ".join(wanted.raw.casefold().split())
+    hit = next((p for p in parts if " ".join(p.casefold().split()) == name), None)
+    if hit is None:
+        return cand
+    colour = wanted.model_copy(
+        update={"raw": hit, "evidence": Evidence(source=Source.TITLE_PARSE, span=hit, confidence=0.9)}
+    )
+    return cand.model_copy(update={"attrs": {**cand.attrs, "color": colour}})
+
+
+def _variant_note(diffs: list[AttrDiff], legacy_badges: list[str], src: VariantSpec) -> str | None:
+    """Label for a listing whose only differences are its finish or detail the user's page leaves out.
+
+    Returns None when anything else differs or is unconfirmed, including a colour nobody states."""
+    notes: list[str] = []
+    finish_stated = False
+    for d in diffs:
+        if d.name in _FINISH_ATTRS and d.source_value:
+            if d.cand_value:
+                finish_stated = True
+                notes.append(f"{_label(d.name)}: {d.cand_value.title()} (you picked {d.source_value.title()})")
+        elif d.name in _EXTRA_DETAIL_ATTRS and d.cand_value and not d.source_value:
+            notes.append(_badge(d))
+        else:
+            return None
+    if any(_NOT_A_FINISH_RE.search(b) for b in legacy_badges):
+        return None
+    finish_open = any(d.name in _FINISH_ATTRS for d in diffs)
+    if finish_open and not finish_stated:
+        # The title names an option the colour parser does not know ("Pistachio")
+        if len(legacy_badges) != 1:
+            return None
+        picked = src.attrs["color"].raw if "color" in src.attrs else ""
+        notes.insert(0, f"{legacy_badges[0]} (you picked {picked.title()})")
+    elif legacy_badges and not finish_stated:
+        return None
+    return " · ".join(notes) or None
+
+
 def gate_live_candidate(
     source_payload: Any,
     cand_payload: Any,
@@ -100,6 +190,8 @@ def gate_live_candidate(
     neutral = {"brand": None, "product_type": None, "core_model": "x"}
     src = src.model_copy(update=neutral)
     cand = cand.model_copy(update=neutral)
+    cand = _assume_new_at_established_retailer(src, cand, cand_payload)
+    cand = _read_colour_named_like_source(src, cand, cand_payload)
     dec = decide(src, cand)
 
     if dec.bucket.value == "rejected":
@@ -129,7 +221,10 @@ def gate_live_candidate(
             badges.append(b)
     if gtin_conflict and "Barcode conflicts with listed specs" not in badges:
         badges.append("Barcode conflicts with listed specs")
-    return GateResult(bucket, badges, list(dec.reasons))
+    note = None
+    if bucket in ("variant_mismatch", "unverified") and not gtin_conflict and "pack_config_differs" not in dec.reasons:
+        note = _variant_note(mismatches + unknowns, legacy_badges, src)
+    return GateResult(bucket, badges, list(dec.reasons), note)
 
 
 def title_variant_alignment(source_payload: Any, url: str, title: str) -> int:
