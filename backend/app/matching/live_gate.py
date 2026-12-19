@@ -40,10 +40,10 @@ _NON_NEW_RE = re.compile(
 # A listing that differs only in these is still the same model in another finish.
 _FINISH_ATTRS = frozenset({"color"})
 # Extra detail that may be missing on the user's page without making the listing a different product.
-_EXTRA_DETAIL_ATTRS = frozenset({"ram"})
+_EXTRA_DETAIL_ATTRS = frozenset({"ram", "color"})
 # Legacy badges that are not the name of a finish ("Pro Tier", "Outlier Price").
 _NOT_A_FINISH_RE = re.compile(
-    r"\d|\b(?:tier|price|standard|pack|set|combo|refurb\w*|renewed|used|box|edition|wi-?fi|cellular|lte|gps)\b", re.I
+    r"\d|\b(?:tier|model|price|standard|pack|set|combo|refurb\w*|renewed|used|box|edition|wi-?fi|cellular|lte|gps)\b", re.I
 )
 
 _BUCKET_RANK = {"rejected": 3, "variant_mismatch": 2, "unverified": 1, "lesser_known_store": 0, "exact_match": 0}
@@ -160,7 +160,7 @@ def _variant_note(diffs: list[AttrDiff], legacy_badges: list[str], src: VariantS
             return None
     if any(_NOT_A_FINISH_RE.search(b) for b in legacy_badges):
         return None
-    finish_open = any(d.name in _FINISH_ATTRS for d in diffs)
+    finish_open = any(d.name in _FINISH_ATTRS and d.source_value for d in diffs)
     if finish_open and not finish_stated:
         # The title names an option the colour parser does not know ("Pistachio")
         if len(legacy_badges) != 1:

@@ -656,10 +656,93 @@ def _same_object_priced_alike(
     return bool(t_words) and t_words[-1] in c_words and bool(t_codes) and t_codes <= _extract_core_alphanumeric_model_codes(c_title)
 
 
+def _codes_anywhere(title: str) -> set[str]:
+    """Model codes in the whole title; `extract_model_codes` stops at the first bracket."""
+    return extract_model_codes(title) | extract_model_codes(re.sub(r"[()\[\]]", " ", title or ""))
+
+
+def _unnamed_object_with_same_words(
+    candidate: CanonicalProductIdentity, t_title: str, c_title: str, price: float | None, ref: float | None
+) -> bool:
+    """Size-first titles ("Samsung 108 cm (43 inches) Crystal 4K Smart LED TV, UA43U8100F") give no object word.
+    Let one through when it names a model code, shares most words and costs about the same; the code then
+    decides whether it can be confirmed."""
+    if candidate.product_type != "primary_item" or not (price and ref and 0.5 <= price / ref <= 2.0):
+        return False
+    return bool(_codes_anywhere(c_title)) and fuzz.token_set_ratio(t_title.lower(), c_title.lower()) >= 70
+
+
 def _generations(title: str) -> set[str]:
     """'Gen 2', '2nd Gen', '5th Generation' name different models of the same line."""
     t = (title or "").lower()
     return set(re.findall(r"\bgen(?:eration)?\s*(\d+)\b", t)) | set(re.findall(r"\b(\d+)(?:st|nd|rd|th)?\s*gen(?:eration)?\b", t))
+
+
+# A number followed by one of these counts something; it does not name a model.
+_COUNTED_NOUN = (r"(?:gb|tb|mb|w|watts?|kw|v|volts?|mah|hz|ml|l|ltr|lit(?:re|er)s?|kg|g|gm|grams?|mm|cm|m|inch(?:es)?|ton|stars?|"
+                 r"jars?|packs?|pcs|pieces?|blocks?|hrs?|hours?|mp|years?|y|in|x|days?|burners?|blades?|mics?|speeds?)\b")
+_LINE_NUMBER_RE = re.compile(rf"\b([a-z][a-z'’+\-]*)\s+(\d{{1,3}})\b(?!\s*[.\-]?\s*{_COUNTED_NOUN})(?!\.\d*[1-9])")
+_NOT_A_LINE_WORD = {"gen", "generation", "series", "pack", "set", "of", "with", "and", "for", "size", "uk", "us", "eu",
+                    "men", "women", "mens", "womens", "kids", "model", "no", "number", "version", "the", "new"}
+
+
+def _title_words(title: str) -> list[str]:
+    return [re.sub(r"['’]s?$", "", w) for w in re.findall(r"[a-z0-9][a-z0-9'’+]*", (title or "").lower())]
+
+
+def _short_codes(title: str) -> set[str]:
+    """Chip-style names ("M4", "K2"): the same line with another one is another product."""
+    return set(re.findall(r"\b[a-z]\d\b", (title or "").lower()))
+
+
+def different_product_line(t_title: str, c_title: str, brand: str) -> str | None:
+    """Reason when both titles share a brand or number but name another line, else None.
+
+    "Redmi 15" is not "Redmi Note 15", "iPad Air M4" is not "MacBook Air M4", and M2 is not M4."""
+    brand_words = set(_title_words(brand))
+    t_words, c_words = _title_words(t_title), _title_words(c_title)
+
+    def line_of(title: str) -> dict[str, str]:
+        head = re.split(r"[(\[|]", (title or "").lower())[0]
+        return {n: re.sub(r"['’]s?$", "", w) for w, n in reversed(_LINE_NUMBER_RE.findall(head))}
+
+    t_line, c_line = line_of(t_title), line_of(c_title)
+    for n, word in t_line.items():
+        other = c_line.get(n)
+        if other is None or other == word:
+            continue
+        missing = word not in brand_words | _NOT_A_LINE_WORD and word not in c_words
+        extra = other not in brand_words | _NOT_A_LINE_WORD and other not in t_words
+        if missing or extra:
+            return f"{word} {n} vs {other} {n}"
+
+    t_short, c_short = _short_codes(t_title), _short_codes(c_title)
+    if t_short and c_short and not t_short & c_short:
+        return f"{sorted(t_short)} vs {sorted(c_short)}"
+
+    if brand_words and not model_codes_match(extract_model_codes(t_title), extract_model_codes(c_title)):
+        def first_word(words: list[str]) -> str | None:
+            if not words or words[0] not in brand_words:
+                return None
+            return next((w for w in words if w not in brand_words and w.isalpha() and len(w) > 2
+                         and w not in _NOT_A_LINE_WORD and not re.fullmatch(_COUNTED_NOUN, w)), None)
+
+        t_first, c_first = first_word(t_words), first_word(c_words)
+        if t_first and c_first and t_first not in c_words and c_first not in t_words:
+            return f"{t_first} vs {c_first}"
+    return None
+
+
+def names_a_model(title: str) -> bool:
+    """True when a title carries any model name or number, not only sizes, counts and colours."""
+    head = re.split(r"[(\[|]", (title or "").lower())[0]
+    return bool(
+        _codes_anywhere(title)
+        or _short_codes(title)
+        or _LINE_NUMBER_RE.search(head)
+        or any(re.search(r"[a-z]", c) and not re.fullmatch(rf"\d+{_COUNTED_NOUN}", c)
+               for c in _extract_core_alphanumeric_model_codes(title))
+    )
 
 
 def _is_se_model(title: str) -> bool:
@@ -680,6 +763,30 @@ def _format_diff_badge(attr_key: str, cand_val: str) -> str:
     if k_clean in v_clean.lower():
         return v_clean.title()
     return f"{v_clean.title()} {k_clean.replace('_', ' ').title()}"
+
+
+# Words that, right after the model number, name a sibling model ("11 Pro XL", "PIC 20 Neo")
+_TIER_AFTER_NUMBER = r"(?:\.0)?\b[\s\-]*((?:(?:pro|max|xl|plus|mini|lite|ultra|neo|wiz|fe|fold)\b[\s\-]*)*)"
+
+
+def sibling_model_tier(target_title: str, candidate_title: str) -> str | None:
+    """
+    For the same model number, return how the candidate's tier differs ("Pro XL", "Neo", "Standard"),
+    or None when the tiers agree or the two titles do not share a model number.
+    """
+    anchor = re.search(r"\b([a-z]?\d{1,4})\b(?!\s*(?:gb|tb|w|watts?|ml|l|kg|g|mm|cm|inch)\b)", target_title.lower())
+    if not anchor:
+        return None
+    pattern = rf"\b{anchor.group(1)}{_TIER_AFTER_NUMBER}"
+    t_hit = re.search(pattern, target_title.lower())
+    c_hit = re.search(pattern, candidate_title.lower())
+    if not t_hit or not c_hit:
+        return None
+    t_tier = " ".join(re.findall(r"[a-z]+", t_hit.group(1)))
+    c_tier = " ".join(re.findall(r"[a-z]+", c_hit.group(1)))
+    if t_tier == c_tier:
+        return None
+    return c_tier.upper() if c_tier in ("xl", "fe") else (c_tier.title().replace("Xl", "XL") or "Standard")
 
 
 def compare_product_identities(
@@ -727,11 +834,25 @@ def compare_product_identities(
                 reject_reason=f"Brand mismatch ({target.brand} vs {candidate.brand})",
             )
 
+    # Sibling models of the same line are offered as labelled variants, never as the same product
+    tier = sibling_model_tier(t_title, c_title)
+    if tier and not (
+        target.product_type.startswith("accessory_or_part:")
+        or candidate.product_type.startswith("accessory_or_part:")
+    ):
+        return StoreBucketDecision(
+            accepted=True,
+            bucket="variant_mismatch",
+            match_score=60.0,
+            variant_diff_badges=[f"{tier} model"],
+        )
+
     # 2. Product Type / Object Class check (universally rejects accessories/parts/unrelated items)
     if not (
         _product_types_compatible(target.product_type, candidate.product_type, t_title, c_title)
         or _names_whole_model(target, candidate, t_title, c_title)
         or _same_object_priced_alike(target, candidate, t_title, c_title, candidate_price, reference_median_price)
+        or _unnamed_object_with_same_words(candidate, t_title, c_title, candidate_price, reference_median_price)
     ):
         return StoreBucketDecision(
             accepted=False,
@@ -752,6 +873,9 @@ def compare_product_identities(
         same_model = bool(t_strong) or not (t_codes and c_codes) or bool(t_codes & c_codes)
     if _generations(t_title) != _generations(c_title):
         t_codes, c_codes, same_model = _generations(t_title), _generations(c_title), False
+    other_line = different_product_line(t_title, c_title, target.brand or "")
+    if other_line:
+        t_codes, c_codes, same_model = {other_line.split(" vs ")[0]}, {other_line.split(" vs ")[-1]}, False
     if _is_se_model(t_title) != _is_se_model(c_title):
         t_codes, c_codes, same_model = {t_title[:60]}, {c_title[:60]}, False
     if not same_model:
@@ -808,6 +932,11 @@ def compare_product_identities(
             variant_diff_badges=diff_badges,
             match_score=round(max(50.0, rf_score - 20.0), 1),
         )
+
+    # The other way round: your page names no model at all, so this one cannot be confirmed as it.
+    c_named = _codes_anywhere(c_title)
+    if c_named and not names_a_model(t_title):
+        diff_badges.append(f"Model {max(c_named, key=len).upper()} (your page names no model)")
 
     # 5. Price missing or extreme outlier check
     if candidate_price is None or candidate_price <= 0:

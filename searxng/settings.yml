@@ -4,7 +4,7 @@ general:
   instance_name: "OneStop SearXNG"
 
 search:
-  safe_search: 0
+  safe_search: 2
   autocomplete: ""
   default_lang: "en-IN"
   formats:
@@ -24,8 +24,9 @@ engines:
     disabled: false
   - name: bing
     disabled: false
+  # Answers every query with a CAPTCHA or a timeout, which holds each search for 6 seconds
   - name: duckduckgo
-    disabled: false
+    disabled: true
   - name: brave
     disabled: false
   - name: startpage

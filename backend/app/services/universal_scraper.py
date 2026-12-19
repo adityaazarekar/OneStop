@@ -28,6 +28,7 @@ from app.fetch.guards import server_fetch_refusal
 from app.schemas.extraction import ClientPayload, CompetitorQuote, LiveOfferRaw
 from app.services.product_identity import extract_model_codes
 from app.services.product_matcher import (
+    brand_from_own_store,
     extract_clean_brand,
     extract_variant_specs_from_title,
     is_generic_or_invalid_listing,
@@ -50,6 +51,7 @@ BLOCKED_NON_RETAILER_DOMAINS = (
     "compare.buyhatke.com",
     "keepa.com",
     "inrdeals.com",
+    "pakkaprice.com",
     "camelcamelcamel.com",
     "mysmartprice.com",
     "91mobiles.com",
@@ -103,6 +105,7 @@ BLOCKED_NON_RETAILER_DOMAINS = (
 
 BLOCKED_DOMAIN_KEYWORDS = (
     "pricehistory",
+    "pakkaprice",
     "pricebefore",
     "pricetracker",
     "buyhatke",
@@ -676,6 +679,9 @@ def parse_html_to_payload(
             in_stock = adapter.in_stock.value == "in_stock"
 
     clean_brand = extract_clean_brand(None, title, jsonld_brand, domain=domain)
+    if clean_brand in ("", "Unknown"):
+        site_tag = soup.find("meta", attrs={"property": "og:site_name"})
+        clean_brand = brand_from_own_store(domain, (site_tag.get("content") or "") if site_tag else "") or clean_brand
     clean_seller = sanitize_seller_name(raw_seller, final_url, retailer)
     delivery_fee, handling_fee, bank_offers, coupons, live_offers = _extract_mandatory_fees_and_offers(soup)
 
@@ -816,6 +822,8 @@ def parse_shopify_product_json(
     domain = extract_domain(original_url)
     vendor = str(prod.get("vendor") or "").strip() or None
     brand = extract_clean_brand(vendor, full_title, domain=domain)
+    if brand in ("", "Unknown"):
+        brand = brand_from_own_store(domain) or brand
     seller = sanitize_seller_name(vendor, original_url, retailer)
     in_stock = bool(chosen.get("available", True))
     sku = str(chosen.get("sku") or chosen.get("id") or prod.get("id") or _extract_sku_from_url(original_url))[:64]

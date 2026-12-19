@@ -132,6 +132,27 @@ OFFICIAL_D2C_DOMAINS = (
 )
 
 
+_MULTI_BRAND_STORES = ("amazon", "flipkart", "croma", "reliance", "vijaysales", "tatacliq", "jiomart", "myntra", "ajio",
+                       "nykaa", "meesho", "snapdeal", "bigbasket", "blinkit", "zepto", "firstcry", "pepperfry", "shopsy")
+
+
+def brand_from_own_store(domain: str, site_name: str | None = None) -> str | None:
+    """Brand sites often leave the brand out of the title ("Men Light Grey Shirt" on Louis Philippe's own shop).
+
+    The site's own name is used only when the web address carries it too, and never for a multi-brand store."""
+    host = re.sub(r"^www\.", "", (domain or "").lower())
+    if not host or any(m in host.replace("-", "") for m in _MULTI_BRAND_STORES):
+        return None
+    label = host.split(".")[0].replace("-", "")
+    if not site_name:
+        return label.title() if len(label) > 2 else None
+    name = re.sub(r"\s+(?:india|online|official|store|shop|\.com|\.in)\b.*$", "", site_name.strip(), flags=re.I).strip()
+    squashed = re.sub(r"[^a-z0-9]+", "", name.lower())
+    if len(squashed) > 2 and (squashed.startswith(label) or label.startswith(squashed)):
+        return name[:50]
+    return None
+
+
 def extract_clean_brand(
     raw_brand: str | None = None,
     title: str | None = None,
@@ -173,6 +194,7 @@ def extract_clean_brand(
 
         # 3. Leading capitalized token(s) in title (e.g. "LG 1.5 Ton 5 Star..." or "Sony Bravia...")
         first_token = re.split(r"[\s\-|/,:(]+", t)[0].strip()
+        bare_token = re.sub(r"['’]s?$", "", first_token.lower())
         stop_first = {
             "new", "latest", "best", "buy", "combo", "pack", "set", "men", "women",
             "mens", "womens", "unisex", "kids", "boys", "girls", "mini", "pro",
@@ -183,6 +205,7 @@ def extract_clean_brand(
             first_token
             and 2 <= len(first_token) <= 24
             and first_token.lower() not in stop_first
+            and bare_token not in stop_first
             and not first_token.isdigit()
             and any(ch.isalpha() for ch in first_token)
         ):

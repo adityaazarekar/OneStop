@@ -101,7 +101,9 @@ function StoreChip({ store }: { store: StoreProgress }) {
       {found && store.price ? (
         <span className="font-mono tabular-nums">{formatINR(store.price)}</span>
       ) : !active && !waiting ? (
-        <span>· {STATUS_TEXT[store.status]}</span>
+        <span>
+          {(store.status === "different_variant" || store.status === "unconfirmed") && store.price ? ` ${formatINR(store.price)}` : ""} · {STATUS_TEXT[store.status]}
+        </span>
       ) : null}
     </li>
   );

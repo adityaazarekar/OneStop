@@ -63,7 +63,7 @@ from app.schemas.extraction import (
     TrustReportResponse,
     VaultItemResponse,
 )
-from app.scrapers import get_scraper, ScraperError
+from app.scrapers import GenericScraper, get_scraper, ScraperError
 from app.services.buy_wait_engine import get_buy_wait_verdict
 from app.services.card_optimizer import (
     CardLike,
@@ -86,6 +86,7 @@ from app.services.quick_commerce_engine import (
 from app.services.seller_forensics import analyze_dynamic_sellers, compute_trust_score
 from app.services.shopping_discovery import discover_stores
 from app.services.store_ranker import rank_stores_fairly
+from app.api.v1.savings import require_admin
 from app.matching.live_gate import gate_live_candidate
 from app.services.universal_scraper import extract_from_url, is_blocked_non_retailer_domain
 from app.services.vault_service import (
@@ -797,6 +798,15 @@ async def analyze_client_payload(
     )
 
 
+def _raise_if_not_a_product_page(tier_info: str) -> None:
+    """The page opened but has no product and price: the link is wrong, the store is not blocking us."""
+    if tier_info == "extraction_failed":
+        raise HTTPException(
+            status_code=422,
+            detail="No product with a price found on this page. Paste the link of a single product page.",
+        )
+
+
 @router.post("/analyze-url", response_model=AnalysisResponse)
 async def analyze_url(
     url: str = Query(..., description="Product URL to scrape"),
@@ -842,6 +852,7 @@ async def analyze_url(
                 redirect_ms=redirect_ms,
                 fetch_ms=u_ms,
             )
+        _raise_if_not_a_product_page(tier_info)
         raise HTTPException(
             status_code=502,
             detail=f"Live fetch failed ({tier_info}). Use Chrome Extension or App for ₹0 extraction.",
@@ -862,14 +873,20 @@ async def analyze_url(
         )
 
     scraper = get_scraper(canonical_url)
+    if isinstance(scraper, GenericScraper):
+        # The page was read and is not a product (e.g. a retired item that now opens its category page).
+        # The generic parser would take any number on it as the price.
+        _raise_if_not_a_product_page(tier_info)
     try:
         result: ScraperResult = await scraper.scrape(canonical_url)
     except ScraperError as exc:
+        _raise_if_not_a_product_page(tier_info)
         raise HTTPException(
             status_code=502,
             detail=f"Live fetch failed ({tier_info}; {exc}). Use Chrome Extension or App for ₹0 extraction.",
         )
     if not result.success or result.payload is None:
+        _raise_if_not_a_product_page(tier_info)
         raise HTTPException(
             status_code=502,
             detail=result.error or f"Scraper returned no data ({tier_info}). Use Extension/App instead.",
@@ -1632,7 +1649,7 @@ class DomainVerdictRequest(BaseModel):
     note: str | None = Field(default=None, max_length=500)
 
 
-@router.post("/domains/review")
+@router.post("/domains/review", dependencies=[Depends(require_admin)])
 async def set_domain_reputation(req: DomainVerdictRequest):
     """Human decision on a domain: `allow` (not an aggregator, skip the detector) or `deny` (never fetch)."""
     from app.discovery.domain_reputation import DbDomainReputationStore, refresh_snapshot

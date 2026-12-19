@@ -36,8 +36,10 @@ from app.services.product_identity import (
     extract_model_codes,
     induce_product_identity_sync,
     model_codes_match,
+    sibling_model_tier,
 )
 from app.services.product_matcher import (
+    _guess_category,
     classify_store_candidate,
     extract_clean_brand,
     extract_variant_specs_from_title,
@@ -131,13 +133,13 @@ def _is_candidate_shopping_url(url: str, current_domain: str) -> bool:
     if any(p in path for p in BLOCKED_URL_PATH_FRAGMENTS):
         return False
     # Homepages and listing pages never carry one product's price
-    if path in ("", "/") or LISTING_PATH_RE.search(path):
+    if path in ("", "/") or path.endswith("/s") or path.startswith("/q/") or LISTING_PATH_RE.search(path):
         return False
     return True
 
 
 def _candidate_quality_score(
-    cand: dict[str, Any], brand: str | None = None, model_codes: set[str] | None = None
+    cand: dict[str, Any], brand: str | None = None, model_codes: set[str] | None = None, query: str = ""
 ) -> tuple[int, int]:
     """
     Zero-Whitelist Universal Candidate Scoring (NO famous-site bias):
@@ -176,6 +178,9 @@ def _candidate_quality_score(
     if any(k in snippet for k in ("add to cart", "buy now", "add to bag", "in stock", "authorized reseller", "official store")):
         score += 10
 
+    # A sibling model (Pro, Neo...) is only worth a slot when the store offers nothing closer
+    if query and sibling_model_tier(query, cand.get("title", "")):
+        score -= 30
     is_major_marketplace = 1 if dom in ("amazon.in", "flipkart.com") else 0
     return (-score, is_major_marketplace)
 
@@ -193,6 +198,14 @@ def extract_root_domain(url: str) -> str:
     return extract_domain(url)
 
 
+_DEFAULT_STORES = "site:vijaysales.com OR site:tatacliq.com OR site:snapdeal.com"
+_CATEGORY_STORES = {
+    "fashion": "site:myntra.com OR site:ajio.com OR site:tatacliq.com",
+    "beauty": "site:nykaa.com OR site:myntra.com OR site:purplle.com",
+    "home": "site:pepperfry.com OR site:vijaysales.com OR site:tatacliq.com",
+}
+
+
 def build_store_lookup_queries(query: str, brand: str | None, model_codes: set[str]) -> list[tuple[str, str]]:
     """
     Short, plain queries. Engines that ignore long quoted/boolean queries (Bing returns
@@ -204,8 +217,9 @@ def build_store_lookup_queries(query: str, brand: str | None, model_codes: set[s
     return [
         ("searxng_plain", f"{query} price"),
         ("searxng_model", f"{core} buy price"),
-        ("searxng_stores_a", f"{core} site:amazon.in OR site:croma.com OR site:reliancedigital.in"),
-        ("searxng_stores_b", f"{core} site:vijaysales.com OR site:tatacliq.com OR site:jiomart.com"),
+        # Reliance Digital and JioMart are searched directly (discovery/store_search.py)
+        ("searxng_stores_a", f"{core} site:amazon.in OR site:flipkart.com OR site:croma.com"),
+        ("searxng_stores_b", f"{core} {_CATEGORY_STORES.get(_guess_category(query), _DEFAULT_STORES)}"),
     ]
 
 
@@ -253,7 +267,7 @@ async def _query_searxng_single(
                 "q": query_text,
                 "format": "json",
                 "language": "en-IN",
-                "safesearch": "0",
+                "safesearch": "2",
             },
             headers={"Accept": "application/json"},
         )
@@ -278,9 +292,10 @@ async def _query_searxng_single(
 async def _query_searxng(
     query: str, max_results: int = 16, *, brand: str | None = None, model_codes: set[str] | None = None
 ) -> list[dict[str, Any]]:
-    """Fire parallel plain + intent-targeted queries via self-hosted SearXNG."""
+    """Short store queries first. The long quoted ones run only when those find too little: every query
+    counts against the engines' rate limits, and a blocked engine finds nothing for anyone."""
     base = (settings.searxng_url or "http://localhost:8080").rstrip("/")
-    queries = build_store_lookup_queries(query, brand, model_codes or set()) + build_transactional_searxng_queries(query)
+    queries = build_store_lookup_queries(query, brand, model_codes or set())
     try:
         async with httpx.AsyncClient(timeout=9.0) as client:
             batches = await asyncio.gather(
@@ -296,10 +311,12 @@ async def _query_searxng(
                     combined.extend(b)
             # If the queries yielded very few usable store pages, run a clean broad fallback
             if sum(_is_candidate_shopping_url(h["url"], "") for h in combined) < 6:
-                fallback = await _query_searxng_single(
-                    client, base, f"{query} buy online India price", "searxng_broad", max_results=max_results
-                )
-                combined.extend(fallback)
+                more = [("searxng_broad", f"{query} buy online India price")]
+                more += build_transactional_searxng_queries(query)[:2]
+                for extra in await asyncio.gather(
+                    *[_query_searxng_single(client, base, q, tag, max_results=max_results) for tag, q in more]
+                ):
+                    combined.extend(extra)
             return combined
     except Exception as exc:
         logger.warning("SearXNG fan-out failed: %s", exc)
@@ -396,6 +413,23 @@ def title_conflicts(payload: ClientPayload, url: str, title: str) -> bool:
     return tier is not None and tier != extract_variant_specs_from_title(payload.title).get("tier")
 
 
+_COMMON_WORDS = frozenset("the and for with from new buy online price india best off sale men women mens womens kids".split())
+
+
+def shares_product_words(payload: ClientPayload, url: str, title: str) -> bool:
+    """Blocked search engines answer with unrelated pages (dictionaries, news, adult sites). A real store page
+    names the product, so its title and link must share whole words with it."""
+    if not title:
+        return True
+    words = lambda s: {w for w in re.findall(r"[a-z0-9]+", s.lower()) if len(w) > 1 and w not in _COMMON_WORDS}  # noqa: E731
+    wanted = words(f"{payload.brand if payload.brand and payload.brand != 'Unknown' else ''} {payload.title}")
+    if not wanted:
+        return True
+    shared = wanted & words(f"{title} {urlparse(url).path}")
+    need = 2 if _extract_core_alphanumeric_model_codes(payload.title) else 3
+    return len(shared) >= min(need, len(wanted))
+
+
 def names_target_model(payload: ClientPayload, url: str, title: str) -> bool:
     """A hit whose title and link name none of the product's model numbers (S24, 141, BT3221) is not about it."""
     codes = _extract_core_alphanumeric_model_codes(payload.title)
@@ -412,6 +446,7 @@ def select_diverse_candidates(
     max_stores: int = 15,
     model_codes: set[str] | None = None,
     source_payload: ClientPayload | None = None,
+    query: str = "",
 ) -> list[dict[str, Any]]:
     """
     Angle 3 & 4 — Filter blocked non-retailer domains, deduplicate by root domain via `tldextract`
@@ -431,6 +466,7 @@ def select_diverse_candidates(
         if source_payload is not None and (
             title_conflicts(source_payload, u, hit.get("title") or "")
             or not names_target_model(source_payload, u, hit.get("title") or "")
+            or not shares_product_words(source_payload, u, hit.get("title") or "")
         ):
             continue
         if source_payload is not None and "_variant_align" not in hit:
@@ -441,12 +477,12 @@ def select_diverse_candidates(
         if dom not in best_by_domain:
             best_by_domain[dom] = hit
         else:
-            if _candidate_quality_score(hit, brand, model_codes) < _candidate_quality_score(
-                best_by_domain[dom], brand, model_codes
+            if _candidate_quality_score(hit, brand, model_codes, query) < _candidate_quality_score(
+                best_by_domain[dom], brand, model_codes, query
             ):
                 best_by_domain[dom] = hit
 
-    ranked = sorted(best_by_domain.values(), key=lambda h: _candidate_quality_score(h, brand, model_codes))
+    ranked = sorted(best_by_domain.values(), key=lambda h: _candidate_quality_score(h, brand, model_codes, query))
     return ranked[:max_stores]
 
 
@@ -523,7 +559,7 @@ async def discover_stores(
 
     # Pincode is in the key: store-search prices depend on where the order is delivered
     key_src = "|".join((query.lower(), payload.retailer, payload.title.lower(), payload.pincode or ""))
-    cache_key = f"discover:v9:{hashlib.sha256(key_src.encode()).hexdigest()}"
+    cache_key = f"discover:v10:{hashlib.sha256(key_src.encode()).hexdigest()}"
     r = redis_client or await _get_redis()
     if r is not None:
         try:
@@ -561,6 +597,7 @@ async def discover_stores(
         max_stores=max_stores,
         model_codes=target_codes,
         source_payload=payload,
+        query=payload.title,
     )
 
     quotes: list[CompetitorQuote] = []

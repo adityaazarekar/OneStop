@@ -69,3 +69,20 @@ def test_foreign_storefronts_are_not_candidates():
     assert not _is_candidate_shopping_url("https://www.amazon.ae/Milton-Bottle/dp/B0DT9GJHTD", "flipkart.com")
     assert not _is_candidate_shopping_url("https://www.amazon.com/dp/B0DT9GJHTD", "flipkart.com")
     assert _is_candidate_shopping_url("https://www.amazon.in/dp/B00JDACK3S", "flipkart.com")
+
+
+def test_sibling_models_are_labelled_variants_not_the_same_product():
+    pixel = "Google Pixel 11 (Frost, 256 GB)"
+    for title, badge in (("Google Pixel 11 Pro (256 GB)", "Pro model"), ("Google Pixel 11 Pro XL 256 GB", "Pro XL model")):
+        decision = classify_store_candidate(pixel, title, target_brand="Google", candidate_price=99999.0)
+        assert (decision.bucket, decision.variant_diff_badges) == ("variant_mismatch", [badge])
+    neo = classify_store_candidate(
+        "Prestige PIC 20.0 1600 W Induction Cooktop", "Prestige PIC 20 Neo Induction Cooktop 1600W", target_brand="Prestige"
+    )
+    assert neo.variant_diff_badges == ["Neo model"]
+
+
+def test_other_generations_and_accessories_stay_rejected():
+    pixel = "Google Pixel 11 (Frost, 256 GB)"
+    for title in ("Google Pixel 10 (256 GB)", "Back Cover for Google Pixel 11 Pro"):
+        assert classify_store_candidate(pixel, title, target_brand="Google").bucket == "rejected"
