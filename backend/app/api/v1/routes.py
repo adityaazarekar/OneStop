@@ -7,12 +7,18 @@ No fake data, no silent mock fallback.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import time
 import uuid
 from datetime import date, datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
+from fastapi.exceptions import RequestValidationError
+from typing import Literal
+
+from pydantic import BaseModel, Field
+from pydantic import ValidationError as PydanticValidationError
 from fastapi.responses import StreamingResponse
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -20,6 +26,7 @@ from sqlalchemy.orm import selectinload
 
 logger = logging.getLogger(__name__)
 
+from app.fetch.guards import check_server_fetch, server_fetch_refusal
 from app.db.session import get_db
 from app.models.bank_offer_rule import BankOfferRule as BankOfferRuleModel
 from app.models.canonical_product import CanonicalProduct
@@ -69,7 +76,7 @@ from app.services.offer_stack_engine import (
     compute_cash_vs_points_report,
     compute_stacked_offer_price,
 )
-from app.services.product_matcher import match_or_create
+from app.services.product_matcher import PLACEHOLDER_SKUS, match_or_create
 from app.services.quick_commerce_engine import (
     build_qc_quote_from_payload,
     detect_qc_platform_key,
@@ -79,6 +86,7 @@ from app.services.quick_commerce_engine import (
 from app.services.seller_forensics import analyze_dynamic_sellers, compute_trust_score
 from app.services.shopping_discovery import discover_stores
 from app.services.store_ranker import rank_stores_fairly
+from app.matching.live_gate import gate_live_candidate
 from app.services.universal_scraper import extract_from_url, is_blocked_non_retailer_domain
 from app.services.vault_service import (
     days_remaining,
@@ -91,6 +99,11 @@ router = APIRouter(prefix="/api/v1", tags=["v1"])
 
 
 # ── Helpers ──────────────────────────────────
+
+
+def _counted_live_offers(offers: list | None) -> list:
+    """Offer text from a store page only ever adds its fees. Discounts count through approved rules."""
+    return [o for o in offers or [] if o.offer_type == "fee"]
 
 
 def _card_to_cardlike(card: CreditCard) -> CardLike:
@@ -138,6 +151,7 @@ async def _process_competitor_quotes(
     canonical_product: CanonicalProduct,
     session: AsyncSession,
     variant_specs: dict,
+    source_payload: ClientPayload | None = None,
 ) -> list[ListingSnapshot]:
     """Persist valid transactional competitor quotes as listings + price observations, blocking aggregators."""
     from app.services.product_matcher import (
@@ -163,10 +177,17 @@ async def _process_competitor_quotes(
 
         if not _variant_specs_match(quote_specs, existing_specs):
             continue  # Wrong variant — skip
+        if q.store_bucket not in ("exact_match", "lesser_known_store"):
+            continue  # Only confirmed exact variants become listings of this product
+        if source_payload is not None:
+            gate = gate_live_candidate(source_payload, q, legacy_bucket=q.store_bucket)
+            if gate.bucket not in ("exact_match", "lesser_known_store"):
+                continue
 
         # Upsert listing
         retailer_clean = (q.retailer or "generic")[:20]
-        sku = (q.sku or f"CQ-{retailer_clean}-{abs(hash(q.url)) % 10**8}")[:100]
+        sku = q.sku if q.sku not in PLACEHOLDER_SKUS else f"CQ-{retailer_clean}-{hashlib.sha1(q.url.encode()).hexdigest()[:16]}"
+        sku = sku[:100]
         stmt = select(RetailerListing).where(
             RetailerListing.retailer == retailer_clean,
             RetailerListing.external_sku == sku,
@@ -347,7 +368,7 @@ async def _run_analysis_pipeline(
         listed_price=listed,
         coupon_discount=0.0,
         platform_fee=round((payload.delivery_fee or 0.0) + (payload.handling_fee or 0.0), 2),
-        bank_offers=parsed_offers,
+        bank_offers=[],
         user_cards=user_cards,
         retailer=payload.retailer,
         all_cards=all_cards,
@@ -358,11 +379,11 @@ async def _run_analysis_pipeline(
     try:
         stacked_offers = compute_stacked_offer_price(
             listed_price=listed,
-            raw_coupons=payload.raw_coupons or [],
-            bank_offers=parsed_offers,
+            raw_coupons=[],
+            bank_offers=[],
             user_cards=user_cards,
             retailer=payload.retailer or "amazon_in",
-            raw_live_offers=payload.raw_live_offers or [],
+            raw_live_offers=_counted_live_offers(payload.raw_live_offers),
             delivery_fee=payload.delivery_fee or 0.0,
             handling_fee=payload.handling_fee or 0.0,
             all_cards=all_cards,
@@ -392,12 +413,12 @@ async def _run_analysis_pipeline(
         )
         cash_vs_points = compute_cash_vs_points_report(
             listed_price=listed,
-            raw_coupons=payload.raw_coupons or [],
-            bank_offers=parsed_offers,
+            raw_coupons=[],
+            bank_offers=[],
             user_cards=user_cards,
             retailer=payload.retailer or "amazon_in",
             verified_rules=verified_rules,
-            raw_live_offers=payload.raw_live_offers or [],
+            raw_live_offers=_counted_live_offers(payload.raw_live_offers),
             delivery_fee=payload.delivery_fee or 0.0,
             handling_fee=payload.handling_fee or 0.0,
             unowned_cards=unowned_cards,
@@ -421,7 +442,7 @@ async def _run_analysis_pipeline(
         logger.warning(f"Trust score computation failed ({exc}) — using default score")
         from app.services.seller_forensics import TrustReport
         trust_report = TrustReport(
-            trust_score=70,
+            trust_score=None,
             seller_name=payload.seller_name or "Unknown",
             is_authorized=False,
             trust_tier="unverified",
@@ -469,6 +490,7 @@ async def _run_analysis_pipeline(
     if competitor_quotes:
         comp_snaps = await _process_competitor_quotes(
             competitor_quotes, product, session, variant.model_dump() if variant else {},
+            source_payload=payload,
         )
 
     # Explicitly commit CanonicalProduct, RetailerListing, PriceObservation BEFORE returning canonical_product_id
@@ -490,7 +512,7 @@ async def _run_analysis_pipeline(
             mrp=getattr(l, "current_mrp", payload.mrp),
             in_stock=getattr(l, "in_stock", True),
             seller_name=getattr(l, "seller_name", payload.seller_name),
-            trust_score=getattr(l, "trust_score", 70),
+            trust_score=getattr(l, "trust_score", None),
             match_confidence=getattr(l, "match_confidence", 0.0) or 0.0,
         )
         for l in all_listings
@@ -522,8 +544,8 @@ async def _run_analysis_pipeline(
             current_checkout_cash_price=cur_checkout_cash,
             current_best_user_card_net_price=cur_best_net,
             current_url=payload.url or "",
-            current_seller=multi_seller_report.recommended_seller or payload.seller_name or "Official Seller",
-            current_peace_of_mind=trust_report.trust_score if trust_report else 70,
+            current_seller=multi_seller_report.recommended_seller or payload.seller_name,
+            current_peace_of_mind=trust_report.trust_score if trust_report else None,
             competitors=competitor_quotes or [],
             existing_listings=listing_snaps,
             user_cards=user_cards,
@@ -558,7 +580,7 @@ async def _run_analysis_pipeline(
         (winner_choice.seller_name if winner_choice else None)
         or (multi_seller_report.recommended_seller if multi_seller_report else None)
         or payload.seller_name
-        or "Official / Verified Seller"
+        or "Seller not stated"
     )
     upfront_cash_price = (
         winner_choice.checkout_cash_price
@@ -569,11 +591,6 @@ async def _run_analysis_pipeline(
         winner_choice.effective_price
         if (winner_choice and winner_choice.effective_price is not None)
         else (stacked_offers.best_stacked_price if stacked_offers else listed)
-    )
-    peace_score = (
-        winner_choice.peace_of_mind_score
-        if winner_choice
-        else (trust_report.trust_score if trust_report else 70)
     )
     prod_title = f"{product.brand or ''} {product.model_name or ''}".strip() or (payload.title or "Product")
 
@@ -590,7 +607,10 @@ async def _run_analysis_pipeline(
     for st in ranked_store_choices:
         if st.store_bucket == "variant_mismatch":
             badges_str = ", ".join(st.variant_diff_badges[:2]) or "variant difference"
-            excluded_stores.append(f"{st.store_name} (unconfirmed variant: {badges_str})")
+            excluded_stores.append(f"{st.store_name} (different variant: {badges_str})")
+        elif st.store_bucket == "unverified":
+            badges_str = ", ".join(st.variant_diff_badges[:2]) or "variant not confirmed"
+            excluded_stores.append(f"{st.store_name} (needs review: {badges_str})")
         elif not st.in_stock:
             excluded_stores.append(f"{st.store_name} (out of stock)")
     excluded_note = (
@@ -607,7 +627,6 @@ async def _run_analysis_pipeline(
             best_seller=best_seller_name,
             effective_price=final_price,
             best_offer_stack=best_offer_str,
-            peace_of_mind_score=peace_score,
             key_pros=key_pros,
             key_cons=key_cons,
             checkout_payable_inr=upfront_cash_price,
@@ -646,7 +665,7 @@ async def _run_analysis_pipeline(
     qc_quotes: list[QuickCommerceQuote] = []
     qc_key = detect_qc_platform_key(payload.url) or detect_qc_platform_key(payload.retailer)
     if qc_key:
-        qc_q = build_qc_quote_from_payload(payload, pincode=payload.pincode or "411001", platform_key=qc_key)
+        qc_q = build_qc_quote_from_payload(payload, pincode=sanitize_pincode(payload.pincode), platform_key=qc_key)
         if qc_q:
             qc_quotes.append(qc_q)
 
@@ -705,6 +724,7 @@ async def _run_analysis_pipeline(
 async def discover_stores_endpoint(req: DiscoverStoresRequest):
     """Stage 2/3 universal cross-store + quick-commerce discovery via SearXNG + 4-Tier Scrapling + RapidFuzz."""
     pin = sanitize_pincode(req.pincode or req.payload.pincode)
+    req.payload.pincode = pin  # store search prices by this pincode
     stores_res, qc_quotes = await asyncio.gather(
         discover_stores(req.payload, max_stores=req.max_stores),
         discover_quick_commerce_quotes(req.payload, pincode=pin),
@@ -765,6 +785,10 @@ async def analyze_client_payload(
     session: AsyncSession = Depends(get_db),
 ):
     """Primary ₹0 endpoint — Extension/App posts DOM-extracted payload."""
+    from app.fetch.oracle import run_background_oracle_check
+
+    if req.payload.listed_price and req.payload.listed_price > 0 and not server_fetch_refusal(req.payload.url):
+        asyncio.create_task(run_background_oracle_check(req.payload.url, req.payload.listed_price))
     return await _run_analysis_pipeline(
         req.payload,
         session,
@@ -782,6 +806,7 @@ async def analyze_url(
     """Server-side scrape for direct URL pastes: dedicated Amazon/Flipkart scrapers first, universal_scraper fallback/other stores."""
     from app.scrapers.base_scraper import detect_retailer, resolve_url_redirects
 
+    check_server_fetch(url)
     t_redir0 = time.perf_counter()
     canonical_url = await resolve_url_redirects(url)
     redirect_ms = (time.perf_counter() - t_redir0) * 1000
@@ -881,9 +906,9 @@ async def calculate_effective_price(
 
     opt = calculate_effective_prices(
         listed_price=req.listed_price,
-        coupon_discount=req.coupon_discount,
+        coupon_discount=0.0,
         platform_fee=req.platform_fee,
-        bank_offers=req.bank_offers,
+        bank_offers=[],
         user_cards=user_cards,
         retailer=req.retailer,
         all_cards=all_cards,
@@ -899,6 +924,11 @@ async def calculate_effective_price(
             savings_vs_best_owned=opt.missed_savings.savings_vs_best_owned,
         ) if opt.missed_savings else None,
     )
+
+
+def _is_confirmed(listing) -> bool:
+    """Only an identity match (1.0) may supply a product's price, winner or history."""
+    return (listing.match_confidence or 0.0) >= 1.0
 
 
 @router.get("/products/recent")
@@ -939,7 +969,7 @@ async def list_recent_products(
         if is_junk:
             continue
 
-        prices = [l.current_listed_price for l in listings]
+        prices = [l.current_listed_price for l in listings if _is_confirmed(l)]
         mrps = [l.current_mrp for l in listings if l.current_mrp and l.current_mrp > 0]
         trust_scores = [l.trust_score for l in listings if l.trust_score is not None]
         out.append({
@@ -1002,7 +1032,7 @@ async def get_product_details(
     cheapest_listing = None
     if listings:
         cheapest_listing = min(
-            listings,
+            [l for l in listings if _is_confirmed(l)] or listings,
             key=lambda l: l.current_listed_price,
         )
 
@@ -1044,38 +1074,14 @@ async def get_product_details(
         cheapest_price = cheapest_listing.current_listed_price
         parser = await get_llm_parser()
 
-        bank_offer_schemas = [
-            BankOfferRule(
-                bank_name=bo.bank_name,
-                card_type=bo.card_type if bo.card_type in ("credit", "debit", "both", "emi") else None,
-                min_txn_amount=bo.min_txn_amount or 0.0,
-                discount_flat=bo.discount_flat or 0.0,
-                discount_pct=bo.discount_pct or 0.0,
-                max_discount_cap=bo.max_discount_cap or 0.0,
-                excluded_cards=(bo.excluded_cards or {}).get("excluded", []) if isinstance(bo.excluded_cards, dict) else [],
-                summary=bo.raw_terms or f"{bo.bank_name} discount",
-            )
-            for bo in (cheapest_listing.bank_offer_rules or [])
-        ]
-
-        live_offers_for_stack = [
-            LiveOfferRaw(
-                title=f"{bo.bank_name} Instant Discount",
-                offer_type="bank",
-                raw_text=bo.raw_terms or f"{bo.bank_name} discount",
-                source="live_page",
-                conditions=f"Min txn ₹{bo.min_txn_amount}",
-            )
-            for bo in (cheapest_listing.bank_offer_rules or [])
-        ]
         try:
             stacked = compute_stacked_offer_price(
                 listed_price=cheapest_price,
                 raw_coupons=[],
-                bank_offers=bank_offer_schemas,
+                bank_offers=[],
                 user_cards=wallet_cards,
                 retailer=cheapest_listing.retailer,
-                raw_live_offers=live_offers_for_stack,
+                raw_live_offers=[],
                 delivery_fee=0.0,
                 handling_fee=0.0,
                 all_cards=all_db_cards,
@@ -1102,11 +1108,11 @@ async def get_product_details(
             cvp_obj = compute_cash_vs_points_report(
                 listed_price=cheapest_price,
                 raw_coupons=[],
-                bank_offers=bank_offer_schemas,
+                bank_offers=[],
                 user_cards=wallet_cards,
                 retailer=cheapest_listing.retailer,
                 verified_rules=verified_rules,
-                raw_live_offers=live_offers_for_stack,
+                raw_live_offers=[],
                 delivery_fee=0.0,
                 handling_fee=0.0,
                 unowned_cards=unowned_cards,
@@ -1124,9 +1130,9 @@ async def get_product_details(
                         price=l.current_listed_price,
                         rating=l.seller_rating,
                         review_count=None,
-                        fulfillment="Authorized Retail Partner" if l.retailer in ("croma", "reliance_digital", "vijaysales", "tatacliq") else "Marketplace Dispatch",
-                        return_policy="7-14 Days Return Policy",
-                        warranty_notes="1 Year Manufacturer Warranty",
+                        fulfillment=None,
+                        return_policy=None,
+                        warranty_notes=None,
                         is_buy_box_winner=(l.id == cheapest_listing.id),
                     )
                 )
@@ -1149,8 +1155,8 @@ async def get_product_details(
                 mrp=l.current_mrp,
                 in_stock=l.in_stock,
                 seller_name=l.seller_name,
-                trust_score=l.trust_score or 75,
-                match_confidence=l.match_confidence or 1.0,
+                trust_score=l.trust_score,
+                match_confidence=l.match_confidence or 0.0,
             )
             for l in listings
             if l.current_listed_price and l.current_listed_price > 0
@@ -1163,8 +1169,9 @@ async def get_product_details(
             current_checkout_cash_price=cur_cash_price,
             current_best_user_card_net_price=cur_net_price,
             current_url=cheapest_listing.listing_url or "",
-            current_seller=seller_report.recommended_seller or cheapest_listing.seller_name or "Official Seller",
-            current_peace_of_mind=cheapest_listing.trust_score or 75,
+            current_seller=seller_report.recommended_seller or cheapest_listing.seller_name,
+            current_peace_of_mind=cheapest_listing.trust_score,
+            current_confirmed=_is_confirmed(cheapest_listing),
             competitors=[],
             existing_listings=listing_snaps,
             user_cards=wallet_cards,
@@ -1179,17 +1186,12 @@ async def get_product_details(
         best_seller_name = (
             seller_report.recommended_seller
             or cheapest_listing.seller_name
-            or "Official Partner"
+            or "Seller not stated"
         )
         final_price = (
             best_choice.effective_price
             if (best_choice and best_choice.effective_price is not None)
             else stacked.best_stacked_price
-        )
-        peace_score = (
-            best_choice.peace_of_mind_score
-            if best_choice
-            else (cheapest_listing.trust_score or 75)
         )
         offer_stack_title = (
             stacked.applied_offers[0]["title"]
@@ -1203,7 +1205,6 @@ async def get_product_details(
                 best_seller=best_seller_name,
                 effective_price=final_price,
                 best_offer_stack=offer_stack_title,
-                peace_of_mind_score=peace_score,
                 key_pros=key_pros,
                 key_cons=key_cons,
             )
@@ -1281,14 +1282,14 @@ async def product_price_history(
     except ValueError:
         raise HTTPException(status_code=404, detail=f"Invalid canonical product UUID: '{canonical_id}'")
     # Get all listings for this product
-    listings_stmt = select(RetailerListing.id, RetailerListing.retailer).where(
-        RetailerListing.canonical_product_id == product_uuid
-    )
+    listings_stmt = select(
+        RetailerListing.id, RetailerListing.retailer, RetailerListing.match_confidence
+    ).where(RetailerListing.canonical_product_id == product_uuid)
     listings = (await session.execute(listings_stmt)).all()
     if not listings:
         raise HTTPException(status_code=404, detail="Product not found")
 
-    listing_ids = [str(l.id) for l in listings]
+    listing_ids = [str(l.id) for l in listings if _is_confirmed(l)]
 
     rows = await session.execute(
         text("""
@@ -1431,3 +1432,211 @@ async def compare_exchange(
         recommendation=comp.recommendation,
         reasoning=comp.reasoning,
     )
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# M6: TWO-STAGE EXACT-VARIANT API, DECISION TRACES & WRONG-VARIANT FEEDBACK
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+@router.post("/matching/stage1")
+async def stage1_exact_variant_matching(
+    req: dict,
+    session: AsyncSession = Depends(get_db),
+):
+    """
+    M6 Stage 1 (<500ms warm, zero LLM):
+    Builds source `VariantSpec`, evaluates any candidate payloads deterministically via
+    `app.matching.comparator.decide`, persists `DecisionTrace` rows, and computes
+    `lowest_verified_price` strictly over `EXACT` + `in_stock` + `listed_price > 0` listings.
+    """
+    from app.matching.comparator import decide
+    from app.matching.contracts import Bucket, Verdict
+    from app.matching.spec_builder import build_variant_spec
+    from app.models.matching import AttributeAlias, DecisionTrace
+    from app.schemas.extraction import (
+        Stage1CandidateDecision,
+        Stage1MatchingRequest,
+        Stage1MatchingResponse,
+    )
+
+    t0 = time.perf_counter()
+    try:
+        parsed_req = Stage1MatchingRequest.model_validate(req)
+    except PydanticValidationError as exc:
+        raise RequestValidationError(exc.errors(include_url=False)) from exc
+    src_payload = parsed_req.payload
+    src_spec = build_variant_spec(src_payload)
+
+    # Load human-reviewed attribute_aliases from DB (if any)
+    aliases_map: dict[str, str] = {}
+    try:
+        alias_rows = (await session.execute(select(AttributeAlias))).scalars().all()
+        for row in alias_rows:
+            aliases_map[row.alias_value.strip().lower()] = row.canonical_value.strip().lower()
+    except Exception:
+        pass
+
+    decisions_out: list[Stage1CandidateDecision] = []
+    verified_prices: list[tuple[float, str]] = []
+
+    if src_payload.in_stock and src_payload.listed_price and src_payload.listed_price > 0:
+        verified_prices.append((float(src_payload.listed_price), src_payload.retailer))
+
+    for cand_p in parsed_req.candidates:
+        cand_spec = build_variant_spec(cand_p)
+        dec = decide(src_spec, cand_spec, aliases=aliases_map or None)
+
+        badges: list[str] = []
+        for d in dec.diffs:
+            if d.verdict == Verdict.MISMATCH:
+                badges.append(f"{d.name}: {d.cand_value or 'differs'}")
+            elif d.verdict == Verdict.UNKNOWN:
+                badges.append(f"couldn't confirm: {d.name}")
+
+        trace_id_str: str | None = None
+        try:
+            trace = DecisionTrace(
+                id=uuid.uuid4(),
+                source_spec_json=src_spec.model_dump(mode="json"),
+                cand_spec_json=cand_spec.model_dump(mode="json"),
+                decision_json=dec.model_dump(mode="json"),
+                versions={"comparator": "v2.0", "normalizer": "v2.0"},
+            )
+            session.add(trace)
+            trace_id_str = str(trace.id)
+        except Exception as exc:
+            logger.debug("DecisionTrace persistence skipped: %s", exc)
+
+        if dec.bucket == Bucket.EXACT and cand_p.in_stock and cand_p.listed_price and cand_p.listed_price > 0:
+            verified_prices.append((float(cand_p.listed_price), cand_p.retailer))
+
+        decisions_out.append(
+            Stage1CandidateDecision(
+                retailer=cand_p.retailer,
+                url=cand_p.url,
+                title=cand_p.title,
+                listed_price=cand_p.listed_price,
+                in_stock=cand_p.in_stock,
+                bucket=dec.bucket.value,  # type: ignore[arg-type]
+                variant_diff_badges=badges,
+                reasons=dec.reasons,
+                confidence=dec.confidence,
+                unit_price_cand=float(dec.unit_price_cand) if dec.unit_price_cand is not None else None,
+                unit_price_unit=dec.unit_price_unit,
+                trace_id=trace_id_str,
+            )
+        )
+
+    try:
+        await session.commit()
+    except Exception:
+        await session.rollback()
+
+    lowest_price: float | None = None
+    lowest_store: str | None = None
+    if verified_prices:
+        verified_prices.sort(key=lambda x: x[0])
+        lowest_price, lowest_store = verified_prices[0]
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    return Stage1MatchingResponse(
+        source_spec=src_spec.model_dump(mode="json"),
+        listed_price=float(src_payload.listed_price or 0.0),
+        stage1_latency_ms=elapsed_ms,
+        decisions=decisions_out,
+        lowest_verified_price=lowest_price,
+        lowest_verified_store=lowest_store,
+    )
+
+
+@router.post("/matching/feedback")
+async def submit_wrong_variant_feedback(
+    req: dict,
+    session: AsyncSession = Depends(get_db),
+):
+    """
+    M6 "Wrong variant?" Feedback Endpoint -> `review_queue` table.
+    Allows users/evaluators to flag a candidate pair for human review or alias addition.
+    """
+    from app.models.matching import ReviewQueueItem
+    from app.schemas.extraction import VariantFeedbackRequest, VariantFeedbackResponse
+
+    try:
+        parsed = VariantFeedbackRequest.model_validate(req)
+    except PydanticValidationError as exc:
+        raise RequestValidationError(exc.errors(include_url=False)) from exc
+    trace_uuid: uuid.UUID | None = None
+    if parsed.decision_trace_id:
+        try:
+            trace_uuid = uuid.UUID(parsed.decision_trace_id)
+        except ValueError:
+            trace_uuid = None
+
+    item = ReviewQueueItem(
+        id=uuid.uuid4(),
+        decision_trace_id=trace_uuid,
+        source_url=parsed.source_url[:1000],
+        cand_url=parsed.cand_url[:1000],
+        reported_issue=parsed.reported_issue or "wrong_variant",
+        source_spec_json=parsed.source_spec_json,
+        cand_spec_json=parsed.cand_spec_json,
+        status="pending",
+    )
+    session.add(item)
+    await session.commit()
+    return VariantFeedbackResponse(
+        review_queue_id=str(item.id),
+        status=item.status,
+        message="Queued for human variant review",
+    )
+
+
+@router.get("/matching/traces")
+async def list_decision_traces(
+    limit: int = Query(default=20, ge=1, le=100),
+    session: AsyncSession = Depends(get_db),
+):
+    """List recent pair-level matching `decision_traces`."""
+    from app.models.matching import DecisionTrace
+
+    stmt = select(DecisionTrace).order_by(DecisionTrace.ts.desc()).limit(limit)
+    rows = (await session.execute(stmt)).scalars().all()
+    return [
+        {
+            "id": str(r.id),
+            "source_spec_json": r.source_spec_json,
+            "cand_spec_json": r.cand_spec_json,
+            "decision_json": r.decision_json,
+            "versions": r.versions,
+            "ts": str(r.ts),
+        }
+        for r in rows
+    ]
+
+
+@router.get("/domains/review")
+async def list_domain_reputation(status: str | None = Query(default=None, pattern="^(pending|deny|allow)$")):
+    """Learned store allow/deny list. `pending` rows are the review queue of suspected aggregator sites."""
+    from app.discovery.domain_reputation import DbDomainReputationStore
+
+    rows = await DbDomainReputationStore().all()
+    rows = [r for r in rows if status is None or r["status"] == status]
+    rows.sort(key=lambda r: (r["status"] != "pending", -int(r.get("detections") or 0)))
+    return [{**r, "first_seen_at": str(r.get("first_seen_at")), "updated_at": str(r.get("updated_at"))} for r in rows]
+
+
+class DomainVerdictRequest(BaseModel):
+    domain: str = Field(min_length=3, max_length=255)
+    status: Literal["allow", "deny"]
+    note: str | None = Field(default=None, max_length=500)
+
+
+@router.post("/domains/review")
+async def set_domain_reputation(req: DomainVerdictRequest):
+    """Human decision on a domain: `allow` (not an aggregator, skip the detector) or `deny` (never fetch)."""
+    from app.discovery.domain_reputation import DbDomainReputationStore, refresh_snapshot
+
+    row = await DbDomainReputationStore().set_status(req.domain, req.status, req.note)
+    await refresh_snapshot(force=True)
+    return {**row, "first_seen_at": str(row.get("first_seen_at")), "updated_at": str(row.get("updated_at"))}

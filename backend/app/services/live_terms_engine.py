@@ -11,7 +11,7 @@ Strict Honesty Rule:
 - ZERO hardcoded ESTIMATE percentages, ZERO static ₹250 UPI placeholders.
 - Uses Crawl4AI with `DefaultMarkdownGenerator(content_filter=PruningContentFilter(threshold=0.45))`
   so `fit_markdown` extracts clean T&C tables, monthly caps, processing fees, and exclusions.
-- Parses crawled T&Cs via `instructor` + OpenRouter into `VerifiedPaymentRule`, cached 7 days in Redis
+- Parses crawled T&Cs with fixed rules into `VerifiedPaymentRule`, cached 7 days in Redis
   (`tc_cache:{route_key}`) with `source_urls[]` and `last_verified_at`.
 - If live T&Cs or a live page offer cannot be verified, returns `verification_status="no_verified_offer"`
   with ₹0 discount / 0 rewards and `"No active verified offer found"`.
@@ -27,6 +27,7 @@ from datetime import datetime, timezone
 import httpx
 import redis.asyncio as aioredis
 
+from app.fetch.guards import follow_checked, guard_browser_route, server_fetch_refusal
 from app.config import settings
 from app.schemas.extraction import VerifiedPaymentRule
 from app.services.card_optimizer import CardLike
@@ -73,7 +74,7 @@ def build_no_verified_offer_rule(
 
 
 def _route_cache_key(route_kind: str, method: str, retailer: str) -> str:
-    raw = f"v2|{route_kind.lower()}|{method.lower().strip()}|{retailer.lower().strip()}"
+    raw = f"v3|{route_kind.lower()}|{method.lower().strip()}|{retailer.lower().strip()}"
     return f"tc_cache:{hashlib.sha256(raw.encode()).hexdigest()}"
 
 
@@ -174,11 +175,15 @@ def _fast_http_tc_text_sync(url: str, timeout: float = 7.0) -> str:
     (ultra-fast, zero browser RAM). Falls back to BeautifulSoup + `extract_markdown_with_fallback`
     before escalating to Crawl4AI (`AsyncWebCrawler`) if output is < 300 chars.
     """
+    if server_fetch_refusal(url):
+        return ""
     try:
         from bs4 import BeautifulSoup
         from scrapling.fetchers import Fetcher
 
-        resp = Fetcher.get(url, stealthy_headers=True, follow_redirects=True, timeout=timeout)
+        resp, _ = follow_checked(
+            lambda u: Fetcher.get(u, stealthy_headers=True, follow_redirects=False, timeout=timeout), url
+        )
         status = int(getattr(resp, "status", 200) or 200)
         if status != 200:
             return ""
@@ -259,6 +264,8 @@ async def _crawl_fit_markdown(url: str, redis_client=None) -> str:
     If `fit_markdown` is empty or < 200 chars, automatically falls back to `raw_markdown`
     sliced around high-signal T&C terms via `extract_markdown_with_fallback()`.
     """
+    if server_fetch_refusal(url):
+        return ""
     # Fast HTTP attempt first (saves Chromium budget on static issuer pages)
     try:
         fast_text = await asyncio.wait_for(
@@ -291,7 +298,12 @@ async def _crawl_fit_markdown(url: str, redis_client=None) -> str:
             page_timeout=12000,
             verbose=False,
         )
+        async def _guard_context(page, context, **_):
+            await context.route("**/*", guard_browser_route)
+            return page
+
         async with AsyncWebCrawler(config=browser_cfg) as crawler:
+            crawler.crawler_strategy.set_hook("on_page_context_created", _guard_context)
             res = await crawler.arun(url=url, config=run_cfg)
             if not res or not res.success:
                 logger.warning("Crawl4AI unsuccessful for %s (status=%s)", url, getattr(res, "status_code", "unknown"))
@@ -313,72 +325,6 @@ async def _crawl_fit_markdown(url: str, redis_client=None) -> str:
     except Exception as exc:
         logger.warning("Crawl4AI fit_markdown/raw_markdown crawl failed for %s: %s", url, exc)
         return ""
-
-
-async def _parse_rule_with_instructor(
-    markdown_text: str,
-    method_name: str,
-    method_type: str,
-    retailer: str,
-    source_urls: list[str],
-) -> VerifiedPaymentRule | None:
-    """Parse crawled T&C markdown into strict `VerifiedPaymentRule` via `instructor` + OpenRouter."""
-    if not settings.openrouter_api_key or not markdown_text.strip():
-        return None
-    try:
-        import instructor
-        from openai import AsyncOpenAI
-
-        raw_client = AsyncOpenAI(
-            base_url="https://openrouter.ai/api/v1",
-            api_key=settings.openrouter_api_key,
-            timeout=8.0,
-        )
-        client = instructor.from_openai(raw_client, mode=instructor.Mode.JSON)
-
-        prompt = (
-            f"Extract exact official Indian payment terms for '{method_name}' ({method_type}) when shopping on '{retailer}'.\n"
-            "STRICT RULES:\n"
-            "- ONLY populate numbers explicitly stated in the crawled T&C markdown below. NEVER guess or invent discounts.\n"
-            "- If the markdown does NOT contain concrete active offer/reward rates for this payment method, set "
-            "points_per_spend_unit=0, instant_discount_inr=0, reward_type='none', verification_status='no_verified_offer', "
-            "plain_english_summary='No active verified offer found'.\n"
-            "- Distinguish point_value_cash_inr (statement cash) vs point_value_travel_inr (flights/hotels/partners).\n"
-            "- Capture monthly_cap_inr, processing_fee_pct (e.g. GyFTR convenience fee incl GST), exclusions[], stackable_with[].\n"
-            "- When concrete rates ARE present in the text, set verification_status='live_tc_verified'.\n\n"
-            f"Crawled Official T&C Markdown:\n{markdown_text[:5000]}"
-        )
-        rule: VerifiedPaymentRule = await asyncio.wait_for(
-            client.chat.completions.create(
-                model=settings.openrouter_model,
-                response_model=VerifiedPaymentRule,
-                max_retries=2,
-                temperature=0.0,
-                messages=[
-                    {
-                        "role": "system",
-                        "content": "You are a strict Indian credit card, gift voucher & UPI T&C parser. Never hallucinate offers, percentages, or caps not explicitly present in the provided T&C markdown.",
-                    },
-                    {"role": "user", "content": prompt},
-                ],
-            ),
-            timeout=9.0,
-        )
-        rule.method_name = method_name
-        rule.method_type = method_type  # type: ignore[assignment]
-        has_signal = (
-            (rule.points_per_spend_unit > 0 and max(rule.point_value_cash_inr, rule.point_value_travel_inr) > 0)
-            or rule.instant_discount_inr > 0
-        )
-        if not has_signal:
-            return build_no_verified_offer_rule(method_name, method_type)
-        rule.verification_status = "live_tc_verified"
-        rule.source_urls = source_urls
-        rule.last_verified_at = datetime.now(timezone.utc)
-        return rule
-    except Exception as exc:
-        logger.warning("Instructor T&C parse failed for %s (%s) — falling back to deterministic parser", method_name, exc)
-        return None
 
 
 def _deterministic_tc_parse(
@@ -576,7 +522,7 @@ async def get_or_verify_rule(
             reason="No active verified offer found (click 'Verify Live T&Cs' to crawl official issuer terms).",
         )
 
-    # 2. Live Audit Path: SearXNG -> Trafilatura (<300 chars escalates to Crawl4AI fit/raw markdown) -> Instructor
+    # 2. Live Audit Path: SearXNG -> Trafilatura (<300 chars escalates to Crawl4AI fit/raw markdown) -> fixed rules
     urls = await _discover_tc_urls(search_query, max_urls=2)
     if not urls:
         logger.warning("Live T&C skipped for '%s': SearXNG returned no candidate URLs for query '%s'", method_name, search_query)
@@ -595,11 +541,8 @@ async def get_or_verify_rule(
         return build_no_verified_offer_rule(method_name, method_type)
 
     combined_md = "\n\n---\n\n".join(crawled_chunks)
-    parsed = await _parse_rule_with_instructor(
-        combined_md, method_name, method_type, retailer, used_urls
-    )
-    if parsed is None:
-        parsed = _deterministic_tc_parse(combined_md, method_name, method_type, used_urls)
+    # Fixed rules only: a model's reading may not move a price until the user has approved it.
+    parsed = _deterministic_tc_parse(combined_md, method_name, method_type, used_urls)
 
     if parsed is None or parsed.verification_status not in ("live_tc_verified", "issuer_tc_verified"):
         logger.warning("Live T&C parser found no verifiable concrete rates for '%s' from %s", method_name, used_urls)
@@ -633,7 +576,7 @@ async def resolve_live_payment_rules(
 ) -> list[VerifiedPaymentRule]:
     """
     Resolve verified payment rules from 7-day Redis cache, PostgreSQL Temporal Knowledge Graph
-    (`kg_edges`), or live Trafilatura/Crawl4AI + Instructor audit.
+    (`kg_edges`), or live Trafilatura/Crawl4AI audit.
     Zero hardcoded ESTIMATE fallbacks: unverified routes strictly return ₹0 (`no_verified_offer`).
     """
     r = redis_client or await _get_redis()

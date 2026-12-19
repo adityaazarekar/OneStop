@@ -10,7 +10,7 @@
  *          Reliance Digital, Vijay Sales, Tata CLiQ, JioMart, Myntra, Ajio, Nykaa, D2C).
  * Fixes:
  *   - Strictly scopes seller extraction to Buy Box containers & rejects UI/nav strings
- *     ("Become a Seller", "Sell on", "Login", "More", "Cart"). Defaults D2C to "Official Direct Store".
+ *     ("Become a Seller", "Sell on", "Login", "More", "Cart").
  *   - Captures mandatory fees (Protect Promise Fee, Secured Packaging Fee, Handling/Platform Fee,
  *     shipping) alongside exact raw_text in raw_live_offers.
  *   - Never emits "Generic" as brand when a real brand exists in JSON-LD / meta / title.
@@ -108,9 +108,6 @@
       if (!bad && !/^(seller|store|home|menu|search|account|offers)$/i.test(s)) {
         return s;
       }
-    }
-    if (retailer && !MARKETPLACE_RETAILERS[retailer] && retailer !== "croma" && retailer !== "reliance_digital" && retailer !== "vijaysales") {
-      return "Official Direct Store";
     }
     return null;
   }
@@ -776,7 +773,7 @@
     var data = extractUniversal(retailer);
     var bodyHead = ((document.body && (document.body.innerText || document.body.textContent)) || "").replace(/\s+/g, " ").substring(0, 15000);
     var etaM = bodyHead.match(/\b(\d{1,2}\s*(?:mins?|minutes?))\b/i);
-    var eta = etaM ? etaM[1].toLowerCase() : "10 mins";
+    var eta = etaM ? etaM[1].toLowerCase() : "";
     var packEl = txt("[data-testid*='pack'], [class*='unit'], [class*='weight'], [class*='pack-size']");
     var up = computeUnitPrice(data.listed_price, (packEl ? packEl + " " : "") + data.title);
     data.variant_specs = data.variant_specs || {};
@@ -872,9 +869,9 @@
     var fees = extractMandatoryFees(qs("#desktop_buybox") || document.body);
     var liveOffers = collectLiveOffers(bankOffers, coupons, fees.feeOffers);
 
-    var fulfillment = txt("#fulfillerInfo_feature_div") || txt("#tabular-buybox-truncate-0") || "Fulfilled by Amazon";
-    var returnPolicy = txt("#productSupportAndReturnPolicy-feature_div") || "10 Days Replacement / Warranty";
-    var warrantyNotes = txt("[data-feature-name='warranty']") || "1 Year Manufacturer Warranty";
+    var fulfillment = txt("#fulfillerInfo_feature_div") || txt("#tabular-buybox-truncate-0") || "";
+    var returnPolicy = txt("#productSupportAndReturnPolicy-feature_div") || "";
+    var warrantyNotes = txt("[data-feature-name='warranty']") || "";
 
     var sellers = sellerName ? [{
       seller_name: sellerName,
@@ -998,15 +995,15 @@
     var fees = extractMandatoryFees(document.body);
     var liveOffers = collectLiveOffers(bankOffers, coupons, fees.feeOffers);
 
-    var returnPolicy = txt("li._3XINqE") || "7 Days Service Center / Replacement";
-    var warrantyNotes = txt("div._3hSWtk") || txt("div._12k-EH") || "1 Year Manufacturer Warranty";
+    var returnPolicy = txt("li._3XINqE") || "";
+    var warrantyNotes = txt("div._3hSWtk") || txt("div._12k-EH") || "";
 
     var sellers = sellerName ? [{
       seller_name: sellerName,
       price: listedPrice,
       rating: sellerRating,
       review_count: null,
-      fulfillment: /assured/i.test(document.body.textContent.substring(0, 5000)) ? "Flipkart Assured" : "Standard Dispatch",
+      fulfillment: /assured/i.test(document.body.textContent.substring(0, 5000)) ? "Flipkart Assured" : "",
       return_policy: returnPolicy.substring(0, 100),
       warranty_notes: warrantyNotes.substring(0, 100),
       is_buy_box_winner: true,
@@ -1170,9 +1167,9 @@
       price: listedPrice,
       rating: null,
       review_count: null,
-      fulfillment: MARKETPLACE_RETAILERS[retailer] ? "Marketplace Dispatch" : "Official Direct Store",
-      return_policy: "Standard Return Policy",
-      warranty_notes: "Manufacturer Warranty",
+      fulfillment: "",
+      return_policy: "",
+      warranty_notes: "",
       is_buy_box_winner: true,
     }] : [];
 
@@ -1198,6 +1195,152 @@
     };
   }
 
+  // ─── Selected Variant Capture (Source.DOM_SELECTED / URL_PARAM / HYDRATION) ───
+
+  function isUnselectedPlaceholder(val) {
+    if (!val) return true;
+    var s = String(val).replace(/\s+/g, " ").trim().toLowerCase();
+    return (
+      !s ||
+      s === "select" ||
+      s === "select size" ||
+      s === "select color" ||
+      s === "select colour" ||
+      s === "choose an option" ||
+      s === "none"
+    );
+  }
+
+  function extractSelectedVariantAttrs(retailer, title) {
+    var selected = {};
+    var specs = {};
+
+    // 1. URL query parameters (variant, pid, color, size)
+    var search = window.location.search || "";
+    var varMatch = search.match(/[?&]variant=(\d+)/i);
+    if (varMatch) specs.url_variant_id = varMatch[1];
+    var colorParam = search.match(/[?&](?:color|colour)=([^&]+)/i);
+    if (colorParam) {
+      var cpVal = decodeURIComponent(colorParam[1].replace(/\+/g, " ")).trim();
+      if (!isUnselectedPlaceholder(cpVal)) {
+        selected.color = { value: cpVal, source: "url_param", span: colorParam[0] };
+        specs.color = cpVal;
+      }
+    }
+    var sizeParam = search.match(/[?&]size=([^&]+)/i);
+    if (sizeParam) {
+      var spVal = decodeURIComponent(sizeParam[1].replace(/\+/g, " ")).trim();
+      if (!isUnselectedPlaceholder(spVal)) {
+        selected.size = { value: spVal, source: "url_param", span: sizeParam[0] };
+        specs.size = spVal;
+      }
+    }
+
+    // 2. Amazon DOM selected twister & product overview rows
+    if (retailer === "amazon_in") {
+      var azColor =
+        txt("#inline-twister-expanded-dimension-text-color_name") ||
+        txt("#variation_color_name .selection") ||
+        txt("tr.po-color td.a-span9 span");
+      if (azColor && !isUnselectedPlaceholder(azColor)) {
+        selected.color = { value: azColor, source: "dom_selected", span: azColor };
+        specs.color = azColor;
+      } else if (qs("#variation_color_name, #inline-twister-row-color_name") && !selected.color) {
+        selected.color = { value: null, source: "unknown", span: null };
+      }
+
+      var azSize =
+        txt("#inline-twister-expanded-dimension-text-size_name") ||
+        txt("#variation_size_name .selection") ||
+        txt("select#native_dropdown_selected_size_name option[selected]") ||
+        txt("tr.po-memory_storage_capacity td.a-span9 span") ||
+        txt("tr.po-size td.a-span9 span");
+      if (azSize && !isUnselectedPlaceholder(azSize)) {
+        var storM = azSize.match(/^(\d+)\s*(GB|TB)$/i);
+        if (storM) {
+          specs.storage_gb = parseInt(storM[1], 10) * (/tb/i.test(storM[2]) ? 1024 : 1);
+          selected.storage = { value: azSize, source: "dom_selected", span: azSize };
+        } else {
+          specs.size = azSize;
+          selected.size = { value: azSize, source: "dom_selected", span: azSize };
+        }
+      } else if (qs("#variation_size_name, select#native_dropdown_selected_size_name") && !selected.size && !selected.storage) {
+        selected.size = { value: null, source: "unknown", span: null };
+      }
+    }
+
+    // 3. Flipkart selected swatches & spec tables
+    if (retailer === "flipkart") {
+      qsa("a._1fGeJ5._2UVyXR, li[id*='swatch-'] a._2UVyXR, [data-testid*='swatch'][aria-selected='true']").forEach(function (el) {
+        var sv = (el.textContent || "").replace(/\s+/g, " ").trim();
+        if (!sv) return;
+        if (/\b(\d+)\s*(GB|TB)\b/i.test(sv)) {
+          var sm = sv.match(/(\d+)\s*(GB|TB)/i);
+          specs.storage_gb = parseInt(sm[1], 10) * (/tb/i.test(sm[2]) ? 1024 : 1);
+          selected.storage = { value: sv, source: "dom_selected", span: sv };
+        } else {
+          specs.color = sv;
+          selected.color = { value: sv, source: "dom_selected", span: sv };
+        }
+      });
+      qsa("table._14cfVK tr, div._3Rrcbo tr").forEach(function (row) {
+        var cells = row.querySelectorAll("td, th");
+        if (cells.length >= 2) {
+          var k = cells[0].textContent.replace(/\s+/g, " ").trim().toLowerCase();
+          var v = cells[1].textContent.replace(/\s+/g, " ").trim();
+          if (!v) return;
+          if ((k === "color" || k === "brand color") && !selected.color) {
+            specs.color = v;
+            selected.color = { value: v, source: "dom_selected", span: v };
+          } else if ((k === "internal storage" || k === "rom") && !selected.storage) {
+            selected.storage = { value: v, source: "dom_selected", span: v };
+          } else if (k === "ram" && !selected.ram) {
+            selected.ram = { value: v, source: "dom_selected", span: v };
+          }
+        }
+      });
+    }
+
+    // 4. Universal / Myntra / Ajio / Shopify selected size & color buttons
+    var selSizeBtn = qs(
+      ".size-buttons-size-button-selected, " +
+      "[data-testid*='size'][aria-selected='true'], " +
+      "[data-testid*='size'][aria-checked='true'], " +
+      ".swatch-element.selected[data-option='size'], " +
+      "button.selected[data-size]"
+    );
+    if (selSizeBtn && !selected.size) {
+      var szVal = selSizeBtn.getAttribute("data-size") || selSizeBtn.textContent.replace(/\s+/g, " ").trim();
+      if (szVal && !isUnselectedPlaceholder(szVal)) {
+        specs.size = szVal;
+        selected.size = { value: szVal, source: "dom_selected", span: szVal };
+      }
+    } else if (qsa(".size-buttons-size-button, [data-testid*='size-btn']").length > 0 && !selected.size) {
+      selected.size = { value: null, source: "unknown", span: null };
+    }
+
+    var selColorBtn = qs(
+      "[data-testid*='color'][aria-selected='true'], " +
+      "[data-testid*='color'][aria-checked='true'], " +
+      ".swatch-element.selected[data-option='color'], " +
+      ".colour-listItem.selected, " +
+      "[data-selected-color]"
+    );
+    if (selColorBtn && !selected.color) {
+      var colVal =
+        selColorBtn.getAttribute("data-selected-color") ||
+        selColorBtn.getAttribute("title") ||
+        selColorBtn.textContent.replace(/\s+/g, " ").trim();
+      if (colVal && !isUnselectedPlaceholder(colVal)) {
+        specs.color = colVal;
+        selected.color = { value: colVal, source: "dom_selected", span: colVal };
+      }
+    }
+
+    specs.selected_attrs = selected;
+    return specs;
+  }
+
   // ─── Reusable Entry Point ────────────────
 
   function extractDOM() {
@@ -1217,6 +1360,14 @@
     } else {
       data = extractUniversal(retailer);
     }
+
+    data.variant_specs = data.variant_specs || {};
+    var selSpecs = extractSelectedVariantAttrs(retailer, data.title);
+    Object.keys(selSpecs).forEach(function (k) {
+      if (selSpecs[k] !== undefined) {
+        data.variant_specs[k] = selSpecs[k];
+      }
+    });
 
     var ogImg = metaContent("og:image");
     if (ogImg && !data.image_url) {
@@ -1248,8 +1399,36 @@
     data.url = window.location.href;
     data.extracted_at = new Date().toISOString();
     data.source = "extension";
+    data.page_pincode = readPagePincode(document);
     return data;
   }
+
+  // The pincode the store page itself shows. Only delivery widgets are read, never the whole page.
+  var PINCODE_SELECTORS = [
+    "#glow-ingress-line2", "#contextualIngressPtLabel_deliveryShortLine", "input#pincodeInputId",
+    'input[placeholder*="incode" i]', 'input[name*="incode" i]', '[class*="delivery-location" i]',
+    '[data-testid*="pincode" i]'
+  ];
+  function validPincode(v) {
+    return /^[1-9]\d{5}$/.test(String(v || ""));
+  }
+  function readPagePincode(doc) {
+    for (var i = 0; i < PINCODE_SELECTORS.length; i++) {
+      var els = [];
+      try { els = Array.from(doc.querySelectorAll(PINCODE_SELECTORS[i])); } catch (_) {}
+      for (var j = 0; j < els.length; j++) {
+        var m = String(els[j].value || els[j].textContent || "").match(/(?:^|\D)([1-9]\d{2}\s?\d{3})(?!\d)/);
+        if (m) return m[1].replace(/\s/g, "");
+      }
+    }
+    return null;
+  }
+  function pincodeNote(saved, page) {
+    if (!validPincode(saved)) return "Set your pincode";
+    if (!page) return "Pincode not shown on this page";
+    return page === saved ? "Confirmed for your pincode" : "Page used pincode " + page;
+  }
+  window.OneStopPincode = { valid: validPincode, read: readPagePincode, note: pincodeNote };
 
   // Expose globally for content_script.js (SPA watcher) and popup scripting calls
   window.OneStopExtractDOM = extractDOM;

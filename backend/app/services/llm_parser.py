@@ -21,7 +21,6 @@ from pydantic import BaseModel
 from app.config import settings
 from app.schemas.extraction import (
     BankOfferRule,
-    BankOfferRuleList,
     ExecutiveSummary,
     InvoiceExtracted,
     ReviewScamSignals,
@@ -446,34 +445,9 @@ class LLMParser:
             if len(cleaned_texts) >= 12:
                 break
 
-        combined = "\n---\n".join(cleaned_texts)
-        key = self._hash(combined, "offer_rule")
-        cached = await self._get_cached(key, BankOfferRuleList)
-        if cached:
-            logger.info("parse_bank_offers: llm_mode=llm cache_hit=true count=%d", len(cached.offers))
-            return cached.offers
-
-        fallback = _deterministic_bank_offers(cleaned_texts)
-        if not settings.openrouter_api_key or self._client is None:
-            logger.info("parse_bank_offers: llm_mode=fallback reason=no_key count=%d", len(fallback))
-            return fallback
-
-        prompt = (
-            "Parse each Indian e-commerce bank/card offer into JSON.\n"
-            "Return: {\"offers\": [{\"bank_name\",\"card_type\"(credit/debit/both/emi),\"card_network\"(visa/mastercard/amex/rupay/any),"
-            "\"min_txn_amount\",\"discount_flat\",\"discount_pct\",\"max_discount_cap\","
-            "\"excluded_cards\":[],\"valid_until\",\"summary\"}]}\n\n"
-            "Raw texts:\n" + combined
-        )
-        try:
-            result = await self._call(prompt, BankOfferRuleList, timeout=LLM_CALL_TIMEOUT_SECONDS)
-            await self._set_cache(key, result)
-            logger.info("parse_bank_offers: llm_mode=llm cache_hit=false count=%d", len(result.offers))
-            return result.offers
-        except Exception as exc:
-            logger.warning("parse_bank_offers: llm_mode=fallback reason=%s", exc)
-            await self._set_cache(key, BankOfferRuleList(offers=fallback), ttl=300)
-            return fallback
+        # Fixed rules only. A model's reading may not move a price until the user has approved it,
+        # and there is no approval screen yet (offer_rules, Phase 4).
+        return _deterministic_bank_offers(cleaned_texts)
 
     # ── 2. Variant Attributes ────────────────
 
@@ -584,7 +558,6 @@ class LLMParser:
         best_seller: str,
         effective_price: float,
         best_offer_stack: str,
-        peace_of_mind_score: int,
         key_pros: list[str],
         key_cons: list[str],
         *,
@@ -593,16 +566,6 @@ class LLMParser:
         excluded_stores_note: str | None = None,
     ) -> ExecutiveSummary:
         upfront_cash = checkout_payable_inr if (checkout_payable_inr is not None and checkout_payable_inr > 0) else effective_price
-        cache_key_content = (
-            f"{product_title}:{best_store}:{best_seller}:{upfront_cash}:{effective_price}:"
-            f"{best_offer_stack}:{unowned_option_note or ''}:{excluded_stores_note or ''}"
-        )
-        key = self._hash(cache_key_content, "exec_summary")
-        cached = await self._get_cached(key, ExecutiveSummary)
-        if cached:
-            logger.info("generate_executive_summary: llm_mode=llm cache_hit=true")
-            return cached
-
         # Brutally Honest Deterministic Recommendation
         bullets = [
             f"Cheapest Guaranteed Upfront Checkout: Pay ₹{upfront_cash:,.0f} today on {best_store} (Seller: {best_seller}) using {best_offer_stack}.",
@@ -615,10 +578,6 @@ class LLMParser:
             bullets.append(unowned_option_note)
         if excluded_stores_note:
             bullets.append(excluded_stores_note)
-        bullets.append(
-            f"Seller Trust ({peace_of_mind_score}/100): Verified dispatch with manufacturer warranty coverage."
-        )
-
         caveat_text = (
             excluded_stores_note
             or (key_cons[0] if key_cons else "Verify serial number and package seal on delivery.")
@@ -632,43 +591,13 @@ class LLMParser:
             why_this_wins=(
                 f"Cheapest guaranteed upfront checkout of ₹{upfront_cash:,.0f} today"
                 + (f" (₹{effective_price:,.0f} net after verified rewards)" if effective_price < upfront_cash else "")
-                + f" on {best_store} with {peace_of_mind_score}/100 seller trust."
+                + f" on {best_store}."
             ),
             key_caveat=caveat_text,
             summary_bullets=bullets,
         )
 
-        if not settings.openrouter_api_key or self._client is None:
-            logger.info("generate_executive_summary: llm_mode=fallback reason=no_key")
-            return fallback
-
-        prompt = (
-            "You are India's brutally honest e-commerce consumer trust & price intelligence advisor.\n"
-            "Synthesize an authoritative 3-4 bullet Executive Recommendation:\n"
-            "1. Lead with the exact cheapest guaranteed upfront checkout action (Cash Paid Today).\n"
-            "2. Explicitly separate any post-purchase rewards or unowned-card option.\n"
-            "3. Explicitly state if any cheaper/equal store was excluded due to unconfirmed variant or out-of-stock status.\n"
-            f"Product: {product_title}\n"
-            f"Winning Store & Seller: {best_store} / {best_seller} (Trust: {peace_of_mind_score}/100)\n"
-            f"Upfront Cash Paid Today: ₹{upfront_cash:,.0f}\n"
-            f"Effective Net After Verified Rewards: ₹{effective_price:,.0f}\n"
-            f"Best Offer Stack: {best_offer_stack}\n"
-            f"Unowned Card Note: {unowned_option_note or 'None'}\n"
-            f"Excluded Stores Note: {excluded_stores_note or 'None'}\n\n"
-            "Return JSON matching this schema:\n"
-            "{\"best_store\":str,\"best_seller\":str,\"best_offer_stack\":str,\"final_net_price\":float,"
-            "\"why_this_wins\":str,\"key_caveat\":str,\"summary_bullets\":[str]}"
-        )
-
-        try:
-            result = await self._call(prompt, ExecutiveSummary, timeout=LLM_CALL_TIMEOUT_SECONDS)
-            await self._set_cache(key, result)
-            logger.info("generate_executive_summary: llm_mode=llm cache_hit=false")
-            return result
-        except Exception as exc:
-            logger.warning("generate_executive_summary: llm_mode=fallback reason=%s", exc)
-            await self._set_cache(key, fallback, ttl=300)
-            return fallback
+        return fallback
 
 
 # ── Singleton factory ────────────────────────

@@ -310,7 +310,7 @@ def test_universal_15_domain_discovery_and_shopify_woocommerce_tier0():
 async def test_quick_commerce_unit_price_fees_and_pincode_location():
     """Verify Quick-Commerce unit-price (`₹/100g`, `₹/100ml`, `₹/unit`), fee math, and pincode resolver."""
     assert sanitize_pincode("411001") == "411001"
-    assert sanitize_pincode("invalid") == "411001"
+    assert sanitize_pincode("invalid") is None
     loc = await resolve_pincode_location("411001")
     assert loc["city"] == "Pune"
     assert loc["lat"] == pytest.approx(18.5204, abs=0.05)
@@ -326,8 +326,8 @@ async def test_quick_commerce_unit_price_fees_and_pincode_location():
     assert unit_val_kg == 20.0
     assert unit_lbl_kg == "₹20/100g"
 
-    # Small cart (< ₹199 on Blinkit) adds ₹9 handling + ₹25 small-cart fee + surge
-    h, d, s, sc, total = compute_qc_checkout_payable("blinkit", 120.0, surge_fee=15.0)
+    # Only stated fees are added
+    h, d, s, sc, total = compute_qc_checkout_payable("blinkit", 120.0, handling_fee=9.0, small_cart_fee=25.0, surge_fee=15.0)
     assert h == 9.0
     assert sc == 25.0
     assert s == 15.0

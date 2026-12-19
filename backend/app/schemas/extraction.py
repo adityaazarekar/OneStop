@@ -136,9 +136,11 @@ class CompetitorQuote(BaseModel):
     extraction_tier: str | None = None
     image_url: str | None = None
     source: str | None = None  # "extension_offscreen" | "searxng" | "serper"
-    store_bucket: Literal["exact_match", "lesser_known_store", "variant_mismatch"] = "exact_match"
+    store_bucket: Literal["exact_match", "unverified", "lesser_known_store", "variant_mismatch"] = "exact_match"
     variant_diff_badges: list[str] = Field(default_factory=list)
     eta_label: str | None = None
+    unit_price_label: str | None = None
+    match_reasons: list[str] = Field(default_factory=list)
 
 
 class QuickCommerceQuote(BaseModel):
@@ -148,13 +150,13 @@ class QuickCommerceQuote(BaseModel):
     app_name: str
     title: str
     url: str
-    pincode: str = "411001"
+    pincode: str | None = None
     selling_price: float
     mrp: float | None = None
     pack_size: str | None = None
     unit_price_inr: float | None = None
     unit_price_label: str | None = None  # e.g. "₹24/100g" or "₹15/unit"
-    eta_minutes_label: str = "10 mins"
+    eta_minutes_label: str = "Delivery not stated"
     in_stock: bool = True
     handling_fee_inr: float = 0.0
     delivery_fee_inr: float = 0.0
@@ -319,7 +321,7 @@ class MissedSavingResponse(BaseModel):
 
 
 class TrustReportResponse(BaseModel):
-    trust_score: int
+    trust_score: int | None = None
     seller_name: str
     is_authorized: bool
     trust_tier: str
@@ -403,8 +405,8 @@ class SellerAnalysisItem(BaseModel):
     price: float | None = None
     rating: float | None = None
     review_count: int | None = None
-    verdict: Literal["Recommended", "Proceed with Caution", "High Risk"] = "Proceed with Caution"
-    peace_of_mind_score: int = 50  # 0 to 100
+    verdict: Literal["Recommended", "Proceed with Caution", "High Risk", "Not enough data"] = "Not enough data"
+    peace_of_mind_score: int | None = None  # 0 to 100
     is_buy_box_winner: bool = False
     pros: list[str] = Field(default_factory=list)
     cons: list[str] = Field(default_factory=list)
@@ -434,15 +436,17 @@ class StoreRankingChoice(BaseModel):
     in_stock: bool = True
     is_current_store: bool = False
     seller_name: str = ""
-    peace_of_mind_score: int = 50
+    peace_of_mind_score: int | None = None
     return_terms: str = ""
     warranty_terms: str = ""
     overall_score: float = 0.0
     rank_badge: str = ""  # "Lowest Net Price", "Official & Peace of Mind", "Overall Best Choice"
     is_overall_winner: bool = False
-    store_bucket: Literal["exact_match", "lesser_known_store", "variant_mismatch"] = "exact_match"
+    store_bucket: Literal["exact_match", "unverified", "lesser_known_store", "variant_mismatch"] = "unverified"
     variant_diff_badges: list[str] = Field(default_factory=list)
-    eta_label: str = "2-4 days"
+    eta_label: str = "Delivery not stated"
+    unit_price_label: str | None = None
+    match_reasons: list[str] = Field(default_factory=list)
 
 
 # ───────────────────────────────────────────
@@ -554,9 +558,18 @@ class DiscoverStoresRequest(BaseModel):
     pincode: str | None = None
 
 
+class ConfirmLink(BaseModel):
+    """A store page the server may not read: shown as "open to confirm", with no price, never ranked."""
+    retailer: str
+    store_name: str
+    url: str
+    title: str = ""
+
+
 class DiscoverStoresResponse(BaseModel):
     query: str
     quotes: list[CompetitorQuote] = Field(default_factory=list)
+    confirm_links: list[ConfirmLink] = Field(default_factory=list)
     quick_commerce_quotes: list[QuickCommerceQuote] = Field(default_factory=list)
     rejected_count: int = 0
     cached: bool = False
@@ -565,13 +578,13 @@ class DiscoverStoresResponse(BaseModel):
 
 class CompareAllStoresRequest(BaseModel):
     payload: ClientPayload
-    pincode: str = "411001"
+    pincode: str | None = None
     user_card_ids: list[str] = Field(default_factory=list)
 
 
 class CompareAllStoresResponse(BaseModel):
     job_id: str
-    pincode: str
+    pincode: str | None = None
     cached_stores: list[CompetitorQuote] = Field(default_factory=list)
     cached_quick_commerce: list[QuickCommerceQuote] = Field(default_factory=list)
 
@@ -629,4 +642,48 @@ class VaultItemResponse(BaseModel):
     warranty_months: int
     warranty_expiry_date: str
     days_remaining: int
+
+
+class VariantFeedbackRequest(BaseModel):
+    decision_trace_id: str | None = None
+    source_url: str
+    cand_url: str
+    reported_issue: str = "wrong_variant"
+    source_spec_json: dict | None = None
+    cand_spec_json: dict | None = None
+
+
+class VariantFeedbackResponse(BaseModel):
+    review_queue_id: str
+    status: str = "pending"
+    message: str = "Queued for human variant review"
+
+
+class Stage1MatchingRequest(BaseModel):
+    payload: ClientPayload
+    candidates: list[ClientPayload] = Field(default_factory=list)
+
+
+class Stage1CandidateDecision(BaseModel):
+    retailer: str
+    url: str
+    title: str
+    listed_price: float | None = None
+    in_stock: bool = True
+    bucket: Literal["exact_match", "unverified", "variant_mismatch", "rejected"]
+    variant_diff_badges: list[str] = Field(default_factory=list)
+    reasons: list[str] = Field(default_factory=list)
+    confidence: float = 1.0
+    unit_price_cand: float | None = None
+    unit_price_unit: str | None = None
+    trace_id: str | None = None
+
+
+class Stage1MatchingResponse(BaseModel):
+    source_spec: dict
+    listed_price: float
+    stage1_latency_ms: float
+    decisions: list[Stage1CandidateDecision] = Field(default_factory=list)
+    lowest_verified_price: float | None = None
+    lowest_verified_store: str | None = None
 

@@ -1180,19 +1180,6 @@ def compute_stacked_offer_price(
                         )
                         break
 
-    no_cost_emi_found = any("no cost emi" in (o.summary or "").lower() for o in bank_offers)
-    if no_cost_emi_found:
-        alternative_paths.append(
-            AlternativeOptimizationPath(
-                title="No-Cost EMI Interest Waiver",
-                method="Equal Monthly Installments",
-                potential_savings=round(listed_price * 0.08, 2),
-                net_price=running_price,
-                confidence="high",
-                eligibility="Select 3 or 6 months No-Cost EMI at payment page with eligible bank cards",
-            )
-        )
-
     return StackedEffectivePriceResult(
         original_listed_price=listed_price,
         best_stacked_price=max(0.0, running_price),

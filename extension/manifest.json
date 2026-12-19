@@ -3,7 +3,7 @@
   "name": "OneStop – Price Intelligence for India",
   "version": "1.0.0",
   "description": "Real-time price comparison, credit card optimizer, seller trust scores & buy/wait verdicts for Indian e-commerce.",
-  "permissions": ["storage", "activeTab", "scripting", "offscreen"],
+  "permissions": ["storage", "activeTab", "scripting"],
   "host_permissions": [
     "https://*/*",
     "http://*/*",

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, use, useCallback } from "react";
+import { useEffect, useState, use, useCallback, useRef } from "react";
 import Link from "next/link";
 import {
   AlertCircle,
@@ -21,6 +21,7 @@ import {
 } from "recharts";
 import { useCardWallet } from "@/components/CardWalletProvider";
 import { CashVsPointsSection } from "@/components/CashVsPointsSection";
+import { CompareProgress, ComparePhase, StoreProgress } from "@/components/CompareProgress";
 import { Accordion } from "@/components/ui/Accordion";
 import { Badge } from "@/components/ui/Badge";
 import { Button } from "@/components/ui/Button";
@@ -70,15 +71,37 @@ export default function ProductDecisionPage({ params }: PageProps) {
   const [effectiveData, setEffectiveData] = useState<any>(null);
   const [refreshingTerms, setRefreshingTerms] = useState(false);
 
-  const [pincode, setPincode] = useState<string>("411001");
-  const [streamingStores, setStreamingStores] = useState(false);
-  const [streamStatus, setStreamStatus] = useState<string>("");
+  const [pincode, setPincode] = useState<string>("");
+  const pinOk = /^[1-9]\d{5}$/.test(pincode);
+  const [storePhase, setStorePhase] = useState<ComparePhase>("idle");
+  const [searchMessage, setSearchMessage] = useState<string>("");
+  const [storesListed, setStoresListed] = useState(false);
+  const [storeProgress, setStoreProgress] = useState<StoreProgress[]>([]);
+  const [liveStores, setLiveStores] = useState<StoreRankingChoice[]>([]);
+  const [confirmLinks, setConfirmLinks] = useState<{ store_name: string; url: string; title: string }[]>([]);
+  const [elapsedMs, setElapsedMs] = useState(0);
+  const [loadInfo, setLoadInfo] = useState<{ elapsedMs: number } | null>(null);
+  const streamingStores = storePhase === "running";
+  const esRef = useRef<EventSource | null>(null);
+  const runRef = useRef(0);
+  const startedRef = useRef(0);
+  const lastPinRef = useRef<string | null>(null);
+
+  // The pincode the user typed, from the extension's link or saved in this browser. Never a default.
+  useEffect(() => {
+    const fromLink = new URLSearchParams(window.location.hash.slice(1)).get("pincode");
+    const saved = fromLink || localStorage.getItem("onestop_pincode") || "";
+    if (/^[1-9]\d{5}$/.test(saved)) setPincode(saved);
+  }, []);
+  useEffect(() => {
+    if (pinOk) localStorage.setItem("onestop_pincode", pincode);
+  }, [pincode, pinOk]);
+  const autoRanRef = useRef<string | null>(null);
   const [quickCommerceQuotes, setQuickCommerceQuotes] = useState<QuickCommerceQuote[]>([]);
-  const [storeSortMode, setStoreSortMode] = useState<"cheapest" | "fastest">("cheapest");
 
   const [newDevicePrice, setNewDevicePrice] = useState<number>(0);
-  const [marketplaceQuote, setMarketplaceQuote] = useState<number>(10000);
-  const [externalQuote, setExternalQuote] = useState<number>(11500);
+  const [marketplaceQuote, setMarketplaceQuote] = useState<number>(0);
+  const [externalQuote, setExternalQuote] = useState<number>(0);
   const [exchangeResult, setExchangeResult] = useState<ExchangeComparisonResponse | null>(null);
   const [exchangeLoading, setExchangeLoading] = useState(false);
 
@@ -154,106 +177,174 @@ export default function ProductDecisionPage({ params }: PageProps) {
   };
 
   const handleStreamAllStores = async () => {
-    if (!product || streamingStores) return;
+    if (!product) return;
     const primaryListing = product.listings?.[0];
-    const cleanPin = pincode.replace(/\D/g, "").slice(0, 6) || "411001";
-    setPincode(cleanPin);
-    setStreamingStores(true);
-    setStreamStatus(`Checking stores for ${cleanPin}...`);
+    const cleanPin = pinOk ? pincode : "";
+
+    // A newer run makes any earlier stream irrelevant
+    const runId = ++runRef.current;
+    esRef.current?.close();
+    lastPinRef.current = cleanPin;
+    startedRef.current = performance.now();
+    setElapsedMs(0);
+    setStorePhase("running");
+    setSearchMessage("");
+    setStoresListed(false);
+    setStoreProgress([]);
+    setConfirmLinks([]);
+      setLiveStores([]);
+    setQuickCommerceQuotes([]);
+
+    const finish = (phase: ComparePhase) => {
+      setElapsedMs(performance.now() - startedRef.current);
+      setStorePhase(phase);
+      esRef.current?.close();
+    };
+
+    const upsert = (next: StoreProgress) =>
+      setStoreProgress((prev) => {
+        const i = prev.findIndex((s) => s.domain === next.domain && !!s.quick === !!next.quick);
+        if (i === -1) return [...prev, next];
+        const copy = [...prev];
+        copy[i] = { ...copy[i], ...next };
+        return copy;
+      });
+
+    const brand = (product.brand || "").trim();
+    const model = (product.model_name || "").trim();
+    const title =
+      brand && !model.toLowerCase().startsWith(brand.toLowerCase()) ? `${brand} ${model}` : model;
 
     try {
       const job = await startCompareAllStores(
         {
           retailer: primaryListing?.retailer || "store",
-          url: primaryListing?.listing_url || "https://www.amazon.in",
-          title: `${product.brand || ""} ${product.model_name || ""}`.trim(),
+          url: primaryListing?.listing_url || "",
+          title,
           brand: product.brand,
-          listed_price: primaryListing?.current_listed_price || 1000,
+          listed_price: primaryListing?.current_listed_price,
           variant_specs: product.variant_specs || {},
-          pincode: cleanPin,
+          pincode: cleanPin || null,
         },
         cleanPin,
         selectedIds
       );
+      if (runId !== runRef.current) return;
 
       const es = new EventSource(`${API_BASE}/stream-compare/${encodeURIComponent(job.job_id)}`);
+      esRef.current = es;
 
-      es.addEventListener("progress", (ev) => {
-        try {
-          const d = JSON.parse((ev as MessageEvent).data);
-          if (d.message) setStreamStatus(d.message);
-        } catch {}
-      });
+      const on = (name: string, handle: (d: any) => void) =>
+        es.addEventListener(name, (ev) => {
+          if (runId !== runRef.current) return;
+          try {
+            handle(JSON.parse((ev as MessageEvent).data));
+          } catch {}
+        });
 
-      es.addEventListener("store_quote", (ev) => {
-        try {
-          const d = JSON.parse((ev as MessageEvent).data);
-          const q = d.quote;
-          if (!q) return;
-          setProduct((prev) => {
-            if (!prev) return prev;
-            const cur = [...(prev.ranked_store_choices || [])];
-            if (cur.some((s) => s.url === q.url || s.retailer === q.retailer)) return prev;
-            const cashP = Math.round((q.listed_price || 0) + (q.delivery_fee || 0));
-            cur.push({
-              retailer: q.retailer,
-              store_name: retailerLabel(q.retailer),
-              url: q.url,
-              listed_price: q.listed_price,
-              checkout_cash_price: cashP,
-              best_user_card_net_price: cashP,
-              effective_price: cashP,
-              in_stock: q.in_stock !== false,
-              is_current_store: false,
-              seller_name: q.seller_name || "Verified seller",
-              peace_of_mind_score: 78,
-              return_terms: "Standard replacement",
-              warranty_terms: "1 Year Brand Warranty",
-              overall_score: 80,
-              rank_badge: "Live",
-              is_overall_winner: false,
-              store_bucket: q.store_bucket || (q.in_stock === false ? "lesser_known_store" : "exact_match"),
-              variant_diff_badges: q.variant_diff_badges || [],
-              eta_label: q.eta_label || (q.in_stock === false ? "Out of stock" : "2–4 days"),
-            });
-            return { ...prev, ranked_store_choices: cur };
-          });
-        } catch {}
-      });
-
-      es.addEventListener("quick_commerce_quote", (ev) => {
-        try {
-          const d = JSON.parse((ev as MessageEvent).data);
-          const qc = d.quote as QuickCommerceQuote;
-          if (!qc) return;
-          setQuickCommerceQuotes((prev) =>
-            prev.some((x) => x.platform === qc.platform) ? prev : [...prev, qc]
+      on("progress", (d) => {
+        if (d.stage === "searching") setSearchMessage(d.message);
+        if (d.stage === "stores_found") {
+          setStoresListed(true);
+          d.stores.forEach((s: { domain: string; label: string }) =>
+            upsert({ domain: s.domain, label: s.label, status: "queued" })
           );
-        } catch {}
-      });
-
-      es.addEventListener("complete", (ev) => {
-        setStreamingStores(false);
-        try {
-          const d = JSON.parse((ev as MessageEvent).data);
-          setStreamStatus(
-            `Checked ${d.stores_count ?? 0} stores and ${d.quick_commerce_count ?? 0} quick-delivery apps for ${cleanPin}.`
-          );
-        } catch {
-          setStreamStatus("Store comparison finished.");
         }
-        es.close();
+        if (d.stage === "confirm_link") {
+          setConfirmLinks((prev) => (prev.some((x) => x.url === d.url) ? prev : [...prev, d]));
+        }
+        if (d.stage === "store_checking" || d.stage === "qc_checking") {
+          upsert({ domain: d.domain, label: d.label, status: "checking", quick: d.stage === "qc_checking" });
+        }
+        if (d.stage === "store_done" || d.stage === "qc_done") {
+          upsert({
+            domain: d.domain,
+            label: d.label,
+            status: d.status,
+            price: d.price,
+            quick: d.stage === "qc_done",
+          });
+        }
       });
+
+      on("store_quote", (d) => {
+        const q = d.quote;
+        if (!q) return;
+        const cashP = Math.round((q.listed_price || 0) + (q.delivery_fee || 0));
+        const row: StoreRankingChoice = {
+          retailer: q.retailer,
+          store_name: retailerLabel(q.retailer),
+          url: q.url,
+          listed_price: q.listed_price,
+          checkout_cash_price: cashP,
+          best_user_card_net_price: cashP,
+          effective_price: cashP,
+          in_stock: q.in_stock !== false,
+          is_current_store: false,
+          seller_name: q.seller_name || "Seller not stated",
+          peace_of_mind_score: null,
+          return_terms: "Not stated",
+          warranty_terms: "Not stated",
+          overall_score: 0,
+          rank_badge: "Live",
+          is_overall_winner: false,
+          store_bucket: q.store_bucket || "unverified",
+          variant_diff_badges: q.variant_diff_badges || [],
+          eta_label: q.eta_label || (q.in_stock === false ? "Out of stock" : "Delivery not stated"),
+        };
+        setLiveStores((prev) => (prev.some((s) => s.url === row.url) ? prev : [...prev, row]));
+      });
+
+      on("quick_commerce_quote", (d) => {
+        const qc = d.quote as QuickCommerceQuote;
+        if (!qc) return;
+        setQuickCommerceQuotes((prev) =>
+          prev.some((x) => x.platform === qc.platform) ? prev : [...prev, qc]
+        );
+      });
+
+      on("complete", () => finish("done"));
 
       es.onerror = () => {
-        setStreamingStores(false);
-        es.close();
+        if (runId === runRef.current) finish("error");
       };
     } catch {
-      setStreamingStores(false);
-      setStreamStatus("Couldn't reach live comparison right now.");
+      if (runId === runRef.current) finish("error");
     }
   };
+
+  // Compare across stores as soon as the product is on screen; no click needed
+  useEffect(() => {
+    if (!product || autoRanRef.current === productId) return;
+    autoRanRef.current = productId;
+    try {
+      const saved = sessionStorage.getItem(`onestop:load:${productId}`);
+      setLoadInfo(saved ? JSON.parse(saved) : null);
+    } catch {}
+    handleStreamAllStores();
+  }, [product, productId]);
+
+  // Re-check when the delivery pincode changes
+  useEffect(() => {
+    if (!pinOk || lastPinRef.current === null || pincode === lastPinRef.current) return;
+    const t = setTimeout(handleStreamAllStores, 700);
+    return () => clearTimeout(t);
+  }, [pincode]);
+
+  useEffect(() => {
+    if (!streamingStores) return;
+    const t = setInterval(() => setElapsedMs(performance.now() - startedRef.current), 100);
+    return () => clearInterval(t);
+  }, [streamingStores]);
+
+  useEffect(
+    () => () => {
+      runRef.current++;
+      autoRanRef.current = null;
+      esRef.current?.close();
+    },
+    [productId]
+  );
 
   const handleExchangeCompare = async () => {
     if (!newDevicePrice) return;
@@ -363,16 +454,28 @@ export default function ProductDecisionPage({ params }: PageProps) {
           effective_price: l.current_listed_price || l.listed_price,
           in_stock: l.in_stock,
           is_current_store: idx === 0,
-          seller_name: l.seller_name || "Official / Direct",
-          peace_of_mind_score: l.trust_score ?? 75,
-          return_terms: "Standard replacement",
-          warranty_terms: "1 Year Brand Warranty",
-          overall_score: 80,
-          rank_badge: idx === 0 ? "Best price" : "",
-          is_overall_winner: idx === 0 && l.in_stock,
-          store_bucket: "exact_match",
-          eta_label: "2–4 days",
+          seller_name: l.seller_name || "Seller not stated",
+          peace_of_mind_score: l.trust_score ?? null,
+          return_terms: "Not stated",
+          warranty_terms: "Not stated",
+          overall_score: 0,
+          rank_badge: "",
+          is_overall_winner: false,
+          // Only the page the user opened is this product for certain
+          store_bucket: idx === 0 && (l.match_confidence ?? 0) >= 1 ? "exact_match" : "unverified",
+          eta_label: "Delivery not stated",
         }));
+
+  // Quotes arriving from the live stream are kept apart so a card-wallet refresh cannot wipe them
+  const allStores: StoreRankingChoice[] = [
+    ...baseStores,
+    ...liveStores
+      .filter((q) => !baseStores.some((b) => b.url === q.url || b.retailer === q.retailer))
+      .map((q) => ({
+        ...q,
+        store_name: storeProgress.find((p) => !p.quick && q.url.includes(p.domain))?.label || q.store_name,
+      })),
+  ];
 
   type UnifiedRow = {
     key: string;
@@ -380,59 +483,57 @@ export default function ProductDecisionPage({ params }: PageProps) {
     subtext: string;
     price: number;
     delivery: string;
-    trustScore: number;
+    trustScore: number | null;
     inStock: boolean;
     isBest: boolean;
     isQuick: boolean;
     url: string;
-    etaRank: number;
   };
 
+  // Only confirmed exact variants are compared; other variants and unconfirmed listings are listed apart
+  const isConfirmedVariant = (s: StoreRankingChoice) =>
+    s.store_bucket === "exact_match" || s.store_bucket === "lesser_known_store";
+  const otherVariantStores = allStores.filter((s) => !isConfirmedVariant(s));
+
   const unifiedRows: UnifiedRow[] = [
-    ...baseStores
-      .filter((s) => s.store_bucket !== "variant_mismatch")
-      .map((s, idx) => {
+    ...allStores
+      .filter(isConfirmedVariant)
+      .map((s) => {
         const price = s.best_user_card_net_price ?? s.effective_price ?? s.listed_price;
-        const eta = s.eta_label || (s.in_stock === false ? "Out of stock" : "2–4 days");
-        const lowerEta = eta.toLowerCase();
-        const etaRank =
-          s.in_stock === false ? 9999 : lowerEta.includes("min") ? 1 : lowerEta.includes("1-2") ? 2 : 3;
+        const eta = s.eta_label || (s.in_stock === false ? "Out of stock" : "Delivery not stated");
         return {
-          key: `store-${s.retailer}-${idx}`,
+          key: `store-${s.url || s.retailer}`,
           store: s.store_name || retailerLabel(s.retailer),
-          subtext: s.seller_name || "Official / Direct",
+          subtext: s.seller_name || "Seller not stated",
           price,
-          delivery: s.in_stock === false ? "Out of stock" : eta,
-          trustScore: s.peace_of_mind_score ?? 75,
+          delivery: !pinOk ? "Set your pincode" : s.in_stock === false ? "Out of stock" : eta,
+          trustScore: s.peace_of_mind_score ?? null,
           inStock: s.in_stock !== false,
           isBest: false,
           isQuick: false,
           url: s.url,
-          etaRank,
         };
       }),
     ...quickCommerceQuotes.map((qc, idx) => ({
       key: `qc-${qc.platform}-${idx}`,
       store: qc.app_name,
-      subtext: "10-min delivery · fees included",
+      subtext: "Quick delivery app · variant not checked",
       price: qc.total_payable_inr,
-      delivery: qc.in_stock ? qc.eta_minutes_label : "Out of stock",
-      trustScore: 85,
+      delivery: !pinOk ? "Set your pincode" : qc.in_stock ? qc.eta_minutes_label : "Out of stock",
+      trustScore: null,
       inStock: qc.in_stock,
       isBest: false,
       isQuick: true,
       url: qc.url,
-      etaRank: qc.in_stock ? 0 : 9999,
     })),
   ].sort((a, b) => {
     if (a.inStock !== b.inStock) return a.inStock ? -1 : 1;
-    if (storeSortMode === "fastest" && a.etaRank !== b.etaRank) return a.etaRank - b.etaRank;
     return a.price - b.price;
   });
 
-  if (unifiedRows.length > 0 && unifiedRows[0].inStock) {
-    unifiedRows[0].isBest = true;
-  }
+  // Quick-commerce rows have not passed the variant check, so they never win
+  const cheapest = unifiedRows.find((r) => r.inStock && !r.isQuick);
+  if (cheapest) cheapest.isBest = true;
 
   // ── Chart Data ──
   const chartPoints = (history?.observations || []).map((pt, idx) => ({
@@ -459,18 +560,18 @@ export default function ProductDecisionPage({ params }: PageProps) {
       : "No extra coupon or bank stack applied";
 
   const topSeller = product.seller_report?.sellers?.[0];
-  const sellerScore = topSeller?.peace_of_mind_score ?? primaryListing.trust_score ?? 75;
+  const sellerScore = topSeller?.peace_of_mind_score ?? primaryListing.trust_score ?? null;
   const sellerTrustInfo = trustTone(sellerScore);
-  const sellerSummary = `Seller trust: ${sellerTrustInfo.label} · ${sellerScore}/100${
+  const sellerSummary = `Seller trust: ${sellerTrustInfo.label}${sellerScore === null ? "" : ` · ${sellerScore}/100`}${
     topSeller?.seller_name || primaryListing.seller_name
       ? ` · ${topSeller?.seller_name || primaryListing.seller_name}`
       : ""
   }`;
 
   const warrantySummary =
-    baseStores[0]?.warranty_terms
+    baseStores[0]?.warranty_terms && baseStores[0].warranty_terms !== "Not stated"
       ? `${baseStores[0].warranty_terms} · ${baseStores[0].return_terms}`
-      : "1 Year Brand Warranty · Save your invoice in Vault";
+      : "Warranty not stated · Save your invoice in Vault";
 
   return (
     <div className="space-y-6">
@@ -573,21 +674,12 @@ export default function ProductDecisionPage({ params }: PageProps) {
           <div>
             <h2 className="text-[20px] font-semibold text-text">Store comparison</h2>
             <p className="text-[13px] text-muted mt-0.5">
-              {streamStatus || `${unifiedRows.length} verified store${unifiedRows.length === 1 ? "" : "s"}`}
+              {`${unifiedRows.length} verified price${unifiedRows.length === 1 ? "" : "s"}`}
+              {!pinOk && " · Set your pincode for delivery and quick delivery apps"}
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <Toggle
-              ariaLabel="Sort stores"
-              value={storeSortMode}
-              onChange={setStoreSortMode}
-              options={[
-                { value: "cheapest", label: "Cheapest" },
-                { value: "fastest", label: "Fastest" },
-              ]}
-            />
-
             <input
               type="text"
               aria-label="Delivery pincode"
@@ -595,7 +687,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
               value={pincode}
               onChange={(e) => setPincode(e.target.value.replace(/\D/g, ""))}
               className="w-20 min-h-[40px] px-2.5 rounded-[8px] border border-border bg-surface text-center font-mono text-[13px] tabular-nums text-text focus:border-accent focus:outline-none"
-              placeholder="411001"
+              placeholder="Pincode"
             />
 
             <Button
@@ -608,14 +700,24 @@ export default function ProductDecisionPage({ params }: PageProps) {
                 strokeWidth={1.5}
                 className={`w-3.5 h-3.5 ${streamingStores ? "animate-spin" : ""}`}
               />
-              <span>{streamingStores ? "Checking..." : "Compare across stores"}</span>
+              <span>{streamingStores ? "Checking..." : "Re-check stores"}</span>
             </Button>
           </div>
         </div>
 
+        <CompareProgress
+          phase={storePhase}
+          loaded={{ store: retailerLabel(primaryListing.retailer), elapsedMs: loadInfo?.elapsedMs ?? null }}
+          searchMessage={searchMessage}
+          storesListed={storesListed}
+          stores={storeProgress}
+          elapsedMs={elapsedMs}
+          cheapest={cheapest ? { store: cheapest.store, price: cheapest.price } : null}
+        />
+
         {unifiedRows.length === 0 && !streamingStores ? (
           <p className="text-[13px] text-muted py-4">
-            No store listings found yet. Click Compare across stores to check live prices.
+            No store listings found. Try Re-check stores.
           </p>
         ) : (
           <>
@@ -637,13 +739,15 @@ export default function ProductDecisionPage({ params }: PageProps) {
                     return (
                       <tr
                         key={row.key}
-                        className={row.isBest ? "bg-accent-subtle/40" : "hover:bg-surface-2/40"}
+                        className={`animate-fade-in-up transition-colors duration-500 ${
+                          row.isBest ? "bg-accent-subtle/40" : "hover:bg-surface-2/40"
+                        }`}
                       >
                         <Td>
                           <div className="flex items-center gap-2">
                             <span className="font-medium text-text">{row.store}</span>
                             {row.isBest && <Badge tone="accent">Best</Badge>}
-                            {row.isQuick && <Badge tone="neutral">10-min</Badge>}
+                            {row.isQuick && <Badge tone="neutral">Quick</Badge>}
                           </div>
                           <div className="text-[12px] text-muted">{row.subtext}</div>
                         </Td>
@@ -655,13 +759,15 @@ export default function ProductDecisionPage({ params }: PageProps) {
                         </Td>
                         <Td>
                           <span
-                            title={`Seller trust score: ${row.trustScore}/100`}
+                            title={row.trustScore === null ? "No seller data" : `Seller trust score: ${row.trustScore}/100`}
                             className="inline-flex items-center gap-1.5 text-[13px]"
                           >
                             <Badge tone={trust.tone}>{trust.label}</Badge>
-                            <span className="font-mono text-[12px] text-muted tabular-nums">
-                              {row.trustScore}/100
-                            </span>
+                            {row.trustScore !== null && (
+                              <span className="font-mono text-[12px] text-muted tabular-nums">
+                                {row.trustScore}/100
+                              </span>
+                            )}
                           </span>
                         </Td>
                         <Td className="text-right">
@@ -681,16 +787,6 @@ export default function ProductDecisionPage({ params }: PageProps) {
                     );
                   })}
 
-                  {streamingStores &&
-                    [1, 2].map((n) => (
-                      <tr key={`sk-${n}`}>
-                        <Td><Skeleton className="h-4 w-28" /></Td>
-                        <Td><Skeleton className="h-4 w-20" /></Td>
-                        <Td><Skeleton className="h-4 w-16" /></Td>
-                        <Td><Skeleton className="h-4 w-20" /></Td>
-                        <Td className="text-right"><Skeleton className="h-4 w-12 ml-auto" /></Td>
-                      </tr>
-                    ))}
                 </tbody>
               </TableWrapper>
             </div>
@@ -702,14 +798,14 @@ export default function ProductDecisionPage({ params }: PageProps) {
                 return (
                   <div
                     key={row.key}
-                    className={`py-3.5 space-y-2 ${row.isBest ? "bg-accent-subtle/30 -mx-5 px-5" : ""}`}
+                    className={`py-3.5 space-y-2 animate-fade-in-up transition-colors duration-500 ${row.isBest ? "bg-accent-subtle/30 -mx-5 px-5" : ""}`}
                   >
                     <div className="flex items-start justify-between gap-3">
                       <div className="min-w-0">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <span className="text-[14px] font-medium text-text">{row.store}</span>
                           {row.isBest && <Badge tone="accent">Best</Badge>}
-                          {row.isQuick && <Badge tone="neutral">10-min</Badge>}
+                          {row.isQuick && <Badge tone="neutral">Quick</Badge>}
                         </div>
                         <div className="text-[12px] text-muted truncate">{row.subtext}</div>
                       </div>
@@ -723,7 +819,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
                         <span className={row.inStock ? "" : "text-danger"}>{row.delivery}</span>
                         <span>·</span>
                         <span>
-                          Trust: {trust.label} ({row.trustScore}/100)
+                          Trust: {trust.label}{row.trustScore === null ? "" : ` (${row.trustScore}/100)`}
                         </span>
                       </div>
                       {row.url && (
@@ -742,14 +838,53 @@ export default function ProductDecisionPage({ params }: PageProps) {
                 );
               })}
 
-              {streamingStores && (
-                <div className="py-3 space-y-2">
-                  <Skeleton className="h-4 w-40" />
-                  <Skeleton className="h-3 w-24" />
-                </div>
-              )}
             </div>
           </>
+        )}
+
+        {confirmLinks.length > 0 && (
+          <ul className="mt-3 space-y-1 text-[13px] text-muted">
+            {confirmLinks.map((c) => (
+              <li key={c.url} className="flex justify-between gap-3">
+                <span className="truncate">{c.store_name} · {c.title}</span>
+                <a href={c.url} target="_blank" rel="noopener noreferrer" className="text-accent">
+                  Open to confirm
+                </a>
+              </li>
+            ))}
+          </ul>
+        )}
+        {otherVariantStores.length > 0 && (
+          <details className="border-t border-border pt-3">
+            <summary className="cursor-pointer text-[13px] font-medium text-muted">
+              {`${otherVariantStores.length} listing${otherVariantStores.length === 1 ? "" : "s"} not compared: different variant or variant not confirmed`}
+            </summary>
+            <ul className="mt-2 divide-y divide-border">
+              {otherVariantStores.map((s) => (
+                <li key={`other-${s.url || s.retailer}`} className="py-2.5 flex items-start justify-between gap-3">
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-[13px] font-medium text-text">{s.store_name || retailerLabel(s.retailer)}</span>
+                      <Badge tone="neutral">
+                        {s.store_bucket === "variant_mismatch" ? "Different variant" : "Needs review"}
+                      </Badge>
+                    </div>
+                    {(s.variant_diff_badges || []).length > 0 && (
+                      <div className="text-[12px] text-muted">{(s.variant_diff_badges || []).slice(0, 3).join(" · ")}</div>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2 flex-shrink-0">
+                    <span className="font-mono text-[13px] tabular-nums text-muted">{formatINR(s.listed_price)}</span>
+                    {s.url && (
+                      <a href={s.url} target="_blank" rel="noreferrer" className="min-h-[44px] px-2 inline-flex items-center text-accent" aria-label={`Open ${s.store_name}`}>
+                        <ExternalLink strokeWidth={1.5} className="w-3.5 h-3.5" />
+                      </a>
+                    )}
+                  </div>
+                </li>
+              ))}
+            </ul>
+          </details>
         )}
       </Card>
 
@@ -952,7 +1087,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
                         </div>
                       </div>
                       <Badge tone={st.tone}>
-                        {st.label} · {s.peace_of_mind_score}/100
+                        {st.label}{s.peace_of_mind_score === null ? "" : ` · ${s.peace_of_mind_score}/100`}
                       </Badge>
                     </div>
                     {s.pros.length > 0 && (
@@ -975,8 +1110,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
             </div>
           ) : (
             <p className="text-[13px] text-muted">
-              Primary seller: {primaryListing.seller_name || "Official / Direct"} (score{" "}
-              <span className="font-mono tabular-nums">{sellerScore}/100</span>).
+              Primary seller: {primaryListing.seller_name || "not stated"}.
             </p>
           )}
         </Accordion>
@@ -1000,7 +1134,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
                 <label className="block text-[12px] text-muted mb-1">Store exchange quote (₹)</label>
                 <input
                   type="number"
-                  value={marketplaceQuote}
+                  value={marketplaceQuote || ""}
                   onChange={(e) => setMarketplaceQuote(Number(e.target.value))}
                   className="w-full min-h-[44px] px-3 rounded-[8px] border border-border bg-surface font-mono text-[14px] tabular-nums text-text focus:border-accent focus:outline-none"
                 />
@@ -1009,14 +1143,14 @@ export default function ProductDecisionPage({ params }: PageProps) {
                 <label className="block text-[12px] text-muted mb-1">External buyback quote (₹)</label>
                 <input
                   type="number"
-                  value={externalQuote}
+                  value={externalQuote || ""}
                   onChange={(e) => setExternalQuote(Number(e.target.value))}
                   className="w-full min-h-[44px] px-3 rounded-[8px] border border-border bg-surface font-mono text-[14px] tabular-nums text-text focus:border-accent focus:outline-none"
                 />
               </div>
             </div>
 
-            <Button variant="outline" onClick={handleExchangeCompare} disabled={exchangeLoading}>
+            <Button variant="outline" onClick={handleExchangeCompare} disabled={exchangeLoading || !marketplaceQuote || !externalQuote}>
               {exchangeLoading ? "Calculating..." : "Compare trade-in options"}
             </Button>
 

@@ -41,7 +41,7 @@ export interface MissedSaving {
 }
 
 export interface TrustReport {
-  trust_score: number;
+  trust_score: number | null;
   seller_name: string;
   is_authorized: boolean;
   trust_tier: string;
@@ -110,8 +110,8 @@ export interface SellerAnalysisItem {
   price: number | null;
   rating: number | null;
   review_count: number | null;
-  verdict: "Recommended" | "Proceed with Caution" | "High Risk";
-  peace_of_mind_score: number;
+  verdict: "Recommended" | "Proceed with Caution" | "High Risk" | "Not enough data";
+  peace_of_mind_score: number | null;
   is_buy_box_winner: boolean;
   pros: string[];
   cons: string[];
@@ -138,13 +138,13 @@ export interface StoreRankingChoice {
   in_stock?: boolean;
   is_current_store?: boolean;
   seller_name: string;
-  peace_of_mind_score: number;
+  peace_of_mind_score: number | null;
   return_terms: string;
   warranty_terms: string;
   overall_score: number;
   rank_badge: string;
   is_overall_winner: boolean;
-  store_bucket?: "exact_match" | "lesser_known_store" | "variant_mismatch";
+  store_bucket?: "exact_match" | "lesser_known_store" | "variant_mismatch" | "unverified";
   variant_diff_badges?: string[];
   eta_label?: string;
 }
@@ -154,7 +154,7 @@ export interface QuickCommerceQuote {
   app_name: string;
   title: string;
   url: string;
-  pincode: string;
+  pincode: string | null;
   selling_price: number;
   mrp?: number | null;
   pack_size?: string | null;

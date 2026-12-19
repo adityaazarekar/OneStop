@@ -19,12 +19,23 @@ import redis.asyncio as aioredis
 from bs4 import BeautifulSoup
 from curl_cffi.requests import AsyncSession
 
+from app.fetch.guards import (
+    check_server_fetch,
+    follow_checked_async,
+    guard_browser_route,
+    guard_request_async,
+    server_fetch_refusal,
+)
 from app.config import settings
 from app.schemas.extraction import ClientPayload, ScraperResult, SearchHit
+from app.fetch.validator import Outcome, validate
+from app.fetch.robots import ensure_allowed
 from app.services.rate_guard import (
     acquire_domain_rate_limit,
+    breaker_ttl_seconds,
     extract_domain,
     is_circuit_open,
+    parse_retry_after,
     trip_circuit_breaker,
 )
 
@@ -33,31 +44,14 @@ logger = logging.getLogger(__name__)
 CACHE_TTL_SECONDS = 6 * 60 * 60  # 6 hours
 PAYLOAD_CACHE_TTL_SECONDS = 30 * 60  # 30 minutes
 IMPERSONATION_PROFILES = ["chrome", "chrome124", "safari180", "edge101"]
-BLOCK_PAGE_MARKERS = (
-    "captcha",
-    "robot check",
-    "type the characters",
-    "enter the characters you see below",
-)
 _FIXTURES_DIR = Path(__file__).resolve().parent.parent.parent / "tests" / "fixtures"
 
 
-def is_block_page(html: str | None, retailer: str = "", url: str = "") -> bool:
-    """Detect Amazon/retailer soft-block or CAPTCHA pages even when HTTP status is 200."""
-    if not html:
+def is_block_page(html: str | None, retailer: str = "", url: str = "") -> bool:  # noqa: ARG001
+    """True for a captcha, bot wall, decoy or too-small page, even when HTTP status is 200."""
+    if not html or len(html.encode("utf-8", errors="ignore")) < 20_000:
         return True
-    byte_len = len(html.encode("utf-8", errors="ignore"))
-    if byte_len < 20_000:
-        return True
-    if retailer == "amazon_in" and "/dp/" in (url or "") and "productTitle" not in html:
-        return True
-    # Only scan for captcha/bot-wall markers on small/medium pages (<120 KB) or in page <head>/top,
-    # so 1.5 MB+ JS bundles (e.g. Flipkart) mentioning "captcha" in client scripts do not false-trigger.
-    if byte_len < 120_000:
-        low = html.lower()
-        if any(marker in low for marker in BLOCK_PAGE_MARKERS):
-            return True
-    return False
+    return validate(200, html, url) is not Outcome.SUCCESS
 
 # ───────────────────────────────────────────
 # Error hierarchy
@@ -70,9 +64,10 @@ class ScraperError(Exception):
 class ScraperBlockedError(ScraperError):
     """Raised when the site returns a captcha, 403, or 503."""
 
-    def __init__(self, url: str, status: int = 0):
+    def __init__(self, url: str, status: int = 0, retry_after: float | None = None):
         self.url = url
         self.status = status
+        self.retry_after = retry_after
         super().__init__(
             f"Live fetch blocked (HTTP {status}) for {url}. "
             "Use the Chrome Extension or Android App to extract from your residential IP."
@@ -125,7 +120,7 @@ async def resolve_url_redirects(url: str, timeout: float = 3.0) -> str:
 
     parsed = urlparse(url)
     host = (parsed.hostname or "").lower()
-    if not any(sd in host for sd in _SHORTENER_DOMAINS):
+    if not any(host == sd or host.endswith("." + sd) for sd in _SHORTENER_DOMAINS) or server_fetch_refusal(url):
         return url
 
     headers = {
@@ -139,7 +134,9 @@ async def resolve_url_redirects(url: str, timeout: float = 3.0) -> str:
     try:
         import httpx
 
-        async with httpx.AsyncClient(follow_redirects=True, timeout=timeout) as client:
+        async with httpx.AsyncClient(
+            follow_redirects=True, timeout=timeout, event_hooks={"request": [guard_request_async]}
+        ) as client:
             resp = await client.head(url, headers=headers)
             if resp.status_code in (405, 403, 400):
                 async with client.stream("GET", url, headers=headers) as stream_resp:
@@ -365,6 +362,7 @@ class BaseScraper(ABC):
         if settings.scraper_mode == "mock":
             return self._load_mock_fixture()
 
+        check_server_fetch(url)
         key = _cache_key(url)
         try:
             redis = await get_redis()
@@ -379,6 +377,7 @@ class BaseScraper(ABC):
         cb_open, cb_reason = await is_circuit_open(domain)
         if cb_open:
             raise ScraperBlockedError(url, 429)
+        await ensure_allowed(url)  # robots.txt; raises RobotsDisallowedError
 
         # 2. curl_cffi with up to 3 attempts rotating impersonation profiles on soft/hard blocks
         html: str | None = None
@@ -406,6 +405,12 @@ class BaseScraper(ABC):
                 html = candidate
                 break
             except ScraperBlockedError as exc:
+                if exc.status in (429, 503):
+                    # Rate limited: rotating fingerprints or launching a browser only makes it worse.
+                    await trip_circuit_breaker(
+                        domain, f"HTTP {exc.status}", ttl_seconds=breaker_ttl_seconds(exc.status, exc.retry_after)
+                    )
+                    raise
                 logger.warning("curl_cffi blocked for %s (profile=%s, status=%s)", url, profile, exc.status)
                 await self._discard_pooled_session()
                 last_err = exc
@@ -447,9 +452,11 @@ class BaseScraper(ABC):
         sem = _get_retailer_semaphore(self.retailer or "generic")
         async with sem:
             session = await self._get_or_create_session(impersonate, force_new=force_fresh_session)
-            resp = await session.get(url, headers=headers, timeout=20)
+            resp, _ = await follow_checked_async(
+                lambda u: session.get(u, headers=headers, timeout=20, allow_redirects=False), url
+            )
             if resp.status_code in (403, 429, 503):
-                raise ScraperBlockedError(url, resp.status_code)
+                raise ScraperBlockedError(url, resp.status_code, parse_retry_after(resp.headers.get("retry-after")))
             if resp.status_code >= 400:
                 raise ScraperNetworkError(
                     f"HTTP {resp.status_code} for {url}"
@@ -475,6 +482,7 @@ class BaseScraper(ABC):
                         "Chrome/131.0.0.0 Safari/537.36"
                     ),
                 )
+                await ctx.route("**/*", guard_browser_route)
                 page = await ctx.new_page()
                 resp = await page.goto(url, wait_until="domcontentloaded", timeout=25000)
                 if resp and resp.status in (403, 429, 503):

@@ -45,9 +45,11 @@ async def test_resolve_url_redirects_skips_canonical_and_resolves_shortlinks():
         mock_client.__aexit__ = AsyncMock(return_value=False)
         mock_client_cls.return_value = mock_client
 
-        resolved = await resolve_url_redirects("https://amzn.in/d/abc123")
+        # Amazon short links resolve like any other since the 2026-12-18 owner decision
+        assert await resolve_url_redirects("https://amzn.in/d/abc123") == "https://www.amazon.in/dp/B0FQF5DG3P?ref=short"
+        resolved = await resolve_url_redirects("https://bit.ly/abc123")
         assert resolved == "https://www.amazon.in/dp/B0FQF5DG3P?ref=short"
-        mock_client.head.assert_called_once()
+        assert mock_client.head.call_count == 2
 
 
 def test_flipkart_lexbor_parse_speed_under_100ms():
@@ -175,7 +177,10 @@ async def test_rate_guard_redis_rate_limit_and_circuit_breaker():
         await rate_guard.acquire_domain_rate_limit(
             "example.com", interval_seconds=2.0, redis_client=fake_redis
         )
-        fake_redis.set.assert_called_once_with("rate_limit:example.com", "1", px=2000, nx=True)
+        fake_redis.set.assert_called_once()
+        args, kwargs = fake_redis.set.call_args
+        assert args == ("rate_limit:example.com", "1") and kwargs["nx"] is True
+        assert 2000 <= kwargs["px"] <= 2800  # 2 s interval with up to 40% jitter
 
         await rate_guard.trip_circuit_breaker(
             "example.com", reason="HTTP 503", ttl_seconds=1800, redis_client=fake_redis

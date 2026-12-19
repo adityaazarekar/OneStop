@@ -12,15 +12,15 @@ export const API_BASE = process.env.NEXT_PUBLIC_API_BASE || "http://localhost:80
 
 export async function startCompareAllStores(
   payload: Record<string, any>,
-  pincode = "411001",
+  pincode = "",
   userCardIds: string[] = []
-): Promise<{ job_id: string; pincode: string }> {
+): Promise<{ job_id: string; pincode: string | null }> {
   const res = await fetch(`${API_BASE}/compare-all-stores`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       payload,
-      pincode,
+      pincode: pincode || null,
       user_card_ids: userCardIds,
     }),
   });

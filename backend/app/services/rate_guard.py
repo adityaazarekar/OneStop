@@ -14,7 +14,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
 import time
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from collections.abc import Awaitable, Callable
 from typing import TypeVar
 from urllib.parse import urlparse
@@ -26,6 +29,7 @@ from tenacity import (
     retry_if_exception,
     stop_after_attempt,
     wait_exponential,
+    wait_random,
 )
 
 from app.config import settings
@@ -50,13 +54,43 @@ _redis_client: aioredis.Redis | None = None
 
 
 class RateLimitOrBlockedError(Exception):
-    """Raised on HTTP 403 / 429 / CAPTCHA — MUST NOT be retried."""
+    """Raised on HTTP 403 / 429 / 503 / CAPTCHA — MUST NOT be retried."""
 
-    def __init__(self, domain: str, status_code: int | None = None, reason: str = "Blocked"):
+    def __init__(self, domain: str, status_code: int | None = None, reason: str = "Blocked", retry_after: float | None = None):
         self.domain = domain
         self.status_code = status_code
         self.reason = reason
+        self.retry_after = retry_after
         super().__init__(f"[{domain}] {reason} (status={status_code})")
+
+
+MIN_BREAKER_TTL_SECONDS = 60
+
+
+def parse_retry_after(value: str | None, now: datetime | None = None) -> float | None:
+    """Seconds to wait from a Retry-After header (delta-seconds or HTTP-date); None when absent/invalid."""
+    if not value:
+        return None
+    v = str(value).strip()
+    if v.isdigit():
+        return float(v)
+    try:
+        when = parsedate_to_datetime(v)
+    except (TypeError, ValueError):
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return max(0.0, (when - (now or datetime.now(timezone.utc))).total_seconds())
+
+
+def breaker_ttl_seconds(status_code: int | None, retry_after: float | None) -> int:
+    """How long to leave a domain alone after a block: the server's Retry-After when it gives one
+    (bounded to [60 s, 30 min]); 5 min for 429/503 without it; 30 min for 403 / captcha."""
+    if retry_after is not None:
+        return int(min(CIRCUIT_BREAKER_TTL_SECONDS, max(MIN_BREAKER_TTL_SECONDS, retry_after)))
+    if status_code in (429, 503):
+        return 5 * 60
+    return CIRCUIT_BREAKER_TTL_SECONDS
 
 
 class CircuitOpenError(Exception):
@@ -100,7 +134,8 @@ async def acquire_domain_rate_limit(
     automatic fallback to the per-process AsyncLimiter if Redis is unreachable.
     """
     d = domain.lower().strip()
-    px_ms = max(200, int(interval_seconds * 1000))
+    # Jitter so parallel workers never hit a store in lock-step
+    px_ms = max(200, int(interval_seconds * 1000 * random.uniform(1.0, 1.4)))
     key = f"rate_limit:{d}"
     r = redis_client or await _get_redis()
     if r is not None:
@@ -180,7 +215,9 @@ async def trip_circuit_breaker(
 
 def _is_retryable_exception(exc: BaseException) -> bool:
     """Retry transient network/5xx errors ONLY; never retry 403/429/CircuitOpen."""
-    if isinstance(exc, (RateLimitOrBlockedError, CircuitOpenError, asyncio.CancelledError)):
+    from app.fetch.robots import RobotsDisallowedError
+
+    if isinstance(exc, (RateLimitOrBlockedError, CircuitOpenError, RobotsDisallowedError, asyncio.CancelledError)):
         return False
     status = getattr(exc, "status_code", None)
     if status is None and hasattr(exc, "response"):
@@ -210,6 +247,10 @@ async def guarded_domain_call(
     is_open, reason = await is_circuit_open(domain, redis_client=redis_client)
     if is_open:
         raise CircuitOpenError(domain, reason)
+    if "://" in url_or_domain:
+        from app.fetch.robots import ensure_allowed
+
+        await ensure_allowed(url_or_domain)  # raises RobotsDisallowedError (not retried)
 
     limiter = get_domain_limiter(domain)
 
@@ -223,7 +264,7 @@ async def guarded_domain_call(
     try:
         async for attempt in AsyncRetrying(
             stop=stop_after_attempt(max_attempts),
-            wait=wait_exponential(multiplier=0.5, min=0.5, max=2.0),
+            wait=wait_exponential(multiplier=0.5, min=0.5, max=2.0) + wait_random(0, 0.5),
             retry=retry_if_exception(_is_retryable_exception),
             reraise=True,
         ):
@@ -231,7 +272,11 @@ async def guarded_domain_call(
                 try:
                     return await _run_once()
                 except RateLimitOrBlockedError as blocked:
-                    await trip_circuit_breaker(domain, blocked.reason, redis_client=redis_client)
+                    await trip_circuit_breaker(
+                        domain, blocked.reason,
+                        ttl_seconds=breaker_ttl_seconds(blocked.status_code, blocked.retry_after),
+                        redis_client=redis_client,
+                    )
                     raise
     except RateLimitOrBlockedError:
         raise

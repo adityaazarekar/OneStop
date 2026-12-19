@@ -25,7 +25,7 @@ from app.schemas.extraction import (
 
 @dataclass
 class TrustReport:
-    trust_score: int  # 0-100
+    trust_score: int | None  # 0-100, None without evidence
     seller_name: str
     is_authorized: bool
     trust_tier: str  # official / premium / authorized / unknown
@@ -60,8 +60,6 @@ def analyze_dynamic_sellers(
                 seller_name=fallback_seller_name,
                 price=current_price,
                 rating=fallback_seller_rating,
-                fulfillment="Direct / Platform Partner",
-                return_policy="Standard Platform Replacement",
                 is_buy_box_winner=True,
             )
         )
@@ -133,18 +131,21 @@ def analyze_dynamic_sellers(
                 score -= 5
 
         # Clamp score
-        peace_of_mind = max(10, min(98, score))
+        # Without a rating or review evidence there is nothing to score.
+        peace_of_mind = max(10, min(98, score)) if (rating is not None or review_signals) else None
 
         # Verdict
-        if peace_of_mind >= 75:
+        if peace_of_mind is None:
+            verdict = "Not enough data"
+        elif peace_of_mind >= 75:
             verdict = "Recommended"
         elif peace_of_mind >= 50:
             verdict = "Proceed with Caution"
         else:
             verdict = "High Risk"
 
-        risk_summary = "; ".join(risks) if risks else "Low friction; standard manufacturer warranty applies"
-        why = f"{verdict} based on rating ({rating or 'N/A'}★) and {s.fulfillment or 'direct fulfillment'}"
+        risk_summary = "; ".join(risks) if risks else ("No risk signals found" if peace_of_mind is not None else "Not enough data")
+        why = f"{verdict}: rating {rating}★" if rating is not None else verdict
 
         seller_items.append(
             SellerAnalysisItem(
@@ -158,30 +159,24 @@ def analyze_dynamic_sellers(
                 pros=pros,
                 cons=cons,
                 risk_assessment=risk_summary,
-                fulfillment_type=s.fulfillment or "Standard Dispatch",
-                return_policy=s.return_policy or "7-Day Replacement / Support",
+                fulfillment_type=s.fulfillment or "Not stated",
+                return_policy=s.return_policy or "Not stated",
                 why_buy_here=why,
             )
         )
 
-    # Pick recommended seller: highest peace_of_mind_score among reasonable prices
-    if seller_items:
-        recommended = max(seller_items, key=lambda x: (x.peace_of_mind_score, -(x.price or 999999)))
-        rec_reason = (
-            f"Recommended '{recommended.seller_name}' with {recommended.peace_of_mind_score}/100 Peace of Mind score "
-            f"({recommended.fulfillment_type}, {recommended.verdict})."
-        )
+    # Recommend only among sellers we have evidence about.
+    scored = [x for x in seller_items if x.peace_of_mind_score is not None]
+    if scored:
+        best = max(scored, key=lambda x: (x.peace_of_mind_score, -(x.price or 999999)))
+        rec_name = best.seller_name
+        rec_reason = f"Recommended '{rec_name}' with {best.peace_of_mind_score}/100 score ({best.verdict})."
     else:
-        recommended = SellerAnalysisItem(
-            seller_name="Official Listing",
-            verdict="Recommended",
-            peace_of_mind_score=75,
-            why_buy_here="Direct retailer listing with standard brand warranty",
-        )
-        rec_reason = "Direct official retail listing with manufacturer warranty."
+        rec_name = next((x.seller_name for x in seller_items if x.is_buy_box_winner), "")
+        rec_reason = "Not enough data to compare sellers."
 
     return MultiSellerReport(
-        recommended_seller=recommended.seller_name,
+        recommended_seller=rec_name,
         recommended_reason=rec_reason,
         sellers=seller_items,
     )
@@ -281,8 +276,9 @@ async def compute_trust_score(
         )
         breakdown["price_hike"] = "-5 (above 90d median)"
 
-    # Clamp
-    score = max(0, min(100, score))
+    # Clamp; no authorised-seller match, rating or reviews means there is nothing to score.
+    has_evidence = is_auth or seller_rating is not None or review_signals is not None
+    score = max(0, min(100, score)) if has_evidence else None
 
     return TrustReport(
         trust_score=score,

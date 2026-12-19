@@ -155,12 +155,10 @@
   let currentPayload = null;
   let currentAnalysis = null;
   let competitorQuotes = null;
-  let quickCommerceQuotes = [];
+  let confirmLinks = [];
   let isComparing = false;
   let streamProgressMsg = "";
-  let userPincode = "411001";
-  let storeSortMode = "cheapest"; // "cheapest" | "fastest"
-  let activeCompareEventSource = null;
+  let userPincode = "";
   let activeUrl = "";
   let activeRequestId = 0;
   let host = null;
@@ -177,6 +175,168 @@
       });
     }
   } catch (_) {}
+
+  // ── Wallet and savings ──
+  const CARD_NUMBER = /(?:\d[ -]?){12,19}/;
+  let wallet = { instruments: [], memberships: [], used: {}, emi: false };
+  let savings = null;
+  let savingsKey = "";
+  let walletError = "";
+  try {
+    chrome.storage.local.get(["onestop_wallet"], (res) => {
+      if (res && res.onestop_wallet) wallet = { ...wallet, ...res.onestop_wallet };
+    });
+  } catch (_) {}
+
+  function periodKey(capPeriod) {
+    const d = new Date();
+    return capPeriod === "quarter"
+      ? `${d.getFullYear()}-Q${Math.floor(d.getMonth() / 3) + 1}`
+      : `${d.getFullYear()}-${d.getMonth() + 1}`;
+  }
+
+  // Only amounts entered for the month or quarter that is running now are sent
+  function walletForRequest() {
+    const used = {};
+    Object.entries(wallet.used).forEach(([id, u]) => {
+      if (u.period === periodKey(u.capPeriod)) used[id] = u.amount;
+    });
+    return { instruments: wallet.instruments, memberships: wallet.memberships, used, emi: wallet.emi };
+  }
+
+  function saveWallet() {
+    try {
+      chrome.storage.local.set({ onestop_wallet: wallet });
+    } catch (_) {}
+    savingsKey = "";
+    drawSavings();
+  }
+
+  function requestSavings() {
+    if (!currentPayload?.listed_price) return;
+    const body = {
+      price: String(currentPayload.listed_price),
+      store: currentPayload.retailer,
+      category: currentPayload.category || null,
+      wallet: walletForRequest(),
+    };
+    const key = JSON.stringify(body);
+    if (key === savingsKey) return;
+    savingsKey = key;
+    savings = null;
+    chrome.runtime.sendMessage({ type: "ONESTOP_SAVINGS", body }, (res) => {
+      if (key !== savingsKey) return; // the page or wallet changed meanwhile
+      savings = res || { success: false, error: "Savings unavailable" };
+      drawSavings();
+    });
+  }
+
+  function savingsBody() {
+    if (!savings) return "Checking approved offers...";
+    if (!savings.success) return esc(savings.error);
+    const r = savings.result;
+    const later = [
+      ["cashback", r.back_later.cashback, "₹"],
+      ["voucher", r.back_later.voucher, "₹"],
+      ["points", r.back_later.points, ""],
+    ].filter(([, v]) => Number(v) > 0).map(([k, v, unit]) => `<div>Later, ${k}: ${unit}${esc(v)}</div>`).join("");
+    const proof = r.savings.map((s) => `
+      <div style="margin-top:6px;">
+        <b>${s.kind === "points" ? `${esc(s.amount)} points` : `₹${esc(s.amount)}`}</b> ${esc(s.kind === "now" ? "off now" : s.kind)}:
+        “${esc(s.clause)}” ${safeHref(s.source_url) ? `<a href="${safeHref(s.source_url)}" target="_blank" rel="noopener noreferrer" class="os-link">terms</a>` : ""}
+        · until ${esc(s.valid_to)}
+        ${s.cap_period === "order" ? "" : `<div>Already used this ${esc(s.cap_period)}: ₹<input class="osUsed" data-id="${esc(s.rule_id)}" data-period="${esc(s.cap_period)}" inputmode="numeric" style="width:70px;" /></div>`}
+      </div>`).join("");
+    return `
+      <div><b>Pay now ₹${esc(r.pay_now)}</b>${r.effective !== r.pay_now ? ` · after cashback ₹${esc(r.effective)}` : ""}</div>
+      ${later}
+      ${r.savings.length ? `<ol style="margin:6px 0;padding-left:18px;">${r.steps.map((x) => `<li>${esc(x)}</li>`).join("")}</ol>` : `<div>No approved offer applies to this page.</div>`}
+      ${proof}
+      ${r.lose_if.length ? `<div style="margin-top:6px;">You lose this if ${r.lose_if.map(esc).join("; or ")}.</div>` : ""}
+      ${r.locked.map((l) => `<div style="margin-top:4px;">Not counted, ${esc(l.reason)}.</div>`).join("")}
+      ${(r.pending || []).map((l) => `<div style="margin-top:4px;color:var(--muted);">Pending your approval, not counted: “${esc(l.clause)}”</div>`).join("")}`;
+  }
+
+  function drawSavings() {
+    const box = shadow?.getElementById("osSavings");
+    if (!box) return;
+    requestSavings();
+    const pageOffers = (currentPayload?.raw_live_offers || []).filter((o) => o.offer_type !== "fee").slice(0, 5);
+    const open = shadow.getElementById("osWallet")?.open ? "open" : "";
+    box.innerHTML = `
+      <div style="font-size:13px;font-weight:600;margin-bottom:4px;">Savings</div>
+      ${savingsBody()}
+      ${pageOffers.length ? `<div style="margin-top:8px;color:var(--muted);">Offers on this page (not counted):
+        ${pageOffers.map((o) => `<div>• ${esc(String(o.raw_text || o.title || "").slice(0, 140))}</div>`).join("")}</div>` : ""}
+      <details id="osWallet" ${open} style="margin-top:8px;">
+        <summary>My wallet (${wallet.instruments.length})</summary>
+        ${wallet.instruments.map((i, n) => `<div>${esc(i.bank)} ${esc(i.product)} (${esc(i.type.replace("_", " "))})
+          <button class="osDrop" data-n="${n}" aria-label="Remove">×</button></div>`).join("")}
+        <div style="margin-top:4px;">
+          <input id="osBank" placeholder="Bank" aria-label="Bank" style="width:80px;" />
+          <input id="osProduct" placeholder="Card or app name" aria-label="Card or app name" style="width:120px;" />
+          <select id="osType" aria-label="Type">
+            <option value="credit_card">Credit card</option><option value="debit_card">Debit card</option><option value="upi">UPI</option>
+          </select>
+          <button id="osAdd">Add</button>
+        </div>
+        <div style="margin-top:4px;">Memberships <input id="osMembers" aria-label="Memberships, separated by commas" value="${esc(wallet.memberships.join(", "))}" style="width:180px;" /></div>
+        <label><input id="osEmi" type="checkbox" ${wallet.emi ? "checked" : ""} /> I would pay by EMI</label>
+        <div style="color:var(--danger);">${esc(walletError)}</div>
+        <div style="color:var(--muted);">Names only. Never type a card number.</div>
+      </details>`;
+
+    const value = (id) => shadow.getElementById(id).value.trim();
+    const refuse = (...texts) => {
+      walletError = texts.some((t) => CARD_NUMBER.test(t)) ? "That looks like a card number. It was not saved." : "";
+      if (walletError) drawSavings();
+      return !!walletError;
+    };
+    shadow.getElementById("osAdd").addEventListener("click", () => {
+      const bank = value("osBank");
+      const product = value("osProduct");
+      if (!bank || refuse(bank, product)) return;
+      wallet.instruments.push({ bank, product, type: value("osType") });
+      saveWallet();
+    });
+    box.querySelectorAll(".osDrop").forEach((b) => b.addEventListener("click", () => {
+      wallet.instruments.splice(Number(b.dataset.n), 1);
+      saveWallet();
+    }));
+    shadow.getElementById("osMembers").addEventListener("change", () => {
+      const text = value("osMembers");
+      if (refuse(text)) return;
+      wallet.memberships = text.split(",").map((x) => x.trim()).filter(Boolean);
+      saveWallet();
+    });
+    shadow.getElementById("osEmi").addEventListener("change", (ev) => {
+      wallet.emi = ev.target.checked;
+      saveWallet();
+    });
+    box.querySelectorAll(".osUsed").forEach((input) => {
+      input.value = wallet.used[input.dataset.id]?.amount ?? "";
+      input.addEventListener("change", () => {
+        const amount = Number(input.value);
+        if (!(amount >= 0 && amount < 10000000)) return;
+        const capPeriod = input.dataset.period;
+        wallet.used[input.dataset.id] = { amount, capPeriod, period: periodKey(capPeriod) };
+        saveWallet();
+      });
+    });
+  }
+
+  const pincodeNote = () => window.OneStopPincode.note(userPincode, currentPayload?.page_pincode);
+
+  // Updates in place: redrawing on the input's change event would swallow a click on Compare
+  function showPincode() {
+    shadow.querySelectorAll("[data-eta]").forEach((td) => {
+      td.textContent = userPincode ? td.dataset.eta : "Set your pincode";
+    });
+    const note = shadow.getElementById("osPincodeNote");
+    if (note) note.textContent = pincodeNote();
+    const link = shadow.querySelector(".os-dashboard-link");
+    if (link) link.href = link.href.split("#")[0] + (userPincode ? `#pincode=${userPincode}` : "");
+  }
 
   function ensureWidget() {
     if (host) return;
@@ -552,31 +712,31 @@
 
     // ── Compare Across Stores ──
     const ranked = (a.ranked_store_choices || []).filter((s) => s.store_bucket !== "variant_mismatch");
-    const qcList =
-      quickCommerceQuotes && quickCommerceQuotes.length > 0
-        ? quickCommerceQuotes
-        : a.quick_commerce_quotes || [];
+    const qcList = a.quick_commerce_quotes || [];
 
     const combinedRows = [
       ...ranked.map((st) => ({
         store: st.store_name || retailerLabel(st.retailer),
         price: st.best_user_card_net_price || st.effective_price || st.listed_price,
-        eta: st.in_stock === false ? "Out of stock" : st.eta_label || "2–4 days",
+        eta: st.in_stock === false ? "Out of stock" : st.eta_label || "Delivery not stated",
         inStock: st.in_stock !== false,
         url: st.url,
         isCurrent: !!st.is_current_store,
         isBest: !!st.is_overall_winner && st.in_stock !== false,
+        confirmed: st.store_bucket === "exact_match" || st.store_bucket === "lesser_known_store",
       })),
       ...qcList.map((qc) => ({
-        store: `${qc.app_name} (10-min)`,
+        store: `${qc.app_name} (quick)`,
         price: qc.total_payable_inr || qc.selling_price,
-        eta: qc.in_stock ? qc.eta_minutes_label || "10 mins" : "Out of stock",
+        eta: qc.in_stock ? qc.eta_minutes_label || "Delivery not stated" : "Out of stock",
         inStock: qc.in_stock !== false,
         url: qc.url,
         isCurrent: false,
         isBest: false,
+        confirmed: false,
       })),
     ].sort((x, y) => {
+      if (x.confirmed !== y.confirmed) return x.confirmed ? -1 : 1;
       if (x.inStock !== y.inStock) return x.inStock ? -1 : 1;
       return (x.price || 9999999) - (y.price || 9999999);
     });
@@ -586,9 +746,11 @@
         <span style="font-size:13px;font-weight:600;">Stores</span>
         <div style="display:flex;align-items:center;gap:6px;font-size:12px;">
           <span style="color:var(--muted);">Pincode</span>
-          <input id="osPincodeInput" type="text" maxlength="6" value="${esc(userPincode)}" style="width:66px;min-height:32px;padding:2px 6px;border:1px solid var(--border);border-radius:6px;background:var(--surface);font-family:'Geist Mono',monospace;font-size:12px;color:var(--text);" />
+          <input id="osPincodeInput" type="text" inputmode="numeric" maxlength="6" placeholder="Pincode" aria-label="Your pincode" value="${esc(userPincode)}" style="width:66px;min-height:32px;padding:2px 6px;border:1px solid var(--border);border-radius:6px;background:var(--surface);font-family:'Geist Mono',monospace;font-size:12px;color:var(--text);" />
         </div>
       </div>
+
+      <div id="osPincodeNote" style="margin-bottom:8px;font-size:12px;color:var(--muted);">${esc(pincodeNote())}</div>
 
       <button class="os-btn-compare" id="osBtnCompare" ${isComparing ? "disabled" : ""}>
         ${isComparing ? '<span class="spinner"></span> Comparing across stores...' : "Compare across stores"}
@@ -604,12 +766,13 @@
             </thead>
             <tbody>
               ${combinedRows.slice(0, 6).map((row, idx) => `
-                <tr class="${idx === 0 && row.inStock ? "os-win" : ""}">
+                <tr class="${idx === 0 && row.inStock && row.confirmed ? "os-win" : ""}">
                   <td>
                     <span style="font-weight:500;">${esc(row.store)}</span>
                     ${row.isCurrent ? `<span class="os-badge" style="margin-left:4px;">Here</span>` : ""}
+                    ${row.confirmed ? "" : `<span class="os-badge" style="margin-left:4px;">Not confirmed</span>`}
                   </td>
-                  <td style="color:${row.inStock ? "var(--muted)" : "var(--danger)"};">${esc(row.eta)}</td>
+                  <td style="color:${row.inStock ? "var(--muted)" : "var(--danger)"};"><span data-eta="${esc(row.eta)}">${esc(userPincode ? row.eta : "Set your pincode")}</span></td>
                   <td class="os-mono">${fmt(row.price)}</td>
                   <td style="text-align:right;">${
                     row.isCurrent
@@ -624,10 +787,17 @@
           </table>
         </div>
       ` : ""}
+      ${confirmLinks.map((c) => safeHref(c.url) ? `
+        <div class="os-row" style="margin-top:6px;font-size:12px;">
+          <span style="color:var(--muted);">${esc(c.store_name)}</span>
+          <a href="${safeHref(c.url)}" target="_blank" rel="noopener noreferrer" class="os-link">Open to confirm</a>
+        </div>` : "").join("")}
     </div>`;
 
+    bodyHtml += `<div class="os-section" id="osSavings" style="font-size:12px;"></div>`;
+
     const dashUrl = a.canonical_product_id
-      ? `http://localhost:3000/product/${encodeURIComponent(a.canonical_product_id)}`
+      ? `http://localhost:3000/product/${encodeURIComponent(a.canonical_product_id)}${userPincode ? `#pincode=${userPincode}` : ""}`
       : "";
 
     drawer.innerHTML = `
@@ -640,142 +810,44 @@
     `;
 
     shadow.getElementById("osClose")?.addEventListener("click", () => drawer.classList.remove("os-open"));
-    shadow.getElementById("osSortCheapest")?.addEventListener("click", () => {
-      storeSortMode = "cheapest";
-      renderResult(data);
-    });
-    shadow.getElementById("osSortFastest")?.addEventListener("click", () => {
-      storeSortMode = "fastest";
-      renderResult(data);
-    });
+    drawSavings();
     const pinInput = shadow.getElementById("osPincodeInput");
     if (pinInput) {
       pinInput.addEventListener("change", (ev) => {
         const val = String(ev.target.value || "").replace(/\D/g, "");
-        if (val.length === 6) {
-          userPincode = val;
-          try {
-            if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
-              chrome.storage.local.set({ onestop_pincode: val });
-            }
-          } catch (_) {}
+        if (val && !window.OneStopPincode.valid(val)) {
+          shadow.getElementById("osPincodeNote").textContent = "Enter a 6 digit pincode";
+          return;
         }
+        userPincode = val;
+        try {
+          if (val) chrome.storage.local.set({ onestop_pincode: val });
+          else chrome.storage.local.remove("onestop_pincode");
+        } catch (_) {}
+        showPincode();
       });
     }
     shadow.getElementById("osBtnCompare")?.addEventListener("click", () => {
       if (!currentPayload || isComparing) return;
       const pinVal = shadow.getElementById("osPincodeInput")?.value?.replace(/\D/g, "") || userPincode;
-      if (pinVal.length === 6) userPincode = pinVal;
-      currentPayload.pincode = userPincode;
+      if (window.OneStopPincode.valid(pinVal)) userPincode = pinVal;
+      currentPayload.pincode = userPincode || null;
       isComparing = true;
-      streamProgressMsg = `Checking stores & 10-min apps for pincode ${userPincode}...`;
+      streamProgressMsg = userPincode
+        ? `Checking stores & quick delivery apps for pincode ${userPincode}...`
+        : "Checking stores. Set your pincode to include quick delivery apps.";
       renderResult(data);
-      startLiveSseComparison(data);
+      startComparison();
     });
   }
 
-  function startLiveSseComparison(data) {
-    if (activeCompareEventSource) {
-      try { activeCompareEventSource.close(); } catch (_) {}
-      activeCompareEventSource = null;
-    }
-    fetch("http://localhost:8000/api/v1/compare-all-stores", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ payload: currentPayload, pincode: userPincode }),
-    })
-      .then((r) => r.json())
-      .then((jobInfo) => {
-        if (!jobInfo || !jobInfo.job_id) throw new Error("No job_id");
-        const es = new EventSource(`http://localhost:8000/api/v1/stream-compare/${encodeURIComponent(jobInfo.job_id)}`);
-        activeCompareEventSource = es;
-
-        es.addEventListener("progress", (e) => {
-          try {
-            const d = JSON.parse(e.data);
-            if (d.message) {
-              streamProgressMsg = d.message;
-              renderResult(data);
-            }
-          } catch (_) {}
-        });
-
-        es.addEventListener("store_quote", (e) => {
-          try {
-            const d = JSON.parse(e.data);
-            const q = d.quote;
-            if (q && currentAnalysis) {
-              const list = currentAnalysis.ranked_store_choices || [];
-              if (!list.some((s) => s.url === q.url || s.retailer === q.retailer)) {
-                const cashP = Math.round((q.listed_price || 0) + (q.delivery_fee || 0));
-                list.push({
-                  retailer: q.retailer,
-                  store_name: retailerLabel(q.retailer),
-                  url: q.url,
-                  listed_price: q.listed_price,
-                  checkout_cash_price: cashP,
-                  best_user_card_net_price: cashP,
-                  effective_price: cashP,
-                  in_stock: q.in_stock !== false,
-                  is_current_store: false,
-                  seller_name: q.seller_name || "Verified Store",
-                  peace_of_mind_score: 78,
-                  rank_badge: "Live Verified",
-                  is_overall_winner: false,
-                  store_bucket: q.store_bucket || (q.in_stock === false ? "lesser_known_store" : "exact_match"),
-                  variant_diff_badges: q.variant_diff_badges || [],
-                  eta_label: q.eta_label || (q.in_stock === false ? "Out of stock" : "2-4 days"),
-                });
-                currentAnalysis.ranked_store_choices = list;
-                streamProgressMsg = `Verified ${retailerLabel(q.retailer)} (${fmt(cashP)})...`;
-                renderResult({ success: true, analysis: currentAnalysis, payload: currentPayload });
-              }
-            }
-          } catch (_) {}
-        });
-
-        es.addEventListener("quick_commerce_quote", (e) => {
-          try {
-            const d = JSON.parse(e.data);
-            const qc = d.quote;
-            if (qc) {
-              if (!quickCommerceQuotes.some((x) => x.platform === qc.platform)) {
-                quickCommerceQuotes.push(qc);
-                streamProgressMsg = `Found ${qc.app_name} (${qc.eta_minutes_label}: ${fmt(qc.total_payable_inr)})...`;
-                renderResult({ success: true, analysis: currentAnalysis, payload: currentPayload });
-              }
-            }
-          } catch (_) {}
-        });
-
-        es.addEventListener("complete", (e) => {
-          isComparing = false;
-          try {
-            const d = JSON.parse(e.data);
-            streamProgressMsg = `Completed: ${d.stores_count || 0} online stores + ${d.quick_commerce_count || 0} quick-commerce apps checked.`;
-          } catch (_) {
-            streamProgressMsg = "Multi-store & Quick-Commerce check complete.";
-          }
-          es.close();
-          activeCompareEventSource = null;
-          renderResult({ success: true, analysis: currentAnalysis, payload: currentPayload });
-        });
-
-        es.onerror = () => {
-          isComparing = false;
-          es.close();
-          activeCompareEventSource = null;
-          renderResult({ success: true, analysis: currentAnalysis, payload: currentPayload });
-        };
-      })
-      .catch(() => {
-        // Fallback to background worker message
-        chrome.runtime.sendMessage({
-          type: "ONESTOP_COMPARE_CROSS_STORE",
-          payload: currentPayload,
-          requestUrl: activeUrl,
-        });
-      });
+  // The background worker does the request: pages of other sites may not call the local API.
+  function startComparison() {
+    chrome.runtime.sendMessage({
+      type: "ONESTOP_COMPARE_CROSS_STORE",
+      payload: currentPayload,
+      requestUrl: activeUrl,
+    });
   }
 
   // ── Extraction Orchestration & Hydration Wait ──
@@ -876,8 +948,10 @@
       renderResult(message.data);
     } else if (message.type === "ONESTOP_COMPETITOR_RESULTS") {
       isComparing = false;
+      streamProgressMsg = message.data?.success === false ? message.data.error || "Could not compare across stores" : "";
       if (message.data?.analysis) currentAnalysis = message.data.analysis;
       competitorQuotes = message.data?.quotes || [];
+      confirmLinks = message.data?.confirm_links || [];
       if (currentAnalysis) {
         renderResult({ success: true, analysis: currentAnalysis, payload: currentPayload });
       }
