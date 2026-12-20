@@ -436,4 +436,6 @@ def rank_stores_fairly(
 
         s.rank_badge = " · ".join(badges) or ""
 
-    return stores
+    from app.matching.price_sanity import apply_sanity_and_comparability
+
+    return apply_sanity_and_comparability(stores)

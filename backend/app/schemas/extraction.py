@@ -495,6 +495,10 @@ class StoreRankingChoice(BaseModel):
     title_spec_conflict: bool = False
     price_unconfirmed: bool = False
     price_delta_vs_exact: float | None = None
+    is_comparable: bool = True
+    unusually_low_price: bool = False
+    price_sanity_warning: str | None = None
+    is_long_tail: bool = False
     unit_price_label: str | None = None
     match_reasons: list[str] = Field(default_factory=list)
 

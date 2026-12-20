@@ -165,6 +165,6 @@ def test_swiftronics_international_grey_import_flagged_and_never_wins():
     assert ranked[0].retailer == "amazon_in" and ranked[0].is_overall_winner is True
     sw_row = next(r for r in ranked if r.retailer == "swiftronics")
     assert sw_row.is_grey_import is True and sw_row.store_bucket == "variant_mismatch"
-    assert sw_row.price_delta_vs_exact == round(58999.0 - 67997.0, 2)
+    assert sw_row.is_comparable is False and sw_row.price_delta_vs_exact is None
     # Out-of-stock item stays visible at the bottom, de-prioritized
     assert ranked[-1].retailer == "ondc_bajaj" and ranked[-1].in_stock is False

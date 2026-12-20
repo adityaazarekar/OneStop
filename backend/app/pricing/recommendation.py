@@ -20,6 +20,7 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from app.pricing.structured_offers import StoreOffersBundle, _fmt_inr
+from app.pricing.universal_calculator import retailer_display_name
 from app.schemas.extraction import BuyWaitVerdictResponse, StoreCheckStatus, StoreRankingChoice
 
 
@@ -119,7 +120,8 @@ def build_actionable_recommendation(
         next((s for s in ranked_stores if s.in_stock and s.listed_price > 0 and not s.is_grey_import), None)
     ) or (ranked_stores[0] if ranked_stores else None)
 
-    best_store = winner.store_name if winner else "current store"
+    raw_best_store = winner.store_name if winner else "current store"
+    best_store = retailer_display_name(raw_best_store) if ("_" in raw_best_store or raw_best_store == raw_best_store.lower()) else raw_best_store
     base_price = float(winner.listed_price) if (winner and winner.listed_price > 0) else 0.0
 
     best_method: str | None = None
