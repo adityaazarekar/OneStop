@@ -99,6 +99,8 @@ def _is_cross_sell_text(text: str) -> bool:
         return True
     if re.search(r"\b(?:air\s+fryer|mixer|grinder|combo\s+coupon|buy\s+with\s+this)\b", low):
         return True
+    if re.search(r"\bgst\s+invoice\b|\bbusiness\s+purchases?\b|\bamazon\s+business\b", low):
+        return True
     return False
 
 
@@ -240,8 +242,9 @@ def extract_universal_offer_from_clause(
     )
 
     pct_m = re.search(r"(\d+(?:\.\d+)?)\s*%", no_range)
+    # Require explicit currency token OR reject trailing '%' so "up to 18%" never parses as cap ₹18!
     cap_m = re.search(
-        r"(?:up\s*to|upto|max(?:imum)?(?:\s+discount)?|capped\s+at)\s*(?:₹|rs\.?|inr)?\s*([\d,]+(?:\.\d+)?)",
+        r"(?:up\s*to|upto|max(?:imum)?(?:\s+(?:discount|cashback))?|capped\s+at)\s*(?:₹|rs\.?|inr)\s*([\d,]+(?:\.\d+)?)(?!\s*%)",
         no_range,
         flags=re.I,
     )
@@ -262,6 +265,10 @@ def extract_universal_offer_from_clause(
         rate_pct = _dec(pct_m.group(1))
         if cap_m:
             max_cap = _dec(cap_m.group(1))
+        elif has_upto:
+            # "Get up to 20% cashback on MobiKwik..." with no cap -> teaser, never auto-count
+            terms_complete = False
+            missing_reason = "Only 'up to %' teaser shown without a fixed rate or maximum rupee cap."
     elif flat_m:
         flat_amount = _dec(flat_m.group(1))
     elif lead_amt_m:
@@ -412,8 +419,10 @@ def parse_amazon_offers_html(
     seller_name = " ".join(seller_el.text(deep=True, separator=" ", strip=True).split()) if seller_el else None
     deliv_el = tree.css_first("#mir-layout-DELIVERY_BLOCK-slot-PRIMARY_DELIVERY_MESSAGE_LARGE, #deliveryBlockMessage")
     delivery_txt = " ".join(deliv_el.text(deep=True, separator=" ", strip=True).split()) if deliv_el else None
-    if delivery_txt and len(delivery_txt) > 120:
-        delivery_txt = delivery_txt[:120]
+    if delivery_txt:
+        delivery_txt = re.split(r"\s*(?:\.\s*Details|Or\s+fastest|Order\s+within|\.\s)", delivery_txt, maxsplit=1, flags=re.I)[0].strip()
+        if len(delivery_txt) > 80:
+            delivery_txt = delivery_txt[:80].rstrip()
 
     return offers, sidesheet_tokens, seller_name, delivery_txt
 

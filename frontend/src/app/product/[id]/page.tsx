@@ -528,11 +528,20 @@ export default function ProductDecisionPage({ params }: PageProps) {
     );
   }
 
+  const verifiedHeaderListings = (product.listings || []).filter(
+    (l) => (l.current_listed_price || l.listed_price || 0) > 0 && (l.match_confidence ?? 0) >= 0.99
+  );
+  const exactPoolForHeader = verifiedHeaderListings.length
+    ? verifiedHeaderListings
+    : (product.listings || []).filter((l) => (l.current_listed_price || l.listed_price || 0) > 0);
   const primaryListing =
-    product.listings && product.listings.length > 0
-      ? product.listings.reduce((prev, curr) =>
-          (curr.current_listed_price || 999999) < (prev.current_listed_price || 999999) ? curr : prev
-        )
+    exactPoolForHeader.length > 0
+      ? exactPoolForHeader.reduce((prev, curr) => {
+          const prevOk = (prev.match_confidence ?? 0) >= 1 ? 1 : 0;
+          const currOk = (curr.match_confidence ?? 0) >= 1 ? 1 : 0;
+          if (currOk !== prevOk) return currOk > prevOk ? curr : prev;
+          return (curr.current_listed_price || 999999) < (prev.current_listed_price || 999999) ? curr : prev;
+        })
       : {
           retailer: "store",
           listing_url: "",
@@ -1447,8 +1456,8 @@ export default function ProductDecisionPage({ params }: PageProps) {
         )}
       </Card>
 
-      {/* ── e. Your Best Way to Pay ── */}
-      {product.cash_vs_points && (
+      {/* ── e. Your Best Way to Pay (legacy fallback only when universal ranking unavailable) ── */}
+      {!universalRanking && product.cash_vs_points && (
         <CashVsPointsSection
           report={product.cash_vs_points}
           retailerLabel={retailerLabel(primaryListing.retailer)}

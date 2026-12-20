@@ -33,26 +33,31 @@ function OfferTile({
   onSelect: (o: EvaluatedOfferItem) => void;
 }) {
   const muted = !item.terms_complete || !item.eligible_for_product || !item.eligible_for_price || item.is_expired;
+  const isNoCostEmi = item.benefit_type === "NO_COST_EMI";
   const tagKind = item.merchant_locked
     ? "wallet"
     : item.is_guaranteed
       ? "guaranteed"
       : item.is_estimated
         ? "estimated"
-        : muted
-          ? "close"
-          : "neutral";
+        : isNoCostEmi
+          ? "neutral"
+          : muted
+            ? "close"
+            : "neutral";
   const tagLabel = item.merchant_locked
     ? "Store wallet"
     : item.is_guaranteed
       ? "Guaranteed"
       : item.is_estimated
         ? "Estimated"
-        : !item.eligible_for_product
-          ? "Excluded"
-          : !item.eligible_for_price
-            ? "Min not met"
-            : "Unverified";
+        : isNoCostEmi
+          ? "EMI option"
+          : !item.eligible_for_product
+            ? "Excluded"
+            : !item.eligible_for_price
+              ? "Min not met"
+              : "Unverified";
 
   return (
     <button

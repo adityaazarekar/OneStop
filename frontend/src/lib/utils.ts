@@ -1,11 +1,10 @@
 export function formatINR(amount: number | null | undefined): string {
   if (amount == null || isNaN(amount)) return "₹0";
-  return (
-    "₹" +
-    Number(amount).toLocaleString("en-IN", {
-      maximumFractionDigits: 0,
-    })
-  );
+  const num = Number(amount);
+  const abs = Math.abs(num).toLocaleString("en-IN", {
+    maximumFractionDigits: 0,
+  });
+  return num < 0 ? `−₹${abs}` : `₹${abs}`;
 }
 
 export function retailerLabel(retailer: string): string {

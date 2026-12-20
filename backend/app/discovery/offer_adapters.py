@@ -68,7 +68,13 @@ def _is_blocked_html(status_code: int, html: str) -> tuple[bool, str | None]:
     low = (html or "").lower()
     if len(low) < 400:
         return True, "Empty or truncated response"
-    if any(tok in low for tok in ("robot check", "validatecaptcha", "captcha", "access denied", "attention required! | cloudflare")):
+    # Only scan anti-bot tokens on short challenge pages or <title> — real 800KB PDPs (e.g. JioMart) often include 'recaptcha' JS config!
+    title_start = low.find("<title")
+    title_end = low.find("</title>", title_start) if title_start != -1 else -1
+    title_txt = low[title_start:title_end] if (title_start != -1 and title_end != -1) else ""
+    if any(tok in title_txt for tok in ("robot check", "access denied", "attention required", "just a moment")):
+        return True, "Anti-bot / captcha challenge returned"
+    if len(low) < 45000 and any(tok in low for tok in ("robot check", "validatecaptcha", "attention required! | cloudflare")):
         return True, "Anti-bot / captcha challenge returned"
     return False, None
 

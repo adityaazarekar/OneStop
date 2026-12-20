@@ -165,3 +165,24 @@ def test_validity_date_marks_expired_offer():
     assert uo is not None
     assert uo.valid_to == date(2026, 12, 10)
     assert uo.is_expired is True
+
+
+def test_percent_teaser_never_parses_percentage_digits_as_rupee_cap():
+    gst = extract_universal_offer_from_clause(
+        "Get GST invoice and save up to 18% on business purchases. Sign up for free",
+        store="amazon_in",
+        now=NOW,
+    )
+    assert gst is not None
+    assert gst.is_cross_sell is True
+    assert gst.max_cap != Decimal("18")
+    assert gst.terms_complete is False
+
+    mk = extract_universal_offer_from_clause(
+        "Get up to 20% cashback on MobiKwik Wallet & MobiKwik UPI Payment.",
+        store="vijaysales",
+        now=NOW,
+    )
+    assert mk is not None
+    assert mk.max_cap is None
+    assert mk.terms_complete is False

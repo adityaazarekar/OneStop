@@ -523,8 +523,8 @@ def _compute_card_route(
     for o in merchant_offers:
         if not o.terms_complete or o.is_expired or o.is_cross_sell:
             continue
-        if o.group == "GIFT_CARD":
-            # Gift card purchase is mutually exclusive with direct card payment/rewards
+        if o.group in ("GIFT_CARD", "UPI_WALLET", "COUPON"):
+            # Gift cards, UPI/wallets (e.g. MobiKwik), and coupons are mutually exclusive with direct credit/debit card routes
             continue
         elig = is_card_eligible_for_offer(
             o, card_name=card_name, bank_name=bank_name, card_network=card_network, card_type=card_type
