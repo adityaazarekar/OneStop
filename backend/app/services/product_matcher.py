@@ -285,20 +285,34 @@ def extract_variant_specs_from_title(title: str) -> dict:
     if not title:
         return specs
 
+    # Compound RAM + Storage: "16GB+512GB", "16GB/512GB", "12GB-512GB", "16 GB + 1 TB"
+    combo_m = re.search(
+        r"\b(4|6|8|12|16|18|24|32|64)\s*(?:GB|gb)?\s*[+/\-]\s*(64|128|256|512|1024|1|2)\s*(GB|TB)\b",
+        title,
+        re.I,
+    )
+    if combo_m:
+        r_val = int(combo_m.group(1))
+        s_val = int(combo_m.group(2)) * (1024 if combo_m.group(3).upper() == "TB" and int(combo_m.group(2)) <= 8 else 1)
+        if r_val < s_val:
+            specs["ram_gb"] = r_val
+            specs["storage_gb"] = s_val
+
     # Storage: 128 GB, 128GB, 1 TB, 1TB (avoid matching RAM like '8GB RAM')
     ram_m = re.search(r"\b(4|6|8|12|16|18|24|32|64)\s*(?:GB|gb)\s*RAM\b", title, re.I)
     if ram_m:
         specs["ram_gb"] = int(ram_m.group(1))
 
     # Strip RAM portion before finding storage so "8GB RAM 256GB" reads 256
-    title_no_ram = re.sub(r"\b\d+\s*GB\s*RAM\b", "", title, flags=re.I)
-    sm = re.search(r"\b(32|64|128|256|512)\s*(?:GB|gb)\b", title_no_ram)
-    if sm:
-        specs["storage_gb"] = int(sm.group(1))
-    else:
-        tb_m = re.search(r"\b(1|2|4)\s*(?:TB|tb)\b", title_no_ram)
-        if tb_m:
-            specs["storage_gb"] = int(tb_m.group(1)) * 1024
+    if "storage_gb" not in specs:
+        title_no_ram = re.sub(r"\b\d+\s*GB\s*RAM\b", "", title, flags=re.I)
+        sm = re.search(r"\b(32|64|128|256|512)\s*(?:GB|gb)\b", title_no_ram)
+        if sm:
+            specs["storage_gb"] = int(sm.group(1))
+        else:
+            tb_m = re.search(r"\b(1|2|4)\s*(?:TB|tb)\b", title_no_ram)
+            if tb_m:
+                specs["storage_gb"] = int(tb_m.group(1)) * 1024
 
     # Screen size for TVs / Monitors / Laptops: e.g. 55 inch, 55-inch, 55", 13.3 inch, 139 cm (55 inch)
     scr_m = re.search(r'\b(1[1-8](?:\.\d)?|2[1-9]|3[24]|4[023]|5[05]|65|75|85)\s*(?:"|inch(?:es)?|-inch)\b', title, re.I)

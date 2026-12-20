@@ -1,0 +1,417 @@
+"""Task 3: NormalizedListing schema, attribute-by-attribute variant comparison,
+exact difference chips, title-vs-spec conflict detection, and grey-market import risk detection.
+"""
+from __future__ import annotations
+
+import re
+from typing import Any, Literal
+from urllib.parse import urlparse
+
+from pydantic import BaseModel, Field
+
+from app.matching.contracts import Verdict
+from app.matching.spec_builder import build_variant_spec
+from app.schemas.extraction import ClientPayload, CompetitorQuote
+from app.services.product_matcher import extract_clean_brand, extract_variant_specs_from_title
+
+SellerType = Literal["official", "authorised", "marketplace_third_party", "grey_import"]
+ComparisonVerdict = Literal["EXACT", "CLOSE"]
+
+_GREY_IMPORT_PHRASES_RE = re.compile(
+    r"\b(?:international\s+(?:model|version|variant|unit|edition)|global\s+(?:version|rom|variant|model)|"
+    r"factory\s+unlocked|grey\s+import|imported\s+unit|us\s+variant|uae\s+variant|dubai\s+variant|"
+    r"japan\s+variant|hk\s+variant|hong\s+kong\s+variant|no\s+india\s+warranty|seller\s+warranty\s+only|"
+    r"parallel\s+import)\b",
+    re.I,
+)
+_CROSS_BORDER_DOMAINS = (
+    "swiftronicsinc.com",
+    "desertcart.in",
+    "ubuy.co.in",
+)
+_OFFICIAL_BRAND_DOMAINS = (
+    "oneplus.in",
+    "apple.com",
+    "samsung.com",
+    "lg.com",
+    "sony.co.in",
+    "shopatsc.com",
+    "mi.com",
+    "realme.com",
+    "boat-lifestyle.com",
+    "dyson.in",
+    "lenovo.com",
+    "hp.com",
+    "dell.com",
+    "nike.com",
+    "adidas.co.in",
+)
+_AUTHORISED_RETAIL_DOMAINS = (
+    "croma.com",
+    "reliancedigital.in",
+    "vijaysales.com",
+    "tatacliq.com",
+    "jiomart.com",
+    "poorvika.com",
+    "sangeetha.com",
+    "sangeethamobiles.com",
+    "paiinternational.in",
+    "myntra.com",
+    "ajio.com",
+    "nykaa.com",
+)
+_AUTHORISED_MARKETPLACE_SELLERS = (
+    "darshita etel",
+    "appario",
+    "clicktech",
+    "cocoblu",
+    "retailnet",
+    "supercomnet",
+    "vision star",
+    "truecom",
+    "omnitech",
+    "indiflashmart",
+)
+_COLOR_TOKEN_RE = re.compile(
+    r"\b((?:black|white|green|blue|pink|red|silver|gold|grey|gray|purple|violet|titanium|"
+    r"midnight|starlight|yellow|orange|brown|beige|cream|mint|coral|teal|cyan|navy|graphite|"
+    r"obsidian|hazel|porcelain|peony|ultramarine|desert|natural|arctic|nebula|emerald)"
+    r"(?:\s+(?:silk|velvet|satin|eclipse|dawn|ocean|mist|frost|shadow|titanium|black|grey|gray|blue|green|gold))?)\b",
+    re.I,
+)
+
+
+class NormalizedListing(BaseModel):
+    brand: str
+    model: str
+    series: str | None = None
+    ram: str | None = None
+    storage: str | None = None
+    colour: str | None = None
+    size: str | None = None
+    condition: str = "new"
+    seller: str | None = None
+    seller_type: SellerType = "marketplace_third_party"
+    warranty: str | None = None
+    price: float | None = None
+    mrp: float | None = None
+    stock_status: Literal["in_stock", "out_of_stock"] = "in_stock"
+    delivery_estimate: str = "Delivery date not confirmed"
+    pincode_confirmed: bool = False
+    url: str
+    is_grey_import: bool = False
+    grey_import_reason: str | None = None
+    title_spec_conflict: bool = False
+    conflict_detail: str | None = None
+
+
+class VariantComparisonResult(BaseModel):
+    verdict: ComparisonVerdict
+    diff_chips: list[str] = Field(default_factory=list)
+    closeness_penalty: int = 0
+    normalized: NormalizedListing
+
+
+def _fmt_gb(gb: int | float | None) -> str | None:
+    if gb is None:
+        return None
+    val = int(round(float(gb)))
+    if val <= 0:
+        return None
+    if val >= 1024 and val % 1024 == 0:
+        return f"{val // 1024}TB"
+    return f"{val}GB"
+
+
+def _extract_marketing_colour(title: str, specs: dict[str, Any] | None = None) -> str | None:
+    s = specs or {}
+    sel = s.get("selected_attrs") or {}
+    if isinstance(sel.get("color"), dict) and sel["color"].get("value"):
+        return str(sel["color"]["value"]).strip().title()
+    if s.get("color"):
+        return str(s["color"]).strip().title()
+
+    # Check structured comma/pipe/parenthesis segments first (e.g. "Green Silk", "Black Velvet", "Pink Satin")
+    segments = [seg.strip() for seg in re.split(r"[,|()\[\]]|\s+[-–—]\s+", title or "") if seg.strip()]
+    for seg in reversed(segments):
+        words = seg.split()
+        if 1 <= len(words) <= 3 and not re.search(r"\d", seg):
+            m = _COLOR_TOKEN_RE.search(seg)
+            if m and len(seg) <= 26:
+                return seg.strip().title()
+
+    m2 = _COLOR_TOKEN_RE.search(title or "")
+    return m2.group(1).strip().title() if m2 else None
+
+
+def _extract_core_model_and_series(title: str, brand: str) -> tuple[str, str | None]:
+    head = re.split(r"\s*[|(\[,]\s*|\s+[-–—]\s+", (title or "").strip())[0].strip()
+    if brand:
+        head_no_brand = re.sub(rf"^\s*{re.escape(brand)}\s*", "", head, flags=re.I).strip()
+    else:
+        head_no_brand = head
+    # Strip trailing 5G / RAM / storage / mobile phone tokens
+    head_no_brand = re.sub(r"\b(?:\d+\s*(?:GB|TB)(?:\s*(?:RAM|ROM|Storage|SSD))?|5G|4G|Mobile\s+Phone|Smartphone|Online)\b.*$", "", head_no_brand, flags=re.I).strip()
+    clean_head = re.sub(r"^Buy\s+", "", head_no_brand, flags=re.I).strip()
+    model = f"{brand} {clean_head}".strip() if (brand and clean_head) else (head[:60] or (title or "")[:60])
+    series_m = re.search(r"\b([A-Za-z]+\s*\d+|\d+)", clean_head)
+    series = f"{brand} {series_m.group(1).strip()}".strip() if (brand and series_m) else None
+    return model, series
+
+
+def classify_seller_type(url: str, seller_name: str | None, brand: str, is_grey_import: bool) -> SellerType:
+    if is_grey_import:
+        return "grey_import"
+    host = (urlparse(url or "").hostname or "").lower().removeprefix("www.")
+    b_slug = re.sub(r"[^a-z0-9]", "", (brand or "").lower())
+    if any(host == d or host.endswith("." + d) for d in _OFFICIAL_BRAND_DOMAINS) or (
+        b_slug and len(b_slug) >= 3 and (host.startswith(f"{b_slug}.") or f".{b_slug}." in host)
+    ):
+        return "official"
+    if any(host == d or host.endswith("." + d) for d in _AUTHORISED_RETAIL_DOMAINS):
+        return "authorised"
+    s_low = (seller_name or "").strip().lower()
+    if s_low and any(auth in s_low for auth in _AUTHORISED_MARKETPLACE_SELLERS):
+        return "authorised"
+    return "marketplace_third_party"
+
+
+def detect_grey_import(title: str, url: str, warranty: str | None = None) -> tuple[bool, str | None]:
+    host = (urlparse(url or "").hostname or "").lower().removeprefix("www.")
+    haystack = f"{title or ''} {warranty or ''}"
+    m = _GREY_IMPORT_PHRASES_RE.search(haystack)
+    if m:
+        phrase = m.group(0).strip()
+        return True, f"International / grey-import model ({phrase}) — check India warranty & 5G bands"
+    if any(host == d or host.endswith("." + d) for d in _CROSS_BORDER_DOMAINS):
+        return True, "Cross-border / imported seller — check India manufacturer warranty & 5G bands"
+    return False, None
+
+
+def detect_title_spec_conflict(title: str, url: str, specs: dict[str, Any] | None = None) -> tuple[bool, str | None]:
+    """Detect contradictions between page title and URL slug / extracted structured spec (e.g. Digihaat 16GB/512GB title vs 12gb-256gb slug)."""
+    t_specs = extract_variant_specs_from_title(title or "")
+    slug_text = re.sub(r"[/_.\-]+", " ", urlparse(url or "").path)
+    u_specs = extract_variant_specs_from_title(slug_text)
+    p_specs = specs or {}
+
+    conflicts: list[str] = []
+    # Check title vs URL slug
+    if t_specs.get("storage_gb") and u_specs.get("storage_gb") and t_specs["storage_gb"] != u_specs["storage_gb"]:
+        conflicts.append(f"title says {_fmt_gb(t_specs['storage_gb'])} vs URL {_fmt_gb(u_specs['storage_gb'])}")
+    if t_specs.get("ram_gb") and u_specs.get("ram_gb") and t_specs["ram_gb"] != u_specs["ram_gb"]:
+        conflicts.append(f"title says {t_specs['ram_gb']}GB RAM vs URL {u_specs['ram_gb']}GB RAM")
+
+    # Check title vs structured DOM/JSON spec (only when structured spec came from explicit selection, not title_parse)
+    sel = p_specs.get("selected_attrs") or {}
+    if isinstance(sel.get("storage"), dict) and sel["storage"].get("source") in ("dom_selected", "hydration", "jsonld"):
+        s_dom = extract_variant_specs_from_title(str(sel["storage"].get("value") or "")).get("storage_gb")
+        if t_specs.get("storage_gb") and s_dom and t_specs["storage_gb"] != s_dom:
+            conflicts.append(f"title says {_fmt_gb(t_specs['storage_gb'])} vs selected spec {_fmt_gb(s_dom)}")
+
+    if conflicts:
+        return True, f"Conflicting details, check on the store ({'; '.join(conflicts)})"
+    return False, None
+
+
+def normalize_listing(payload: ClientPayload) -> NormalizedListing:
+    specs = dict(payload.variant_specs or {})
+    t_specs = extract_variant_specs_from_title(payload.title or "")
+    for k, v in t_specs.items():
+        specs.setdefault(k, v)
+
+    brand = extract_clean_brand(payload.brand, payload.title or "", domain=payload.url)
+    model, series = _extract_core_model_and_series(payload.title or "", brand)
+    vspec = build_variant_spec(payload)
+
+    ram = _fmt_gb(specs.get("ram_gb"))
+    if not ram and "ram" in vspec.attrs and vspec.attrs["ram"].num:
+        ram = _fmt_gb(float(vspec.attrs["ram"].num))
+
+    storage = _fmt_gb(specs.get("storage_gb"))
+    if not storage and "storage" in vspec.attrs and vspec.attrs["storage"].num:
+        storage = _fmt_gb(float(vspec.attrs["storage"].num))
+
+    colour = _extract_marketing_colour(payload.title or "", specs)
+    size = str(specs.get("size")).strip() if specs.get("size") else (
+        vspec.attrs["size"].raw if "size" in vspec.attrs and vspec.attrs["size"].raw else None
+    )
+    cond = (
+        vspec.attrs["condition"].norm
+        if ("condition" in vspec.attrs and vspec.attrs["condition"].norm)
+        else str(specs.get("condition") or "new").lower()
+    )
+    warranty = str(specs.get("warranty") or "").strip() or None
+    if not warranty and payload.sellers and payload.sellers[0].warranty_notes:
+        warranty = payload.sellers[0].warranty_notes
+
+    is_grey, grey_reason = detect_grey_import(payload.title or "", payload.url, warranty)
+    has_conflict, conflict_detail = detect_title_spec_conflict(payload.title or "", payload.url, specs)
+    seller_type = classify_seller_type(payload.url, payload.seller_name, brand, is_grey)
+
+    deliv = (payload.delivery_estimate or "").strip()
+    if not payload.in_stock:
+        deliv_out = "Out of stock"
+        pin_ok = False
+    elif deliv:
+        deliv_out = deliv
+        pin_ok = bool(payload.pincode)
+    elif payload.pincode:
+        deliv_out = f"Delivery date not confirmed for {payload.pincode}"
+        pin_ok = False
+    else:
+        deliv_out = "Delivery not stated"
+        pin_ok = False
+
+    return NormalizedListing(
+        brand=brand,
+        model=model,
+        series=series,
+        ram=ram,
+        storage=storage,
+        colour=colour,
+        size=size,
+        condition=cond,
+        seller=payload.seller_name,
+        seller_type=seller_type,
+        warranty=warranty,
+        price=payload.listed_price,
+        mrp=payload.mrp,
+        stock_status="in_stock" if payload.in_stock else "out_of_stock",
+        delivery_estimate=deliv_out,
+        pincode_confirmed=pin_ok,
+        url=payload.url,
+        is_grey_import=is_grey,
+        grey_import_reason=grey_reason,
+        title_spec_conflict=has_conflict,
+        conflict_detail=conflict_detail,
+    )
+
+
+def compare_normalized_listings(source_payload: ClientPayload, cand_payload: ClientPayload) -> VariantComparisonResult:
+    """Compare candidate against user's exact selection attribute by attribute with crisp human difference chips."""
+    src = normalize_listing(source_payload)
+    cand = normalize_listing(cand_payload)
+
+    chips: list[str] = []
+    penalty = 0
+
+    # 1. Model / sub-model check (e.g. "OnePlus 13" vs "OnePlus 13s")
+    s_mod_norm = re.sub(r"[^a-z0-9]+", " ", src.model.lower()).strip()
+    c_mod_norm = re.sub(r"[^a-z0-9]+", " ", cand.model.lower()).strip()
+    if s_mod_norm and c_mod_norm and s_mod_norm != c_mod_norm:
+        # Check if numeric+suffix model token differs (e.g. "13s" vs "13" or "13r")
+        s_toks = {t for t in s_mod_norm.split() if any(ch.isdigit() for ch in t)}
+        c_toks = {t for t in c_mod_norm.split() if any(ch.isdigit() for ch in t)}
+        if s_toks and c_toks and s_toks != c_toks:
+            chips.append(f"Different model: {cand.model}")
+            penalty += 40
+
+    # 2. Conflict check (title vs URL/spec disagreement)
+    if cand.title_spec_conflict and cand.conflict_detail:
+        chips.append(cand.conflict_detail)
+        penalty += 30
+
+    # 3. Attribute-by-attribute diffs + grouped unconfirmed attributes
+    unconfirmed_attrs: list[str] = []
+
+    if src.ram:
+        if cand.ram and cand.ram.upper() != src.ram.upper():
+            chips.append(f"{cand.ram} RAM instead of {src.ram}")
+            penalty += 15
+        elif not cand.ram:
+            unconfirmed_attrs.append("RAM")
+            penalty += 8
+
+    if src.storage:
+        if cand.storage and cand.storage.upper() != src.storage.upper():
+            chips.append(f"{cand.storage} storage instead of {src.storage}")
+            penalty += 18
+        elif not cand.storage:
+            unconfirmed_attrs.append("storage")
+            penalty += 10
+
+    if src.colour:
+        if cand.colour:
+            s_c = src.colour.lower()
+            c_c = cand.colour.lower()
+            if s_c != c_c and s_c not in c_c and c_c not in s_c:
+                chips.append(f"{cand.colour} instead of {src.colour}")
+                penalty += 8
+        else:
+            unconfirmed_attrs.append("colour")
+            penalty += 6
+
+    if src.size:
+        if cand.size and cand.size.lower() != src.size.lower():
+            chips.append(f"Size {cand.size} instead of {src.size}")
+            penalty += 15
+        elif not cand.size:
+            unconfirmed_attrs.append("size")
+            penalty += 8
+
+    if src.condition and cand.condition and src.condition != cand.condition:
+        chips.append(f"{cand.condition.replace('_', ' ').title()} instead of {src.condition.replace('_', ' ').title()}")
+        penalty += 35
+
+    if unconfirmed_attrs:
+        if len(unconfirmed_attrs) == 1:
+            chips.append(f"{unconfirmed_attrs[0].capitalize()} not confirmed on this page")
+        elif len(unconfirmed_attrs) == 2:
+            chips.append(f"{unconfirmed_attrs[0].capitalize()} and {unconfirmed_attrs[1]} not confirmed on this page")
+        else:
+            joined = ", ".join(unconfirmed_attrs[:-1]) + f" and {unconfirmed_attrs[-1]}"
+            chips.append(f"{joined.capitalize()} not confirmed on this page")
+
+    # 4. Grey-market / international model risk flag
+    if cand.is_grey_import and cand.grey_import_reason:
+        chips.append(cand.grey_import_reason)
+        penalty += 25
+
+    verdict: ComparisonVerdict = "EXACT" if (not chips and not bool((cand_payload.variant_specs or {}).get("price_unconfirmed"))) else "CLOSE"
+    return VariantComparisonResult(
+        verdict=verdict,
+        diff_chips=chips,
+        closeness_penalty=penalty,
+        normalized=cand,
+    )
+
+
+def enrich_candidate_quote_comparison(
+    source_payload: ClientPayload,
+    cand_payload: ClientPayload,
+    quote: CompetitorQuote,
+) -> CompetitorQuote:
+    """Apply Task 3 comparison rules, crisp human difference chips, conflict detection, and grey-import downgrades."""
+    comp = compare_normalized_listings(source_payload, cand_payload)
+    norm = comp.normalized
+
+    bucket = quote.store_bucket
+    # Never allow title-vs-spec conflicts or grey-market international models to stay `exact_match`
+    if norm.title_spec_conflict or norm.is_grey_import:
+        if bucket in ("exact_match", "lesser_known_store"):
+            bucket = "variant_mismatch"
+
+    # Prefer Task 3 crisp human-readable chips ("12GB RAM instead of 16GB"), keeping any unique comparator badges (e.g. pack/GTIN)
+    merged_chips: list[str] = list(comp.diff_chips)
+    for b in quote.variant_diff_badges:
+        b_low = b.lower()
+        # Skip verbose legacy duplicate badges already covered by crisp Task 3 chips
+        if any(k in b_low for k in ("you picked", "ram", "storage", "colour", "color", "size", "condition")) and comp.diff_chips:
+            continue
+        if b not in merged_chips:
+            merged_chips.append(b)
+
+    return quote.model_copy(
+        update={
+            "store_bucket": bucket,
+            "variant_diff_badges": merged_chips,
+            "seller_type": norm.seller_type,
+            "is_grey_import": norm.is_grey_import,
+            "grey_import_reason": norm.grey_import_reason,
+            "title_spec_conflict": norm.title_spec_conflict,
+            "delivery_estimate": norm.delivery_estimate,
+            "eta_label": norm.delivery_estimate,
+            "pincode_confirmed": norm.pincode_confirmed,
+        }
+    )

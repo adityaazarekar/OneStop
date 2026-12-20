@@ -551,16 +551,23 @@ def _extract_core_alphanumeric_model_codes(text: str) -> set[str]:
     stripped = _MEASUREMENT_TOKEN_RE.sub(" ", text or "")
     stripped = _PACK_COUNT_RE.sub(" ", stripped)
     stripped = _SIZE_SYSTEM_RE.sub(" ", stripped)
-    primary = re.split(r"[\(\[]", stripped)[0]
-    # Join codes written with a space or hyphen ("HL 771302" -> "HL771302")
-    primary = _SPLIT_MODEL_CODE_RE.sub(r"\1\2", primary)
-    codes: set[str] = set()
-    for tok in re.split(r"[^a-zA-Z0-9]+", primary.lower()):
-        if not tok or tok in {"5g", "4g", "4k", "8k", "2d", "3d", "gen", "v1", "v2"}:
-            continue
-        if any(ch.isdigit() for ch in tok):
-            codes.add(tok)
-    return codes
+    # Prefer the primary model clause before `|`, `(`, `[` so marketing tails ("| Snapdragon 8 Elite")
+    # do not inject chipset numbers ("8") as model numbers when the head already names the model ("OnePlus 13s").
+    head_before_pipe = re.split(r"[\(\[|]", stripped)[0]
+    head_before_bracket = re.split(r"[\(\[]", stripped)[0]
+
+    def _scan(clause: str) -> set[str]:
+        joined = _SPLIT_MODEL_CODE_RE.sub(r"\1\2", clause)
+        found: set[str] = set()
+        for tok in re.split(r"[^a-zA-Z0-9]+", joined.lower()):
+            if not tok or tok in {"5g", "4g", "4k", "8k", "2d", "3d", "gen", "v1", "v2"}:
+                continue
+            if any(ch.isdigit() for ch in tok):
+                found.add(tok)
+        return found
+
+    codes = _scan(head_before_pipe)
+    return codes if codes else _scan(head_before_bracket)
 
 
 def extract_model_codes(text: str) -> set[str]:
@@ -601,6 +608,17 @@ def _product_types_compatible(target_type: str, cand_type: str, target_title: st
     c_clean = cand_type.replace("accessory_or_part:", "").strip().lower()
 
     if t_clean == c_clean:
+        return True
+
+    # When one title is purely "<Brand> <ModelCode> | <Marketing specs>" (e.g. "OnePlus 13s | Snapdragon 8 Elite..."),
+    # its induced head token is the alphanumeric model code itself ("13s"), while another store writes
+    # "OnePlus 13s 5G ..., Mobile Phone" (head "mobile phone"). Compatible when that model token is named verbatim
+    # in the other title and neither listing is an accessory.
+    t_raw_tokens = {w.lower() for w in re.split(r"[^a-zA-Z0-9]+", target_title) if w}
+    c_raw_tokens = {w.lower() for w in re.split(r"[^a-zA-Z0-9]+", cand_title) if w}
+    if any(ch.isdigit() for ch in t_clean) and t_clean in c_raw_tokens:
+        return True
+    if any(ch.isdigit() for ch in c_clean) and c_clean in t_raw_tokens:
         return True
 
     t_words = [w.rstrip("s") for w in t_clean.split() if len(w) >= 2]
@@ -721,13 +739,22 @@ def different_product_line(t_title: str, c_title: str, brand: str) -> str | None
         return f"{sorted(t_short)} vs {sorted(c_short)}"
 
     if brand_words and not model_codes_match(extract_model_codes(t_title), extract_model_codes(c_title)):
-        def first_word(words: list[str]) -> str | None:
-            if not words or words[0] not in brand_words:
+        def first_word(title_raw: str) -> str | None:
+            head_words = _title_words(re.split(r"[(\[|,]", (title_raw or "").lower())[0])
+            if not head_words or head_words[0] not in brand_words:
                 return None
-            return next((w for w in words if w not in brand_words and w.isalpha() and len(w) > 2
-                         and w not in _NOT_A_LINE_WORD and not re.fullmatch(_COUNTED_NOUN, w)), None)
+            for w in head_words[1:]:
+                if w in brand_words or w in _NOT_A_LINE_WORD:
+                    continue
+                # Stop once the model number/code token ("13s", "15", "511") is reached: words after it
+                # are specs or marketing tails, not the product line name.
+                if any(ch.isdigit() for ch in w):
+                    return None
+                if w.isalpha() and len(w) > 2 and not re.fullmatch(_COUNTED_NOUN, w):
+                    return w
+            return None
 
-        t_first, c_first = first_word(t_words), first_word(c_words)
+        t_first, c_first = first_word(t_title), first_word(c_title)
         if t_first and c_first and t_first not in c_words and c_first not in t_words:
             return f"{t_first} vs {c_first}"
     return None
@@ -773,20 +800,31 @@ def sibling_model_tier(target_title: str, candidate_title: str) -> str | None:
     """
     For the same model number, return how the candidate's tier differs ("Pro XL", "Neo", "Standard"),
     or None when the tiers agree or the two titles do not share a model number.
+    Also detects single-letter series suffixes on >=2-digit model numbers (e.g. "OnePlus 13s" vs "OnePlus 13" or "13R").
     """
     anchor = re.search(r"\b([a-z]?\d{1,4})\b(?!\s*(?:gb|tb|w|watts?|ml|l|kg|g|mm|cm|inch)\b)", target_title.lower())
-    if not anchor:
-        return None
-    pattern = rf"\b{anchor.group(1)}{_TIER_AFTER_NUMBER}"
-    t_hit = re.search(pattern, target_title.lower())
-    c_hit = re.search(pattern, candidate_title.lower())
-    if not t_hit or not c_hit:
-        return None
-    t_tier = " ".join(re.findall(r"[a-z]+", t_hit.group(1)))
-    c_tier = " ".join(re.findall(r"[a-z]+", c_hit.group(1)))
-    if t_tier == c_tier:
-        return None
-    return c_tier.upper() if c_tier in ("xl", "fe") else (c_tier.title().replace("Xl", "XL") or "Standard")
+    if anchor:
+        pattern = rf"\b{anchor.group(1)}{_TIER_AFTER_NUMBER}"
+        t_hit = re.search(pattern, target_title.lower())
+        c_hit = re.search(pattern, candidate_title.lower())
+        if t_hit and c_hit:
+            t_tier = " ".join(re.findall(r"[a-z]+", t_hit.group(1)))
+            c_tier = " ".join(re.findall(r"[a-z]+", c_hit.group(1)))
+            if t_tier != c_tier:
+                return c_tier.upper() if c_tier in ("xl", "fe") else (c_tier.title().replace("Xl", "XL") or "Standard")
+
+    # Series letter-suffix sibling check on 2-3 digit generations ("13s" vs "13" / "13r") when not an SE model
+    if not _is_se_model(target_title) and not _is_se_model(candidate_title):
+        t_head = re.split(r"[(\[|,]", (target_title or "").lower())[0]
+        c_head = re.split(r"[(\[|,]", (candidate_title or "").lower())[0]
+        m_t = re.search(r"\b(\d{2,3})([a-z]?)\b(?!\s*(?:gb|tb|w|watts?|ml|l|kg|g|mm|cm|inch|hz|mp)\b)", t_head)
+        m_c = re.search(r"\b(\d{2,3})([a-z]?)\b(?!\s*(?:gb|tb|w|watts?|ml|l|kg|g|mm|cm|inch|hz|mp)\b)", c_head)
+        if m_t and m_c and m_t.group(1) == m_c.group(1) and m_t.group(2) != m_c.group(2):
+            # Reject network tokens "4g" / "5g"
+            if f"{m_t.group(1)}{m_t.group(2)}" not in ("4g", "5g") and f"{m_c.group(1)}{m_c.group(2)}" not in ("4g", "5g"):
+                c_mod = f"{m_c.group(1)}{m_c.group(2).upper()}"
+                return c_mod
+    return None
 
 
 def compare_product_identities(

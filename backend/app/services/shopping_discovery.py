@@ -476,8 +476,18 @@ def names_target_model(payload: ClientPayload, url: str, title: str) -> bool:
     """A hit whose title and link name none of the product's model numbers (S24, 141, BT3221) is not about it."""
     codes = _extract_core_alphanumeric_model_codes(payload.title)
     squash = lambda s: re.sub(r"[^a-z0-9]+", "", (s or "").lower())  # noqa: E731
-    text = squash(f"{title} {urlparse(url).path}")
-    return not codes or any(squash(c) in text for c in codes)
+    combined = f"{title} {urlparse(url).path}"
+    text = squash(combined)
+    if not codes or any(squash(c) in text for c in codes):
+        return True
+    # Allow same-brand sibling model in the same 2+ digit series (e.g. "OnePlus 13" when searching "OnePlus 13s")
+    brand = (payload.brand or "").strip().lower()
+    if brand and brand != "unknown" and brand in combined.lower():
+        for c in codes:
+            m = re.fullmatch(r"(\d{2,3})[a-z]", c)
+            if m and re.search(rf"\b{m.group(1)}[a-z]?\b", combined.lower()):
+                return True
+    return False
 
 
 def select_diverse_candidates(
@@ -861,6 +871,8 @@ async def discover_stores(
         elif unconfirmed_configurator and extracted.listed_price and "Price from search snippet — verify on store" not in badges:
             badges.append("Price from search snippet — verify on store")
 
+        from app.matching.variant_comparison import enrich_candidate_quote_comparison
+
         quote = payload_to_competitor_quote(
             extracted,
             match_score=decision.match_score,
@@ -871,6 +883,7 @@ async def discover_stores(
             variant_note=gate.variant_note,
             price_unconfirmed=unconfirmed_configurator,
         )
+        quote = enrich_candidate_quote_comparison(payload, extracted, quote)
         # Appended here (not after gather) so a slow store cannot discard the finished ones
         quotes.append(quote)
         await _emit_quote(quote)
