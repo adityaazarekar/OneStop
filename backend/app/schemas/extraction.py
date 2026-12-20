@@ -666,6 +666,8 @@ class AnalysisResponse(BaseModel):
     quick_commerce_quotes: list[QuickCommerceQuote] = Field(default_factory=list)
     llm_summary: ExecutiveSummary | None = None
     cash_vs_points: CashVsPointsReport | None = None
+    structured_offers: dict | None = None
+    recommendation: dict | None = None
 
 
 class EffectivePriceRequest(BaseModel):

@@ -494,6 +494,29 @@ async def _run_analysis_pipeline(
             source_payload=payload,
         )
 
+    from app.pricing.recommendation import build_actionable_recommendation
+    from app.pricing.structured_offers import build_store_offers_bundle
+
+    # Persist real delivery estimate, page pincode & raw offer lines in variant_specs JSONB for GET /products/{id}
+    vs_update = dict(product.variant_specs or {})
+    vs_dirty = False
+    if payload.delivery_estimate and vs_update.get("delivery_estimate") != payload.delivery_estimate:
+        vs_update["delivery_estimate"] = payload.delivery_estimate
+        vs_dirty = True
+    if payload.page_pincode and vs_update.get("page_pincode") != payload.page_pincode:
+        vs_update["page_pincode"] = payload.page_pincode
+        vs_dirty = True
+    if payload.raw_bank_offers:
+        vs_update["raw_bank_offers"] = list(dict.fromkeys(payload.raw_bank_offers))[:20]
+        vs_dirty = True
+    if payload.raw_coupons:
+        vs_update["raw_coupons"] = list(dict.fromkeys(payload.raw_coupons))[:8]
+        vs_dirty = True
+    if vs_dirty:
+        product.variant_specs = vs_update
+        from sqlalchemy.orm.attributes import flag_modified
+        flag_modified(product, "variant_specs")
+
     # Explicitly commit CanonicalProduct, RetailerListing, PriceObservation BEFORE returning canonical_product_id
     t_commit0 = time.perf_counter()
     await session.commit()
@@ -670,6 +693,34 @@ async def _run_analysis_pipeline(
         if qc_q:
             qc_quotes.append(qc_q)
 
+    # Task 4 & 5: Deterministic structured offers & actionable recommendation
+    structured_offers_obj = None
+    structured_offers_dict = None
+    recommendation_dict = None
+    try:
+        user_card_names = [c.card_name for c in user_cards]
+        structured_offers_obj = build_store_offers_bundle(
+            store=payload.retailer or "store",
+            listed_price=listed,
+            raw_offer_texts=list(payload.raw_bank_offers or []),
+            raw_coupons=list(payload.raw_coupons or []),
+            source_url=payload.url or "",
+            user_cards=user_card_names,
+            include_issuer_baselines=True,
+        )
+        structured_offers_dict = structured_offers_obj.model_dump(mode="json")
+        recommendation_dict = build_actionable_recommendation(
+            product_title=prod_title,
+            brand=product.brand or payload.brand,
+            ranked_stores=ranked_store_choices,
+            store_offers=structured_offers_obj,
+            buy_wait=buy_wait,
+            created_at=getattr(product, "created_at", None),
+            next_sale_name=buy_wait.next_sale_name if buy_wait else None,
+        ).model_dump(mode="json")
+    except Exception as exc:
+        logger.warning("Structured offers / recommendation skipped: %s", exc)
+
     return AnalysisResponse(
         canonical_product_id=str(product.id),
         brand=product.brand,
@@ -713,12 +764,42 @@ async def _run_analysis_pipeline(
         quick_commerce_quotes=qc_quotes,
         llm_summary=exec_summary,
         cash_vs_points=cash_vs_points,
+        structured_offers=structured_offers_dict,
+        recommendation=recommendation_dict,
     )
 
 
 # ═══════════════════════════════════════════
 # ENDPOINTS
 # ═══════════════════════════════════════════
+
+
+class StoreOffersPreviewRequest(BaseModel):
+    store: str
+    listed_price: float = Field(gt=0)
+    raw_offer_texts: list[str] = Field(default_factory=list)
+    raw_coupons: list[str] = Field(default_factory=list)
+    source_url: str = ""
+    user_cards: list[str] = Field(default_factory=list)
+    is_prime_member: bool | None = None
+
+
+@router.post("/store-offers")
+async def preview_store_offers(req: StoreOffersPreviewRequest):
+    """Deterministic per-store structured offers + best valid stacking arithmetic."""
+    from app.pricing.structured_offers import build_store_offers_bundle
+
+    bundle = build_store_offers_bundle(
+        store=req.store,
+        listed_price=req.listed_price,
+        raw_offer_texts=req.raw_offer_texts,
+        raw_coupons=req.raw_coupons,
+        source_url=req.source_url,
+        user_cards=req.user_cards,
+        include_issuer_baselines=True,
+        is_prime_member=req.is_prime_member,
+    )
+    return bundle.model_dump(mode="json")
 
 
 @router.post("/discover-stores", response_model=DiscoverStoresResponse)
@@ -1242,6 +1323,46 @@ async def get_product_details(
             )
             llm_summary_data = exec_summary.model_dump()
 
+    structured_offers_data = None
+    recommendation_data = None
+    if cheapest_listing and cheapest_listing.current_listed_price and cheapest_listing.current_listed_price > 0:
+        try:
+            from app.pricing.recommendation import build_actionable_recommendation
+            from app.pricing.structured_offers import build_store_offers_bundle
+
+            p_specs = product.variant_specs or {}
+            raw_texts = list(p_specs.get("raw_bank_offers") or [])
+            if not raw_texts:
+                raw_texts = [
+                    getattr(bo, "raw_terms", "") or ""
+                    for bo in (cheapest_listing.bank_offer_rules or [])
+                    if getattr(bo, "raw_terms", None)
+                ]
+            so_obj = build_store_offers_bundle(
+                store=cheapest_listing.retailer,
+                listed_price=cheapest_listing.current_listed_price,
+                raw_offer_texts=raw_texts,
+                raw_coupons=list(p_specs.get("raw_coupons") or []),
+                source_url=cheapest_listing.listing_url or "",
+                scraped_at=getattr(cheapest_listing, "last_checked_at", None),
+                user_cards=[c.card_name for c in wallet_cards],
+                include_issuer_baselines=True,
+            )
+            structured_offers_data = so_obj.model_dump(mode="json")
+            from app.schemas.extraction import StoreRankingChoice as _SRC
+            rs_objs = [_SRC.model_validate(x) for x in ranked_store_choices_data]
+            recommendation_data = build_actionable_recommendation(
+                product_title=f"{product.brand or ''} {product.model_name or ''}".strip(),
+                brand=product.brand,
+                ranked_stores=rs_objs,
+                store_offers=so_obj,
+                buy_wait=buy_wait_data,
+                created_at=product.created_at,
+                next_sale_name=(buy_wait_data or {}).get("next_sale_name"),
+            ).model_dump(mode="json")
+        except Exception as exc:
+            logger.warning("Failed to build structured_offers / recommendation in get_product_details: %s", exc)
+
     return {
         "id": str(product.id),
         "brand": product.brand,
@@ -1284,6 +1405,8 @@ async def get_product_details(
         "ranked_store_choices": ranked_store_choices_data,
         "llm_summary": llm_summary_data,
         "cash_vs_points": cash_vs_points_data,
+        "structured_offers": structured_offers_data,
+        "recommendation": recommendation_data,
     }
 
 

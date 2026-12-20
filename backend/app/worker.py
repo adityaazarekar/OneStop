@@ -195,7 +195,12 @@ async def run_universal_store_discovery(
         progress_callback=_progress_publisher(job_id, r),
         redis_client=r,
     )
-    return [q.model_dump() for q in res.quotes]
+    return {
+        "quotes": [q.model_dump() for q in res.quotes],
+        "store_statuses": [s.model_dump() for s in res.store_statuses],
+        "closest_only_notice": res.closest_only_notice,
+        "queries_used": res.queries_used,
+    }
 
 
 async def run_quick_commerce_compare(
@@ -293,7 +298,14 @@ async def launch_compare_all_stores_job(
                 run_quick_commerce_compare({}, job_id, payload_dict, loc),
                 return_exceptions=True,
             )
-            stores_list = stores_res if isinstance(stores_res, list) else []
+            stores_list = (
+                stores_res.get("quotes", [])
+                if isinstance(stores_res, dict)
+                else (stores_res if isinstance(stores_res, list) else [])
+            )
+            store_statuses = stores_res.get("store_statuses", []) if isinstance(stores_res, dict) else []
+            closest_only_notice = stores_res.get("closest_only_notice") if isinstance(stores_res, dict) else None
+            queries_used = stores_res.get("queries_used", []) if isinstance(stores_res, dict) else []
             qc_list = qc_res if isinstance(qc_res, list) else []
             await publish_sse_event(
                 job_id,
@@ -304,6 +316,9 @@ async def launch_compare_all_stores_job(
                     "stores_count": len(stores_list),
                     "quick_commerce_count": len(qc_list),
                     "stores": stores_list,
+                    "store_statuses": store_statuses,
+                    "closest_only_notice": closest_only_notice,
+                    "queries_used": queries_used,
                     "quick_commerce": qc_list,
                 },
                 redis_client=r,
