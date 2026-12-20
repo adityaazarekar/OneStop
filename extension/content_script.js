@@ -387,40 +387,40 @@
     const style = document.createElement("style");
     style.textContent = `
       :host {
-        --bg: #FAF9F6;
+        --bg: #FBF8F3;
         --surface: #FFFFFF;
-        --surface-2: #F3F1EC;
-        --border: #E7E4DC;
-        --text: #1C1B18;
-        --muted: #6B675F;
-        --accent: #0F5C47;
-        --accent-hover: #0B4A39;
-        --accent-subtle: #E6F0EC;
-        --accent-fg: #FAF9F6;
-        --warn: #B7791F;
-        --warn-subtle: #FBF4E4;
-        --danger: #B4412E;
-        --danger-subtle: #FAECE9;
+        --surface-2: #F4EFE6;
+        --border: #E6DFD3;
+        --text: #1E1B16;
+        --muted: #696055;
+        --accent: #0D6A52;
+        --accent-hover: #095240;
+        --accent-subtle: #E5F1EC;
+        --accent-fg: #FAF8F4;
+        --warn: #9B5716;
+        --warn-subtle: #FBF1E3;
+        --danger: #AE3B2A;
+        --danger-subtle: #FBECE9;
         all: initial;
-        font-family: "Geist", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
         color: var(--text);
       }
       @media (prefers-color-scheme: dark) {
         :host {
-          --bg: #121210;
-          --surface: #1A1A17;
-          --surface-2: #22211E;
-          --border: #2A2925;
-          --text: #EDEBE4;
-          --muted: #9A968C;
-          --accent: #4FB08C;
-          --accent-hover: #62BE9B;
-          --accent-subtle: #1B2B25;
-          --accent-fg: #121210;
-          --warn: #D99B38;
-          --warn-subtle: #282115;
-          --danger: #DC6A56;
-          --danger-subtle: #2B1A17;
+          --bg: #141210;
+          --surface: #1D1A16;
+          --surface-2: #26221D;
+          --border: #322C25;
+          --text: #F2EDE4;
+          --muted: #A69C8E;
+          --accent: #58C19B;
+          --accent-hover: #6DD0AC;
+          --accent-subtle: #1A2D25;
+          --accent-fg: #10201A;
+          --warn: #E6A454;
+          --warn-subtle: #2B2216;
+          --danger: #E87D6A;
+          --danger-subtle: #2E1B17;
         }
       }
       * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -462,13 +462,13 @@
         pointer-events: auto;
         display: none;
         flex-direction: column;
-        width: 390px;
-        max-width: min(390px, calc(100vw - 32px));
-        max-height: calc(100vh - 100px);
+        width: 420px;
+        max-width: min(420px, calc(100vw - 24px));
+        max-height: calc(100vh - 96px);
         background: var(--bg);
         color: var(--text);
-        border-radius: 12px;
-        box-shadow: 0 4px 20px rgba(28, 27, 24, 0.14);
+        border-radius: 16px;
+        box-shadow: 0 10px 30px rgba(30, 27, 22, 0.2);
         border: 1px solid var(--border);
         font-size: 13px;
         overflow: hidden;

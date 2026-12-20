@@ -1,29 +1,31 @@
 import type { Metadata } from "next";
-import { Geist, Geist_Mono, Instrument_Serif } from "next/font/google";
+import { Fraunces, Plus_Jakarta_Sans, JetBrains_Mono } from "next/font/google";
 import "./globals.css";
 import { CardWalletProvider } from "@/components/CardWalletProvider";
 import { Navbar } from "@/components/Navbar";
 
-const geist = Geist({
+const displayFont = Fraunces({
   subsets: ["latin"],
-  variable: "--font-geist",
+  weight: ["500", "600", "700"],
+  variable: "--font-display",
 });
 
-const geistMono = Geist_Mono({
+const bodyFont = Plus_Jakarta_Sans({
   subsets: ["latin"],
-  variable: "--font-geist-mono",
+  weight: ["400", "500", "600", "700"],
+  variable: "--font-sans",
 });
 
-const instrumentSerif = Instrument_Serif({
+const monoFont = JetBrains_Mono({
   subsets: ["latin"],
-  weight: "400",
-  variable: "--font-instrument-serif",
+  weight: ["400", "500"],
+  variable: "--font-mono",
 });
 
 export const metadata: Metadata = {
-  title: "OneStop — Calm, Verified Price Intelligence",
+  title: "OneStop — Real Checkout Prices Across India",
   description:
-    "Check whether to buy now or wait, compare verified stores, and see your real checkout price with the cards you own.",
+    "Compare exact variants across Indian stores, calculate bank offers and real card rewards, and see what you'll actually pay.",
 };
 
 const themeScript = `
@@ -46,20 +48,20 @@ export default function RootLayout({
     <html
       lang="en"
       suppressHydrationWarning
-      className={`${geist.variable} ${geistMono.variable} ${instrumentSerif.variable}`}
+      className={`${displayFont.variable} ${bodyFont.variable} ${monoFont.variable}`}
     >
       <head>
         <script dangerouslySetInnerHTML={{ __html: themeScript }} />
       </head>
-      <body className="min-h-screen bg-bg text-text flex flex-col font-sans">
+      <body className="min-h-screen bg-bg text-text flex flex-col font-sans antialiased">
         <CardWalletProvider>
           <Navbar />
-          <main className="flex-1 w-full max-w-[1080px] mx-auto px-4 sm:px-6 py-8 sm:py-12">
+          <main className="flex-1 w-full max-w-[1100px] mx-auto px-4 sm:px-6 py-7 sm:py-11">
             {children}
           </main>
-          <footer className="border-t border-border py-6 text-center text-[13px] text-muted">
-            <div className="max-w-[1080px] mx-auto px-4 sm:px-6">
-              OneStop · Verified Indian store prices &amp; warranty records
+          <footer className="border-t border-border/80 py-6 text-center text-[13px] text-muted">
+            <div className="max-w-[1100px] mx-auto px-4 sm:px-6">
+              OneStop · Verified Indian store prices, offer terms &amp; reward math
             </div>
           </footer>
         </CardWalletProvider>

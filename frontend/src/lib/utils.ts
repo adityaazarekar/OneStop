@@ -9,18 +9,33 @@ export function formatINR(amount: number | null | undefined): string {
 }
 
 export function retailerLabel(retailer: string): string {
+  const low = (retailer || "").trim().toLowerCase();
   const map: Record<string, string> = {
     amazon_in: "Amazon.in",
+    "amazon india": "Amazon.in",
+    amazon: "Amazon.in",
     flipkart: "Flipkart",
     croma: "Croma",
     reliance_digital: "Reliance Digital",
+    reliancedigital: "Reliance Digital",
     vijaysales: "Vijay Sales",
+    vijay_sales: "Vijay Sales",
     tatacliq: "Tata CLiQ",
     jiomart: "JioMart",
+    "93mobiles_com": "93Mobiles",
+    swiftronicsinc_com: "Swiftronics",
+    bigcmobiles: "BigC Mobiles",
+    indiaistore: "India iStore",
+    aptronixindia: "Aptronix",
+    redingtononline: "Redington Online",
   };
   return (
-    map[retailer] ||
-    retailer.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase())
+    map[low] ||
+    retailer
+      .replace(/_com$/i, "")
+      .replace(/_in$/i, "")
+      .replace(/_/g, " ")
+      .replace(/\b\w/g, (c) => c.toUpperCase())
   );
 }
 

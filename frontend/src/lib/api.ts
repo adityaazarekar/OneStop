@@ -5,6 +5,8 @@ import {
   PriceHistoryResponse,
   ProductDetails,
   RecentProduct,
+  RedemptionPreference,
+  UniversalStoreRankingResult,
   VaultItem,
 } from "./types";
 
@@ -42,6 +44,35 @@ export async function previewStoreOffers(params: {
     body: JSON.stringify(params),
   });
   if (!res.ok) throw new Error("Failed to compute store offers");
+  return res.json();
+}
+
+export async function compareOffersUniversal(params: {
+  stores: Array<{
+    store: string;
+    url: string;
+    sticker_price_inr: number;
+    raw_offer_texts?: string[];
+    seller_name?: string | null;
+    delivery_estimate?: string | null;
+  }>;
+  brand?: string | null;
+  category?: string | null;
+  sku?: string | null;
+  title?: string | null;
+  user_card_ids: string[];
+  redemption_pref: RedemptionPreference;
+  inr_per_mile?: number | null;
+  is_prime_member?: boolean | null;
+  sort_by?: "effective" | "sticker";
+  allow_live_fetch?: boolean;
+}): Promise<UniversalStoreRankingResult> {
+  const res = await fetch(`${API_BASE}/compare-offers`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(params),
+  });
+  if (!res.ok) throw new Error("Failed to compare universal offers");
   return res.json();
 }
 

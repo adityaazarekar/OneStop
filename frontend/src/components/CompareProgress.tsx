@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { Check, ChevronDown, Loader2, Minus, Search } from "lucide-react";
+import { BrandMark } from "@/components/BrandMark";
 import { formatINR } from "@/lib/utils";
 
 export type StoreStatus =
@@ -101,9 +102,10 @@ function StoreChip({ store }: { store: StoreProgress }) {
       ) : (
         <Minus strokeWidth={2} className="h-3 w-3" />
       )}
+      <BrandMark name={store.label} size="sm" className="w-4 h-4 text-[8px] rounded-[4px]" />
       <span className="font-medium">{store.quick ? `${store.label} (quick)` : store.label}</span>
       {found && store.price ? (
-        <span className="font-mono tabular-nums">{formatINR(store.price)}</span>
+        <span className="money font-semibold">{formatINR(store.price)}</span>
       ) : !active && !waiting ? (
         <span>
           {(store.status === "different_variant" || store.status === "unconfirmed") && store.price ? ` ${formatINR(store.price)}` : ""} · {STATUS_TEXT[store.status]}
@@ -183,7 +185,7 @@ export function CompareProgress({
           <span className="text-[14px] font-medium text-text">{headline}</span>
         </span>
         <span className="flex flex-shrink-0 items-center gap-2 text-[12px] text-muted">
-          {running && <span className="font-mono tabular-nums">{seconds(elapsedMs)}</span>}
+          {running && <span className="money">{seconds(elapsedMs)}</span>}
           <ChevronDown
             strokeWidth={1.5}
             className={`h-4 w-4 transition-transform duration-300 ${open ? "rotate-180" : ""}`}

@@ -19,10 +19,14 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
+import { AnimatedPrice } from "@/components/AnimatedPrice";
+import { BrandMark } from "@/components/BrandMark";
+import { CalculationModal } from "@/components/CalculationModal";
 import { useCardWallet } from "@/components/CardWalletProvider";
 import { CashVsPointsSection } from "@/components/CashVsPointsSection";
 import { CompareProgress, ComparePhase, StoreProgress } from "@/components/CompareProgress";
-import { StoreOffersPanel } from "@/components/StoreOffersPanel";
+import { StatusTag } from "@/components/StatusTag";
+import { UniversalStoreOffersPanel } from "@/components/UniversalStoreOffersPanel";
 import { Accordion } from "@/components/ui/Accordion";
 import { Badge } from "@/components/ui/Badge";
 import { Button } from "@/components/ui/Button";
@@ -33,17 +37,21 @@ import { Toggle } from "@/components/ui/Toggle";
 import {
   API_BASE,
   compareExchange,
+  compareOffersUniversal,
   fetchProductDetails,
   fetchProductHistory,
   recalculateEffectivePrice,
   startCompareAllStores,
 } from "@/lib/api";
 import {
+  CalculationTrace,
   ExchangeComparisonResponse,
   PriceHistoryResponse,
   ProductDetails,
   QuickCommerceQuote,
   StoreRankingChoice,
+  UniversalStoreOfferSummary,
+  UniversalStoreRankingResult,
 } from "@/lib/types";
 import { formatINR, retailerLabel, trustTone, verdictInfo } from "@/lib/utils";
 
@@ -61,7 +69,13 @@ function firstSentence(text: string | null | undefined): string {
 export default function ProductDecisionPage({ params }: PageProps) {
   const resolvedParams = use(params);
   const productId = resolvedParams.id;
-  const { selectedIds, openWallet } = useCardWallet();
+  const {
+    selectedIds,
+    redemptionPref,
+    inrPerMile,
+    isPrimeMember,
+    openWallet,
+  } = useCardWallet();
 
   const [product, setProduct] = useState<ProductDetails | null>(null);
   const [history, setHistory] = useState<PriceHistoryResponse | null>(null);
@@ -71,11 +85,14 @@ export default function ProductDecisionPage({ params }: PageProps) {
 
   const [effectiveData, setEffectiveData] = useState<any>(null);
   const [refreshingTerms, setRefreshingTerms] = useState(false);
+  const [universalRanking, setUniversalRanking] = useState<UniversalStoreRankingResult | null>(null);
+  const [universalLoading, setUniversalLoading] = useState(false);
+  const [activeTrace, setActiveTrace] = useState<CalculationTrace | null>(null);
 
   const [pincode, setPincode] = useState<string>("");
   const [pinHydrated, setPinHydrated] = useState<boolean>(false);
   const pinOk = /^[1-9]\d{5}$/.test(pincode);
-  const [storeSort, setStoreSort] = useState<"cheapest" | "fastest">("cheapest");
+  const [storeSort, setStoreSort] = useState<"effective" | "sticker" | "fastest">("effective");
   const [closestNotice, setClosestNotice] = useState<string | null>(null);
   const [storePhase, setStorePhase] = useState<ComparePhase>("idle");
   const [searchMessage, setSearchMessage] = useState<string>("");
@@ -375,6 +392,88 @@ export default function ProductDecisionPage({ params }: PageProps) {
     [productId]
   );
 
+  // Universal Layer A + Layer B offer & reward calculation across EVERY verified exact store row
+  useEffect(() => {
+    if (!product) return;
+    const base = product.ranked_store_choices || [];
+    const merged: StoreRankingChoice[] = [
+      ...base,
+      ...liveStores.filter((q) => !base.some((b) => b.url === q.url || b.retailer === q.retailer)),
+    ];
+    const exactInputs = merged
+      .filter(
+        (s) =>
+          (s.store_bucket === "exact_match" || s.store_bucket === "lesser_known_store") &&
+          !s.is_grey_import &&
+          !s.title_spec_conflict &&
+          !s.price_unconfirmed &&
+          s.in_stock !== false &&
+          s.listed_price > 0
+      )
+      .slice(0, 12);
+
+    const rawOffersFallback: string[] = Array.isArray(product.variant_specs?.raw_bank_offers)
+      ? product.variant_specs.raw_bank_offers.map(String)
+      : [];
+    const fallbackListings = exactInputs.length
+      ? exactInputs.map((s) => ({
+          store: s.retailer,
+          url: s.url || "",
+          sticker_price_inr: s.listed_price,
+          raw_offer_texts:
+            s.raw_bank_offers && s.raw_bank_offers.length > 0
+              ? s.raw_bank_offers
+              : s.is_current_store
+                ? rawOffersFallback
+                : [],
+          seller_name: s.seller_name && s.seller_name !== "Seller not stated" ? s.seller_name : null,
+          delivery_estimate:
+            s.eta_label && !s.eta_label.toLowerCase().includes("not stated") ? s.eta_label : null,
+        }))
+      : product.listings
+          .filter((l) => (l.current_listed_price || l.listed_price || 0) > 0)
+          .slice(0, 6)
+          .map((l) => ({
+            store: l.retailer,
+            url: l.listing_url || "",
+            sticker_price_inr: l.current_listed_price || l.listed_price || 0,
+            raw_offer_texts: rawOffersFallback,
+            seller_name: l.seller_name || null,
+            delivery_estimate: null,
+          }));
+
+    if (!fallbackListings.length) return;
+
+    let cancelled = false;
+    setUniversalLoading(true);
+    compareOffersUniversal({
+      stores: fallbackListings,
+      brand: product.brand || null,
+      category: product.category || null,
+      sku: product.mpn_or_ean || null,
+      title: product.model_name || null,
+      user_card_ids: selectedIds,
+      redemption_pref: redemptionPref,
+      inr_per_mile: inrPerMile,
+      is_prime_member: isPrimeMember,
+      sort_by: "effective",
+      allow_live_fetch: true,
+    })
+      .then((res) => {
+        if (!cancelled) setUniversalRanking(res);
+      })
+      .catch(() => {
+        // leave prior state untouched on transient failure
+      })
+      .finally(() => {
+        if (!cancelled) setUniversalLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [product, liveStores, selectedIds, redemptionPref, inrPerMile, isPrimeMember]);
+
   const handleExchangeCompare = async () => {
     if (!newDevicePrice) return;
     setExchangeLoading(true);
@@ -531,6 +630,15 @@ export default function ProductDecisionPage({ params }: PageProps) {
     return 100;
   };
 
+  // Universal Layer A + Layer B lookup map by store slug & URL
+  const universalByKey = new Map<string, UniversalStoreOfferSummary>();
+  (universalRanking?.ranked_stores || []).forEach((u) => {
+    universalByKey.set(u.store.toLowerCase(), u);
+    if (u.url) universalByKey.set(u.url, u);
+  });
+  const getUniversalForStore = (s: StoreRankingChoice): UniversalStoreOfferSummary | undefined =>
+    (s.url ? universalByKey.get(s.url) : undefined) || universalByKey.get(s.retailer.toLowerCase());
+
   const sortStores = (list: StoreRankingChoice[]) =>
     [...list].sort((a, b) => {
       const aStock = a.in_stock !== false;
@@ -539,6 +647,13 @@ export default function ProductDecisionPage({ params }: PageProps) {
       if (storeSort === "fastest") {
         const diff = etaRank(a.eta_label || "") - etaRank(b.eta_label || "");
         if (diff !== 0) return diff;
+      }
+      if (storeSort === "effective" && isConfirmedVariant(a) && isConfirmedVariant(b)) {
+        const au = getUniversalForStore(a);
+        const bu = getUniversalForStore(b);
+        const ap = au ? au.best_route.effective_estimated_inr : a.listed_price > 0 ? a.listed_price : 9e9;
+        const bp = bu ? bu.best_route.effective_estimated_inr : b.listed_price > 0 ? b.listed_price : 9e9;
+        return ap - bp;
       }
       const ap = a.listed_price > 0 ? a.listed_price : 9e9;
       const bp = b.listed_price > 0 ? b.listed_price : 9e9;
@@ -550,6 +665,9 @@ export default function ProductDecisionPage({ params }: PageProps) {
 
   const sortedExact = sortStores(exactRows);
   const sortedClose = sortStores(closeRows);
+  const visibleClose = sortedClose.filter((s) => !s.is_long_tail);
+  const longTailClose = sortedClose.filter((s) => Boolean(s.is_long_tail));
+  const bestUniversalWinner = universalRanking?.ranked_stores?.[0] || null;
   const failedProgress = storeProgress.filter(
     (s) => s.status === "blocked" || s.status === "timeout" || s.status === "no_price"
   );
@@ -638,27 +756,27 @@ export default function ProductDecisionPage({ params }: PageProps) {
                 {product.brand} · {retailerLabel(primaryListing.retailer)}
                 {!primaryListing.in_stock && " · Out of stock"}
               </div>
-              <h1 className="text-[22px] sm:text-[26px] font-semibold text-text leading-tight">
+              <h1 className="font-display text-[26px] sm:text-[32px] font-semibold text-text leading-[1.12] tracking-tight">
                 {product.model_name}
               </h1>
               {specPills.length > 0 && (
-                <div className="flex flex-wrap gap-1.5 pt-0.5">
+                <div className="flex flex-wrap gap-1.5 pt-1">
                   {specPills.map((pill) => (
                     <span
                       key={pill}
-                      className="inline-flex items-center rounded-[6px] border border-border bg-surface-2 px-2 py-0.5 text-[11px] font-medium text-text"
+                      className="inline-flex items-center rounded-full bg-surface-2 px-2.5 py-0.5 text-[11px] font-medium text-text"
                     >
                       {pill}
                     </span>
                   ))}
                 </div>
               )}
-              <div className="flex flex-wrap items-baseline gap-2.5 pt-0.5">
-                <span className="font-mono text-[20px] font-semibold tabular-nums text-text">
+              <div className="flex flex-wrap items-baseline gap-2.5 pt-1">
+                <span className="money text-[21px] font-bold text-text">
                   {formatINR(todayPrice)}
                 </span>
                 {mrpPrice && mrpPrice > todayPrice && (
-                  <span className="font-mono text-[13px] tabular-nums text-muted line-through">
+                  <span className="money text-[13px] text-muted line-through">
                     {formatINR(mrpPrice)}
                   </span>
                 )}
@@ -680,7 +798,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
               rel="noreferrer"
               className="self-start sm:self-center flex-shrink-0"
             >
-              <Button>
+              <Button className="min-h-[44px]">
                 <span>Open on {retailerLabel(primaryListing.retailer)}</span>
                 <ExternalLink strokeWidth={1.5} className="w-4 h-4" />
               </Button>
@@ -690,106 +808,185 @@ export default function ProductDecisionPage({ params }: PageProps) {
       </header>
 
       {/* ── b. Actionable Recommendation Card ── */}
-      <Card tone="accent" className="p-5 sm:p-6 space-y-4">
-        <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
-          <div className="space-y-2 min-w-0">
-            <div className="flex flex-wrap items-center gap-2">
-              <Badge tone="accent">OneStop recommendation</Badge>
-              <Badge tone={verdict.tone}>{verdict.label}</Badge>
+      {(() => {
+        const bw = bestUniversalWinner;
+        const br = bw?.best_route;
+        const recStoreLabel = bw
+          ? bw.store_display
+          : retailerLabel(product.recommendation?.best_store || bestStoreName);
+        const recEffective = bw
+          ? br!.effective_estimated_inr
+          : product.recommendation?.effective_price_inr || bestPriceValue;
+        const recPayNow = bw ? br!.pay_now_inr : product.recommendation?.pay_now_inr || todayPrice;
+        const recHeadline =
+          bw && bw.has_owned_cards && br!.total_benefit_vs_sticker_inr > 0
+            ? `Pay ${formatINR(recPayNow)} on ${recStoreLabel} with ${br!.card_name}, effective ${formatINR(recEffective)}`
+            : bw
+              ? `Buy from ${recStoreLabel} at ${formatINR(bw.sticker_price_inr)}`
+              : product.recommendation?.headline || verdictReason;
+
+        const recSteps =
+          bw && bw.has_owned_cards && br!.total_benefit_vs_sticker_inr > 0
+            ? [
+                `Keep your ${br!.card_name} ready${br!.applied_payment_mode && br!.applied_payment_mode !== "Full payment" ? ` (${br!.applied_payment_mode})` : ""}.`,
+                `Open ${recStoreLabel} and confirm the exact variant and pincode ${pinOk ? pincode : "delivery date"}.`,
+                `Pay ${formatINR(recPayNow)} at checkout${br!.guaranteed_cashback_inr > 0 ? ` — ${formatINR(br!.guaranteed_cashback_inr)} returns as statement credit` : ""}${br!.wallet_cashback_inr > 0 ? ` — ${formatINR(br!.wallet_cashback_inr)} returns as Amazon Pay balance` : ""}${br!.estimated_rewards_inr > 0 ? ` — earn ${br!.points_earned.toLocaleString("en-IN")} ${br!.unit_name} (≈ ${formatINR(br!.estimated_rewards_inr)})` : ""}.`,
+              ]
+            : (product.recommendation?.steps || []).map((st) =>
+                st.replace(/\bamazon_in\b/g, "Amazon.in").replace(/\bvijaysales\b/g, "Vijay Sales").replace(/\bjiomart\b/g, "JioMart")
+              );
+
+        const recCaveat =
+          bw && br!.condition_assumed
+            ? `${br!.condition_assumed}${br!.alternate_condition ? ` (${br!.alternate_condition})` : ""}. Verify offer eligibility on checkout before paying.`
+            : bw && br!.estimated_rewards_inr > 0
+              ? `Headline includes estimated ${br!.unit_name} valued at your '${redemptionPref}' redemption tier. Pay-now amount is ${formatINR(recPayNow)}.`
+              : product.recommendation?.caveat || "Confirm live stock, seller, and checkout offers before paying.";
+
+        const beatOthers = (universalRanking?.ranked_stores || []).slice(1);
+
+        return (
+          <Card tone="accent" className="p-5 sm:p-6 space-y-4 rounded-[18px] border-0 ring-1 ring-accent/25 shadow-card animate-deal-settle">
+            <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
+              <div className="space-y-2.5 min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <StatusTag kind="exact" label="OneStop pick" compact />
+                  <StatusTag
+                    kind={verdict.tone === "accent" ? "exact" : verdict.tone === "warn" ? "close" : "neutral"}
+                    label={verdict.label}
+                    compact
+                  />
+                  {bw && br!.estimated_rewards_inr > 0 && (
+                    <StatusTag kind="estimated" label="Includes est. rewards" compact />
+                  )}
+                </div>
+                <p className="font-display text-[20px] sm:text-[23px] font-semibold text-text leading-snug">
+                  {recHeadline}
+                </p>
+                <div className="flex flex-wrap items-center gap-3 text-[12px] text-muted">
+                  <span>
+                    {bw
+                      ? `Pay now ${formatINR(recPayNow)} · After guaranteed ${formatINR(br!.effective_guaranteed_inr)}`
+                      : product.recommendation?.arithmetic_line}
+                  </span>
+                  {bw && (
+                    <button
+                      type="button"
+                      onClick={() => setActiveTrace(br!.calculation_trace)}
+                      className="font-semibold text-accent hover:underline"
+                    >
+                      See the maths
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="sm:text-right flex-shrink-0 border-t sm:border-t-0 pt-3 sm:pt-0 border-border/70">
+                <div className="text-[12px] text-muted">
+                  {bw && br!.estimated_rewards_inr > 0 ? "Est. effective price" : "Effective price"}
+                </div>
+                <AnimatedPrice
+                  value={recEffective}
+                  fromValue={todayPrice}
+                  className="text-[30px] sm:text-[34px] font-bold text-accent leading-tight block"
+                />
+                <div className="text-[12px] text-muted mt-0.5">
+                  on {recStoreLabel}
+                </div>
+              </div>
             </div>
-            <p className="text-[15px] font-medium text-text leading-relaxed">
-              {product.recommendation?.headline || verdictReason}
-            </p>
-            {product.recommendation?.arithmetic_line && (
-              <div className="text-[12px] font-mono tabular-nums text-muted">
-                {product.recommendation.arithmetic_line}
+
+            {recSteps.length > 0 && (
+              <ol className="list-decimal list-inside space-y-1.5 text-[13px] text-text border-t border-border/70 pt-3.5">
+                {recSteps.map((step, i) => (
+                  <li key={i} className="leading-relaxed">
+                    {step}
+                  </li>
+                ))}
+              </ol>
+            )}
+
+            <div className="text-[12px] text-muted leading-relaxed">
+              <strong className="text-text">Watch out: </strong>
+              {recCaveat}
+            </div>
+
+            {beatOthers.length > 0 && (
+              <div className="border-t border-border/70 pt-3 space-y-1.5 text-[12px]">
+                <div className="font-semibold text-text">Why this beat the other stores</div>
+                <ul className="space-y-1 text-muted">
+                  {beatOthers.map((other) => {
+                    const diff = other.best_route.effective_estimated_inr - recEffective;
+                    return (
+                      <li key={other.store}>
+                        <strong className="text-text">{other.store_display}:</strong>{" "}
+                        {formatINR(other.best_route.effective_estimated_inr)} effective
+                        {diff > 0 ? ` (${formatINR(diff)} higher after offers & rewards)` : ""}
+                      </li>
+                    );
+                  })}
+                </ul>
               </div>
             )}
-          </div>
 
-          <div className="sm:text-right flex-shrink-0 border-t sm:border-t-0 pt-3 sm:pt-0 border-border">
-            <div className="text-[12px] text-muted">Effective price</div>
-            <div className="font-mono text-[28px] font-semibold tabular-nums text-accent leading-tight">
-              {formatINR(product.recommendation?.effective_price_inr || bestPriceValue)}
-            </div>
-            <div className="text-[12px] text-muted mt-0.5">
-              on {product.recommendation?.best_store || bestStoreName}
-            </div>
-          </div>
-        </div>
+            {product.recommendation?.why_not_others && product.recommendation.why_not_others.length > 0 && (
+              <details className="border-t border-border/70 pt-2.5 text-[12px]">
+                <summary className="cursor-pointer font-medium text-muted hover:text-text min-h-[32px] flex items-center">
+                  Why not the other listings? ({product.recommendation.why_not_others.length})
+                </summary>
+                <ul className="mt-2 space-y-1 text-muted">
+                  {product.recommendation.why_not_others.map((w, idx) => (
+                    <li key={`${w.store}-${idx}`}>
+                      <strong className="text-text">{retailerLabel(w.store)}:</strong> {w.reason}
+                    </li>
+                  ))}
+                </ul>
+              </details>
+            )}
 
-        {product.recommendation?.steps && product.recommendation.steps.length > 0 && (
-          <ol className="list-decimal list-inside space-y-1 text-[13px] text-text border-t border-border/70 pt-3">
-            {product.recommendation.steps.map((step, i) => (
-              <li key={i} className="leading-relaxed">{step}</li>
-            ))}
-          </ol>
-        )}
-
-        {product.recommendation?.caveat && (
-          <div className="text-[12px] text-muted">
-            <span className="font-medium text-text">Watch out: </span>
-            {product.recommendation.caveat}
-          </div>
-        )}
-
-        {product.recommendation?.why_not_others && product.recommendation.why_not_others.length > 0 && (
-          <details className="border-t border-border/70 pt-2.5 text-[12px]">
-            <summary className="cursor-pointer font-medium text-text">
-              Why not the others? ({product.recommendation.why_not_others.length})
-            </summary>
-            <ul className="mt-2 space-y-1 text-muted">
-              {product.recommendation.why_not_others.map((w, idx) => (
-                <li key={`${w.store}-${idx}`}>
-                  <strong className="text-text">{w.store}:</strong> {w.reason}
-                </li>
-              ))}
-            </ul>
-          </details>
-        )}
-
-        <div className="pt-2 border-t border-border/70 flex flex-wrap items-center justify-between gap-2 text-[12px]">
-          <div className="flex flex-wrap gap-1.5">
-            {(product.recommendation?.follow_up_prompts || []).map((fp) => (
+            <div className="pt-2 border-t border-border/70 flex flex-wrap items-center justify-between gap-2 text-[12px]">
+              <div className="flex flex-wrap gap-1.5">
+                {(product.recommendation?.follow_up_prompts || []).map((fp) => (
+                  <button
+                    key={fp.id}
+                    type="button"
+                    onClick={() => {
+                      if (fp.id === "exchange") {
+                        document.getElementById("exchange-calculator")?.scrollIntoView({ behavior: "smooth" });
+                      } else if (fp.id === "sale") {
+                        document.getElementById("price-history-card")?.scrollIntoView({ behavior: "smooth" });
+                      } else {
+                        document.getElementById("store-comparison-card")?.scrollIntoView({ behavior: "smooth" });
+                      }
+                    }}
+                    className="rounded-full bg-surface px-3 py-1.5 text-[12px] font-medium text-text ring-1 ring-border/70 hover:bg-surface-2 transition-colors min-h-[34px]"
+                  >
+                    {fp.label}
+                  </button>
+                ))}
+              </div>
               <button
-                key={fp.id}
                 type="button"
-                onClick={() => {
-                  if (fp.id === "exchange") {
-                    document.getElementById("exchange-calculator")?.scrollIntoView({ behavior: "smooth" });
-                  } else if (fp.id === "sale") {
-                    document.getElementById("price-history-card")?.scrollIntoView({ behavior: "smooth" });
-                  } else {
-                    document.getElementById("store-comparison-card")?.scrollIntoView({ behavior: "smooth" });
-                  }
-                }}
-                className="rounded-full border border-border bg-surface px-3 py-1 text-[12px] font-medium text-text hover:bg-surface-2 transition-colors"
+                onClick={openWallet}
+                className="font-semibold text-accent hover:underline min-h-[34px]"
               >
-                {fp.label}
+                {selectedIds.length === 0 ? "Add my cards" : `My cards (${selectedIds.length}) · ${redemptionPref}`}
               </button>
-            ))}
-          </div>
-          {selectedIds.length === 0 && (
-            <button
-              type="button"
-              onClick={openWallet}
-              className="font-medium text-accent hover:underline min-h-[32px]"
-            >
-              Add my cards
-            </button>
-          )}
-        </div>
-      </Card>
+            </div>
+          </Card>
+        );
+      })()}
 
       {/* ── c. Store Comparison ── */}
-      <Card id="store-comparison-card" className="p-5 sm:p-6 space-y-4">
+      <Card id="store-comparison-card" className="p-5 sm:p-6 space-y-4 rounded-[18px] border-0 ring-1 ring-border/80 shadow-card">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
-            <h2 className="text-[20px] font-semibold text-text">Store comparison</h2>
-            <p className="text-[13px] text-muted mt-0.5">
-              {`${verifiedCount} exact in-stock store${verifiedCount === 1 ? "" : "s"}`}
-              {sortedClose.length > 0 ? ` · ${sortedClose.length} close / other` : ""}
-              {pinOk ? ` · pincode ${pincode}` : " · Set your pincode for delivery"}
+            <h2 className="font-display text-[24px] font-semibold text-text leading-tight">
+              Store comparison
+            </h2>
+            <p className="text-[13px] text-muted mt-1">
+              {universalRanking?.comparison_headline ||
+                `${verifiedCount} exact in-stock store${verifiedCount === 1 ? "" : "s"}${sortedClose.length > 0 ? ` · ${sortedClose.length} close / other` : ""}${pinOk ? ` · pincode ${pincode}` : ""}`}
             </p>
           </div>
 
@@ -797,9 +994,10 @@ export default function ProductDecisionPage({ params }: PageProps) {
             <Toggle
               ariaLabel="Sort stores"
               value={storeSort}
-              onChange={(v) => setStoreSort(v as "cheapest" | "fastest")}
+              onChange={(v) => setStoreSort(v as "effective" | "sticker" | "fastest")}
               options={[
-                { value: "cheapest", label: "Cheapest" },
+                { value: "effective", label: "After cards" },
+                { value: "sticker", label: "Sticker" },
                 { value: "fastest", label: "Fastest" },
               ]}
             />
@@ -809,13 +1007,14 @@ export default function ProductDecisionPage({ params }: PageProps) {
               maxLength={6}
               value={pincode}
               onChange={(e) => setPincode(e.target.value.replace(/\D/g, ""))}
-              className="w-20 min-h-[40px] px-2.5 rounded-[8px] border border-border bg-surface text-center font-mono text-[13px] tabular-nums text-text focus:border-accent focus:outline-none"
+              className="w-20 min-h-[40px] px-2.5 rounded-[10px] border border-border bg-surface text-center money text-[13px] text-text focus:border-accent focus:outline-none"
               placeholder="Pincode"
             />
 
             <Button
               variant="outline"
               size="sm"
+              className="min-h-[40px]"
               onClick={handleStreamAllStores}
               disabled={streamingStores}
             >
@@ -839,138 +1038,204 @@ export default function ProductDecisionPage({ params }: PageProps) {
           onRetry={handleStreamAllStores}
         />
 
-        {/* Exact in-stock store rows */}
-        <div className="divide-y divide-border rounded-[10px] border border-border bg-surface overflow-hidden">
+        {/* Exact in-stock store rows — every row gets Layer A + Layer B offers & effective price! */}
+        <div className="space-y-3">
           {sortedExact.map((s, idx) => {
             const isBest = idx === 0 && s.in_stock !== false;
-            const trust = trustTone(s.peace_of_mind_score ?? null);
-            const showStructuredPanel =
-              (s.is_current_store || s.retailer === primaryListing.retailer) &&
-              product.structured_offers;
+            const u = getUniversalForStore(s);
+            const displayLabel = u?.store_display || s.store_name || retailerLabel(s.retailer);
+            const realSeller =
+              u?.seller_name ||
+              (s.seller_name && !s.seller_name.toLowerCase().includes("not stated") ? s.seller_name : null);
+            const rawDeliv =
+              u?.delivery_estimate ||
+              (s.is_current_store && primaryDelivery
+                ? primaryDelivery
+                : s.eta_label && !s.eta_label.toLowerCase().includes("not stated") && !s.eta_label.toLowerCase().includes("not confirmed")
+                  ? s.eta_label
+                  : null);
+            const metaParts: string[] = [];
+            if (realSeller) metaParts.push(realSeller);
+            if (rawDeliv) metaParts.push(rawDeliv);
+            if (s.peace_of_mind_score !== null && s.peace_of_mind_score !== undefined) {
+              metaParts.push(`Trust ${s.peace_of_mind_score}/100`);
+            }
+            const showWalletHint = Boolean(u?.best_route.wallet_merchant_lock);
+            const hasRewards = Boolean(u && u.best_route.estimated_rewards_inr > 0);
+
             return (
               <div
                 key={`exact-${s.url || s.retailer}`}
-                className={`p-4 space-y-2 ${isBest ? "bg-accent-subtle/30" : ""}`}
+                className={`rounded-[16px] p-4 sm:p-5 space-y-2.5 transition-all animate-fade-in-up ${
+                  isBest
+                    ? "bg-accent-subtle/35 ring-1 ring-accent/35"
+                    : "bg-surface ring-1 ring-border/80"
+                }`}
               >
-                <div className="flex items-start justify-between gap-3">
-                  <div className="min-w-0 space-y-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-[14px] font-semibold text-text">
-                        {s.store_name || retailerLabel(s.retailer)}
-                      </span>
-                      {isBest && <Badge tone="accent">Best verified</Badge>}
-                      {s.is_current_store && <Badge tone="neutral">This page</Badge>}
-                    </div>
-                    <div className="flex flex-wrap items-center gap-2 text-[12px] text-muted">
-                      <span>{s.seller_name || "Seller not stated"}</span>
-                      <span>·</span>
-                      <span>
-                        {!pinOk
-                          ? "Set pincode for delivery"
-                          : s.is_current_store && primaryDelivery
-                            ? primaryDelivery
-                            : s.eta_label || `Delivery not confirmed for ${pincode}`}
-                      </span>
-                      <span>·</span>
-                      <span>Trust: {trust.label}{s.peace_of_mind_score !== null ? ` (${s.peace_of_mind_score}/100)` : ""}</span>
+                <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+                  <div className="flex items-start gap-3 min-w-0">
+                    <BrandMark name={displayLabel} size="lg" className="mt-0.5" />
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-[16px] font-semibold text-text">
+                          {displayLabel}
+                        </span>
+                        {isBest && (
+                          <StatusTag
+                            kind="exact"
+                            label={storeSort === "effective" && u?.has_owned_cards ? "Lowest after cards" : "Best verified"}
+                            compact
+                          />
+                        )}
+                        {s.is_current_store && <StatusTag kind="neutral" label="This page" compact />}
+                        {u && u.store === universalRanking?.cheapest_sticker_store && !isBest && (
+                          <StatusTag kind="neutral" label="Lowest sticker" compact />
+                        )}
+                      </div>
+                      {metaParts.length > 0 ? (
+                        <div className="text-[12px] text-muted leading-snug">
+                          {metaParts.join(" · ")}
+                        </div>
+                      ) : (
+                        <div className="text-[12px] text-muted leading-snug">
+                          {pinOk ? `Confirm delivery for ${pincode} on store` : "Set pincode for delivery"}
+                        </div>
+                      )}
                     </div>
                   </div>
 
-                  <div className="flex-shrink-0 text-right">
-                    {s.url ? (
+                  <div className="flex sm:flex-col items-center sm:items-end justify-between gap-2 flex-shrink-0">
+                    <div className="sm:text-right">
+                      {u && u.has_owned_cards && u.best_route.total_benefit_vs_sticker_inr > 0 ? (
+                        <>
+                          <div className="money text-[20px] font-bold text-accent leading-tight">
+                            {formatINR(u.best_route.effective_estimated_inr)}
+                          </div>
+                          <div className="text-[11px] text-muted leading-tight mt-0.5">
+                            <span className="money line-through mr-1">{formatINR(s.listed_price)}</span>
+                            {hasRewards ? "est." : showWalletHint ? "with wallet" : "after cashback"}
+                          </div>
+                        </>
+                      ) : (
+                        <div className="money text-[20px] font-bold text-text leading-tight">
+                          {formatINR(s.listed_price)}
+                        </div>
+                      )}
+                    </div>
+
+                    {s.url && (
                       <a
                         href={s.url}
                         target="_blank"
                         rel="noreferrer"
-                        className="inline-flex items-center gap-1.5 rounded-[8px] bg-accent px-3 py-2 font-mono text-[14px] font-semibold tabular-nums text-accent-fg hover:bg-accent-hover whitespace-nowrap"
+                        className="inline-flex items-center gap-1.5 min-h-[38px] rounded-[10px] bg-accent px-3.5 py-2 text-[13px] font-semibold text-accent-fg hover:bg-accent-hover transition-colors whitespace-nowrap"
                       >
-                        <span>{formatINR(s.listed_price)}</span>
+                        <span>Open {displayLabel}</span>
                         <ExternalLink strokeWidth={1.75} className="w-3.5 h-3.5" />
                       </a>
-                    ) : (
-                      <span className="font-mono text-[15px] font-semibold tabular-nums text-text">
-                        {formatINR(s.listed_price)}
-                      </span>
                     )}
                   </div>
                 </div>
 
-                {showStructuredPanel && product.structured_offers && (
-                  <StoreOffersPanel
-                    bundle={product.structured_offers}
-                    storeLabel={s.store_name || retailerLabel(s.retailer)}
+                {u ? (
+                  <UniversalStoreOffersPanel
+                    summary={u}
                     defaultOpen={isBest}
                     onManageCards={openWallet}
+                    onOpenTrace={setActiveTrace}
                   />
-                )}
+                ) : universalLoading ? (
+                  <div className="pt-2">
+                    <Skeleton className="h-5 w-48" />
+                  </div>
+                ) : null}
               </div>
             );
           })}
 
           {streamingStores && sortedExact.length === 0 && (
-            <div className="p-4 space-y-2">
+            <div className="rounded-[14px] bg-surface-2/60 p-4 space-y-2">
               <Skeleton className="h-5 w-40" />
               <Skeleton className="h-4 w-64" />
             </div>
           )}
         </div>
 
-        {/* Plain one-sentence explanation + INLINE close-variant matches */}
-        {sortedClose.length > 0 && (
-          <div className="space-y-2 pt-1">
-            <div className="rounded-[8px] border border-border bg-surface-2/60 px-3.5 py-2.5 text-[13px] text-muted">
-              {closestNotice ||
-                "Searched top Indian stores — couldn't find another in-stock listing for this exact variant. These are the closest matches found:"}
+        {/* Clean Close / Comparable alternatives */}
+        {visibleClose.length > 0 && (
+          <div className="space-y-2.5 pt-2">
+            <div className="text-[13px] font-medium text-muted">
+              {sortedExact.length <= 1
+                ? closestNotice ||
+                  "Searched top Indian stores — couldn't find another in-stock listing for this exact variant. Closest matches found:"
+                : "Closest alternatives & other variants:"}
             </div>
 
-            <div className="divide-y divide-border rounded-[10px] border border-border bg-surface overflow-hidden">
-              {sortedClose.map((s) => {
+            <div className="divide-y divide-border/70 rounded-[14px] bg-surface ring-1 ring-border/80 overflow-hidden">
+              {visibleClose.map((s) => {
                 const isOos = s.in_stock === false;
+                const displayLabel = retailerLabel(s.store_name || s.retailer);
+                const comparable = s.is_comparable === true && !s.unusually_low_price && !s.price_unconfirmed;
                 const delta =
-                  s.listed_price > 0 && Number.isFinite(exactBaseline)
+                  comparable && s.listed_price > 0 && Number.isFinite(exactBaseline)
                     ? Math.round(s.listed_price - exactBaseline)
                     : null;
                 return (
                   <div
                     key={`close-${s.url || s.retailer}`}
-                    className={`p-4 space-y-1.5 ${isOos ? "opacity-75 bg-surface-2/30" : ""}`}
+                    className={`p-4 space-y-2 ${isOos ? "opacity-75 bg-surface-2/40" : ""}`}
                   >
-                    <div className="flex items-start justify-between gap-3">
-                      <div className="min-w-0 space-y-1.5">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="text-[14px] font-semibold text-text">
-                            {s.store_name || retailerLabel(s.retailer)}
-                          </span>
-                          {isOos && <Badge tone="danger">Out of stock</Badge>}
-                          {s.is_grey_import && <Badge tone="danger">Grey import risk</Badge>}
-                          {s.title_spec_conflict && <Badge tone="warn">Conflicting details</Badge>}
-                        </div>
-
-                        {(s.variant_diff_badges || []).length > 0 && (
-                          <div className="flex flex-wrap gap-1.5">
-                            {(s.variant_diff_badges || []).slice(0, 4).map((chip) => (
-                              <span
-                                key={chip}
-                                className="inline-flex items-center rounded-[6px] border border-warn/40 bg-warn-subtle px-2 py-0.5 text-[11px] font-medium text-warn"
-                              >
-                                {chip}
-                              </span>
-                            ))}
+                    <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+                      <div className="flex items-start gap-2.5 min-w-0">
+                        <BrandMark name={displayLabel} size="md" className="mt-0.5" />
+                        <div className="min-w-0 space-y-1.5">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="text-[14px] font-semibold text-text">
+                              {displayLabel}
+                            </span>
+                            {isOos && <StatusTag kind="oos" label="Out of stock" compact />}
+                            {s.unusually_low_price && (
+                              <StatusTag kind="unusual" label="Unusually low price" compact />
+                            )}
+                            {s.is_grey_import && <StatusTag kind="risk" label="Grey import risk" compact />}
+                            {s.title_spec_conflict && <StatusTag kind="close" label="Conflicting details" compact />}
+                            {!comparable && !s.unusually_low_price && (
+                              <StatusTag kind="not_comparable" label="Not comparable" compact />
+                            )}
                           </div>
-                        )}
 
-                        {s.title && (
-                          <div className="text-[12px] text-muted line-clamp-1">{s.title}</div>
-                        )}
+                          {s.price_sanity_warning && (
+                            <p className="text-[12px] text-danger font-medium leading-snug">
+                              {s.price_sanity_warning}
+                            </p>
+                          )}
+
+                          {(s.variant_diff_badges || []).length > 0 && (
+                            <div className="flex flex-wrap gap-1.5">
+                              {(s.variant_diff_badges || []).slice(0, 4).map((chip) => (
+                                <span
+                                  key={chip}
+                                  className="inline-flex items-center rounded-full bg-warn-subtle px-2.5 py-0.5 text-[11px] font-medium text-warn"
+                                >
+                                  {chip}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+
+                          {s.title && (
+                            <div className="text-[12px] text-muted leading-snug">{s.title}</div>
+                          )}
+                        </div>
                       </div>
 
-                      <div className="flex-shrink-0 text-right space-y-1">
+                      <div className="flex sm:flex-col items-center sm:items-end justify-between gap-1 flex-shrink-0">
                         {s.url ? (
                           <a
                             href={s.url}
                             target="_blank"
                             rel="noreferrer"
-                            className="inline-flex items-center gap-1.5 rounded-[8px] border border-border bg-surface-2 px-3 py-1.5 font-mono text-[13px] font-semibold tabular-nums text-text hover:bg-surface whitespace-nowrap"
+                            className="inline-flex items-center gap-1.5 min-h-[36px] rounded-[9px] bg-surface-2 px-3 py-1.5 money text-[13px] font-semibold text-text hover:bg-surface-3 whitespace-nowrap"
                           >
                             <span>
                               {s.listed_price > 0 && !s.price_unconfirmed
@@ -980,10 +1245,14 @@ export default function ProductDecisionPage({ params }: PageProps) {
                             <ExternalLink strokeWidth={1.5} className="w-3.5 h-3.5 text-muted" />
                           </a>
                         ) : null}
-                        {delta !== null && delta !== 0 && !s.price_unconfirmed && (
-                          <div className="text-[11px] font-mono tabular-nums text-muted">
+                        {delta !== null && delta !== 0 ? (
+                          <div className="money text-[11px] text-muted">
                             {delta > 0 ? `+${formatINR(delta)}` : formatINR(delta)} vs exact
                           </div>
+                        ) : (
+                          !comparable && (
+                            <div className="text-[11px] text-muted">Not comparable</div>
+                          )
                         )}
                       </div>
                     </div>
@@ -992,6 +1261,42 @@ export default function ProductDecisionPage({ params }: PageProps) {
               })}
             </div>
           </div>
+        )}
+
+        {/* Collapsed long-tail unverified shops */}
+        {longTailClose.length > 0 && (
+          <details className="rounded-[12px] bg-surface-2/50 px-3.5 py-2.5 text-[13px]">
+            <summary className="cursor-pointer font-medium text-muted hover:text-text min-h-[34px] flex items-center">
+              Other stores we couldn&apos;t verify ({longTailClose.length})
+            </summary>
+            <div className="mt-2 divide-y divide-border/60">
+              {longTailClose.map((s) => (
+                <div
+                  key={`lt-${s.url || s.retailer}`}
+                  className="py-2.5 flex items-start justify-between gap-3 text-[12px]"
+                >
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="font-semibold text-text">
+                      {retailerLabel(s.store_name || s.retailer)}
+                    </div>
+                    <div className="text-muted">
+                      {(s.variant_diff_badges || []).slice(0, 2).join(" · ") || "Variant not confirmed"}
+                    </div>
+                  </div>
+                  {s.url && (
+                    <a
+                      href={s.url}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="text-accent font-semibold hover:underline whitespace-nowrap flex-shrink-0"
+                    >
+                      {s.listed_price > 0 && !s.price_unconfirmed ? formatINR(s.listed_price) : "View price"}
+                    </a>
+                  )}
+                </div>
+              ))}
+            </div>
+          </details>
         )}
 
         {/* Couldn't check stores (blocked/timeout/parse error) with retry */}
@@ -1337,6 +1642,10 @@ export default function ProductDecisionPage({ params }: PageProps) {
           </div>
         </Accordion>
       </div>
+
+      {activeTrace && (
+        <CalculationModal trace={activeTrace} onClose={() => setActiveTrace(null)} />
+      )}
     </div>
   );
 }

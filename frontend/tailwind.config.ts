@@ -13,12 +13,14 @@ const config: Config = {
         bg: "var(--bg)",
         surface: "var(--surface)",
         "surface-2": "var(--surface-2)",
+        "surface-3": "var(--surface-3)",
         border: "var(--border)",
         text: "var(--text)",
         muted: "var(--muted)",
         accent: {
           DEFAULT: "var(--accent)",
           hover: "var(--accent-hover)",
+          fg: "var(--accent-fg)",
           subtle: "var(--accent-subtle)",
         },
         warn: {
@@ -29,19 +31,24 @@ const config: Config = {
           DEFAULT: "var(--danger)",
           subtle: "var(--danger-subtle)",
         },
+        info: {
+          DEFAULT: "var(--info)",
+          subtle: "var(--info-subtle)",
+        },
       },
       fontFamily: {
-        sans: ["var(--font-geist)", "system-ui", "sans-serif"],
-        mono: ["var(--font-geist-mono)", "monospace"],
-        serif: ["var(--font-instrument-serif)", "Georgia", "serif"],
+        display: ["var(--font-display)", "Georgia", "serif"],
+        sans: ["var(--font-sans)", "system-ui", "sans-serif"],
+        mono: ["var(--font-mono)", "monospace"],
       },
       borderRadius: {
-        DEFAULT: "8px",
-        md: "8px",
-        lg: "12px",
-        xl: "12px",
+        DEFAULT: "10px",
+        md: "10px",
+        lg: "14px",
+        xl: "18px",
       },
       boxShadow: {
+        card: "var(--shadow-card)",
         popover: "var(--shadow-popover)",
       },
       keyframes: {
@@ -49,14 +56,20 @@ const config: Config = {
           from: { opacity: "0", transform: "translateY(8px)" },
           to: { opacity: "1", transform: "translateY(0)" },
         },
-        "scale-in": {
-          from: { opacity: "0", transform: "scale(0.85)" },
-          to: { opacity: "1", transform: "scale(1)" },
+        "deal-settle": {
+          "0%": { boxShadow: "0 0 0 0 rgba(88, 193, 155, 0.35)" },
+          "60%": { boxShadow: "0 0 0 6px rgba(88, 193, 155, 0)" },
+          "100%": { boxShadow: "0 0 0 0 rgba(88, 193, 155, 0)" },
+        },
+        "expand-in": {
+          from: { opacity: "0", transform: "translateY(-4px)" },
+          to: { opacity: "1", transform: "translateY(0)" },
         },
       },
       animation: {
-        "fade-in-up": "fade-in-up 0.35s ease-out both",
-        "scale-in": "scale-in 0.25s ease-out both",
+        "fade-in-up": "fade-in-up 0.35s cubic-bezier(0.22, 1, 0.36, 1) both",
+        "deal-settle": "deal-settle 1.1s ease-out 1",
+        "expand-in": "expand-in 0.22s ease-out both",
       },
     },
   },
