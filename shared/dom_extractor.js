@@ -917,6 +917,14 @@
       : null;
     if (deliveryEstimate && deliveryEstimate.length > 60) deliveryEstimate = deliveryEstimate.slice(0, 60);
 
+    var sideSheets = [];
+    qsa("[id^='itembox-'] [data-side-sheet]").forEach(function (el) {
+      try {
+        var parsed = JSON.parse(el.getAttribute("data-side-sheet") || "");
+        if (parsed && parsed.contentId) sideSheets.push(parsed);
+      } catch (_) {}
+    });
+
     return {
       title: title,
       sku: sku,
@@ -932,6 +940,7 @@
       raw_coupons: coupons,
       raw_exchange_offers: exchangeOffers,
       raw_live_offers: liveOffers,
+      offer_sidesheet_tokens: sideSheets,
       delivery_fee: fees.deliveryFee,
       handling_fee: fees.handlingFee,
       recent_reviews: reviews,
@@ -1156,6 +1165,11 @@
       if (retailer === "croma") rawSeller = "Croma - A Tata Enterprise";
       else if (retailer === "reliance_digital") rawSeller = "Reliance Retail Limited";
       else if (retailer === "vijaysales") rawSeller = "Vijay Sales";
+      else if (retailer === "jiomart") {
+        var jmHtml = document.documentElement ? document.documentElement.innerHTML : "";
+        var jmM = jmHtml.match(/"seller-name"\s*:\s*"([^"]{2,120})"/);
+        rawSeller = jmM ? jmM[1].trim() : txt(".supplier-productSellerName, .seller-name, [itemprop='seller']");
+      }
       else {
         rawSeller = txt(".supplier-productSellerName, .seller-name, [itemprop='seller']");
       }

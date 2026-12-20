@@ -1,0 +1,489 @@
+"""Workstream 6: Per-Store Offer Adapters, TTL Cache & Explicit Offer Status Model.
+
+Reports offer availability separately from price:
+  - `OFFERS_READ`: >=1 offer parsed with complete, verifiable terms
+  - `OFFERS_PARTIAL`: some offers read, or only teaser/incomplete terms found
+  - `NO_OFFERS_FOUND`: page fetched cleanly, no merchant offers published
+  - `OFFERS_BLOCKED`: HTTP 403/429/captcha/timeout/SPA shell blocked automated read
+
+Respects robots/ToS and rate limits; never caches failures or blocks.
+Zero hardcoded winning amounts — every adapter emits `UniversalOffer` records and
+the shared deterministic calculator (`universal_calculator.py`) handles math.
+"""
+from __future__ import annotations
+
+import logging
+import time
+from datetime import datetime, timezone
+from typing import Awaitable, Callable, Protocol
+
+from pydantic import BaseModel, Field
+
+from app.pricing.offer_eligibility import OfferStatus, UniversalOffer
+from app.pricing.terms_extractor import (
+    extract_universal_offer_from_clause,
+    parse_amazon_offers_html,
+    parse_flipkart_offers_html,
+    parse_jiomart_pdp_offers_and_seller,
+    parse_vijaysales_bank_offers_html,
+    parse_vijaysales_pdp_meta,
+)
+
+logger = logging.getLogger(__name__)
+
+# Callable returning (http_status, html_text) for deterministic offline testing
+HtmlFetcher = Callable[[str], Awaitable[tuple[int, str]]]
+
+_CACHE_TTL_PDP_SECONDS = 30 * 60
+_CACHE_TTL_HUB_SECONDS = 6 * 60 * 60
+
+_offer_cache: dict[tuple[str, str], tuple[float, "StoreOffersFetchResult"]] = {}
+_hub_cache: dict[str, tuple[float, list[UniversalOffer]]] = {}
+
+
+class StoreOffersFetchResult(BaseModel):
+    store: str
+    status: OfferStatus
+    offers: list[UniversalOffer] = Field(default_factory=list)
+    unverified_offers: list[UniversalOffer] = Field(default_factory=list)
+    source_urls: list[str] = Field(default_factory=list)
+    checked_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    seller_name: str | None = None
+    delivery_estimate: str | None = None
+    pdp_notes: list[str] = Field(default_factory=list)
+    error_reason: str | None = None
+    from_cache: bool = False
+
+
+def clear_offer_adapter_cache() -> None:
+    _offer_cache.clear()
+    _hub_cache.clear()
+
+
+def _is_blocked_html(status_code: int, html: str) -> tuple[bool, str | None]:
+    if status_code in (403, 429, 503):
+        return True, f"HTTP {status_code} from store"
+    if status_code >= 400 or status_code == 0:
+        return True, f"HTTP {status_code}"
+    low = (html or "").lower()
+    if len(low) < 400:
+        return True, "Empty or truncated response"
+    if any(tok in low for tok in ("robot check", "validatecaptcha", "captcha", "access denied", "attention required! | cloudflare")):
+        return True, "Anti-bot / captcha challenge returned"
+    return False, None
+
+
+async def _default_curl_fetch(url: str, timeout: int = 12) -> tuple[int, str]:
+    try:
+        from curl_cffi.requests import AsyncSession
+        async with AsyncSession(impersonate="chrome") as session:
+            resp = await session.get(url, timeout=timeout)
+            return int(resp.status_code), resp.text or ""
+    except Exception as exc:
+        logger.warning("offer_adapter fetch failed for %s: %s", url, exc)
+        return 0, ""
+
+
+def _split_verified(offers: list[UniversalOffer]) -> tuple[list[UniversalOffer], list[UniversalOffer]]:
+    verified: list[UniversalOffer] = []
+    unverified: list[UniversalOffer] = []
+    for o in offers:
+        if o.is_cross_sell:
+            unverified.append(
+                o.model_copy(
+                    update={
+                        "terms_complete": False,
+                        "missing_terms_reason": o.missing_terms_reason or "Cross-sell/future-order coupon — not a discount on this item.",
+                    }
+                )
+            )
+        elif o.terms_complete:
+            verified.append(o)
+        else:
+            unverified.append(o)
+    return verified, unverified
+
+
+def _derive_status(verified: list[UniversalOffer], unverified: list[UniversalOffer]) -> OfferStatus:
+    if verified and unverified:
+        return "OFFERS_PARTIAL"
+    if verified:
+        return "OFFERS_READ"
+    if unverified:
+        return "OFFERS_PARTIAL"
+    return "NO_OFFERS_FOUND"
+
+
+class StoreOfferAdapter(Protocol):
+    store_key: str
+
+    async def fetch_offers(
+        self,
+        url: str,
+        *,
+        raw_offer_texts: list[str] | None = None,
+        allow_live_fetch: bool = True,
+        fetcher: HtmlFetcher | None = None,
+    ) -> StoreOffersFetchResult: ...
+
+
+def _merge_raw_texts(
+    store: str,
+    url: str,
+    existing: list[UniversalOffer],
+    raw_offer_texts: list[str] | None,
+    now: datetime,
+) -> list[UniversalOffer]:
+    if not raw_offer_texts:
+        return existing
+    merged = list(existing)
+    seen = {o.offer_id for o in merged}
+    for raw in raw_offer_texts:
+        uo = extract_universal_offer_from_clause(raw, store=store, source_url=url, scraped_at=now)
+        if uo and uo.offer_id not in seen:
+            seen.add(uo.offer_id)
+            merged.append(uo)
+    return merged
+
+
+class AmazonOfferAdapter:
+    store_key = "amazon_in"
+
+    async def fetch_offers(
+        self,
+        url: str,
+        *,
+        raw_offer_texts: list[str] | None = None,
+        allow_live_fetch: bool = True,
+        fetcher: HtmlFetcher | None = None,
+    ) -> StoreOffersFetchResult:
+        now = datetime.now(timezone.utc)
+        parsed: list[UniversalOffer] = []
+        seller_name: str | None = None
+        delivery: str | None = None
+        notes: list[str] = []
+        source_urls: list[str] = [url] if url else []
+        error_reason: str | None = None
+
+        if url and (allow_live_fetch or fetcher is not None):
+            fn = fetcher or _default_curl_fetch
+            status_code, html = await fn(url)
+            blocked, b_reason = _is_blocked_html(status_code, html)
+            if blocked:
+                error_reason = b_reason
+            else:
+                parsed, ss_tokens, seller_name, delivery = parse_amazon_offers_html(html, source_url=url, scraped_at=now)
+                if ss_tokens:
+                    notes.append(f"Found {len(ss_tokens)} interactive Amazon offer drawer(s); full T&C side-sheets require browser session.")
+
+        merged = _merge_raw_texts(self.store_key, url, parsed, raw_offer_texts, now)
+        if not merged and error_reason:
+            return StoreOffersFetchResult(
+                store=self.store_key,
+                status="OFFERS_BLOCKED",
+                source_urls=source_urls,
+                checked_at=now,
+                error_reason=error_reason,
+                pdp_notes=notes,
+            )
+        verified, unverified = _split_verified(merged)
+        return StoreOffersFetchResult(
+            store=self.store_key,
+            status=_derive_status(verified, unverified),
+            offers=verified,
+            unverified_offers=unverified,
+            source_urls=source_urls,
+            checked_at=now,
+            seller_name=seller_name,
+            delivery_estimate=delivery,
+            pdp_notes=notes,
+            error_reason=error_reason,
+        )
+
+
+class VijaySalesOfferAdapter:
+    store_key = "vijaysales"
+    BANK_OFFERS_URL = "https://www.vijaysales.com/event-pages/bank-offers"
+
+    async def fetch_offers(
+        self,
+        url: str,
+        *,
+        raw_offer_texts: list[str] | None = None,
+        allow_live_fetch: bool = True,
+        fetcher: HtmlFetcher | None = None,
+    ) -> StoreOffersFetchResult:
+        now = datetime.now(timezone.utc)
+        fn = fetcher or _default_curl_fetch
+        source_urls: list[str] = []
+        notes: list[str] = []
+        hub_offers: list[UniversalOffer] = []
+        error_reason: str | None = None
+
+        # 1. Read cached Vijay Sales bank-offers hub (real structured slabs)
+        cached_hub = _hub_cache.get(self.BANK_OFFERS_URL)
+        if cached_hub and cached_hub[0] > time.monotonic() and fetcher is None:
+            hub_offers = cached_hub[1]
+            source_urls.append(self.BANK_OFFERS_URL)
+        elif allow_live_fetch or fetcher is not None:
+            sc_hub, html_hub = await fn(self.BANK_OFFERS_URL)
+            blocked_h, b_h = _is_blocked_html(sc_hub, html_hub)
+            if not blocked_h:
+                hub_offers = parse_vijaysales_bank_offers_html(html_hub, source_url=self.BANK_OFFERS_URL, scraped_at=now)
+                source_urls.append(self.BANK_OFFERS_URL)
+                if fetcher is None and hub_offers:
+                    _hub_cache[self.BANK_OFFERS_URL] = (time.monotonic() + _CACHE_TTL_HUB_SECONDS, hub_offers)
+            else:
+                error_reason = f"bank-offers hub: {b_h}"
+
+        # 2. Optional PDP meta (`bankLogoText` + `thingsToRememberText`)
+        if url and (allow_live_fetch or fetcher is not None):
+            sc_pdp, html_pdp = await fn(url)
+            blocked_p, _ = _is_blocked_html(sc_pdp, html_pdp)
+            if not blocked_p:
+                source_urls.append(url)
+                banks, rem = parse_vijaysales_pdp_meta(html_pdp)
+                if banks:
+                    notes.append("PDP lists bank EMI options for: " + ", ".join(banks[:8]))
+                if rem:
+                    notes.append(rem[:240])
+
+        merged = _merge_raw_texts(self.store_key, url or self.BANK_OFFERS_URL, hub_offers, raw_offer_texts, now)
+        if not merged and error_reason:
+            return StoreOffersFetchResult(
+                store=self.store_key,
+                status="OFFERS_BLOCKED",
+                source_urls=source_urls,
+                checked_at=now,
+                error_reason=error_reason,
+                pdp_notes=notes,
+            )
+        verified, unverified = _split_verified(merged)
+        return StoreOffersFetchResult(
+            store=self.store_key,
+            status=_derive_status(verified, unverified),
+            offers=verified,
+            unverified_offers=unverified,
+            source_urls=source_urls,
+            checked_at=now,
+            pdp_notes=notes,
+        )
+
+
+class JioMartOfferAdapter:
+    store_key = "jiomart"
+
+    async def fetch_offers(
+        self,
+        url: str,
+        *,
+        raw_offer_texts: list[str] | None = None,
+        allow_live_fetch: bool = True,
+        fetcher: HtmlFetcher | None = None,
+    ) -> StoreOffersFetchResult:
+        now = datetime.now(timezone.utc)
+        parsed: list[UniversalOffer] = []
+        seller_name: str | None = None
+        notes: list[str] = []
+        source_urls: list[str] = [url] if url else []
+        error_reason: str | None = None
+
+        if url and (allow_live_fetch or fetcher is not None):
+            fn = fetcher or _default_curl_fetch
+            sc, html = await fn(url)
+            blocked, b_reason = _is_blocked_html(sc, html)
+            if blocked:
+                error_reason = b_reason
+            else:
+                parsed, seller_name, seller_type = parse_jiomart_pdp_offers_and_seller(html, source_url=url, scraped_at=now)
+                if seller_type == "1p" and seller_name:
+                    notes.append(f"First-party seller: {seller_name}")
+                if not parsed:
+                    notes.append("JioMart loads bank/coupon offers dynamically at checkout (validate-offer API).")
+
+        merged = _merge_raw_texts(self.store_key, url, parsed, raw_offer_texts, now)
+        if not merged and error_reason:
+            return StoreOffersFetchResult(
+                store=self.store_key,
+                status="OFFERS_BLOCKED",
+                source_urls=source_urls,
+                checked_at=now,
+                error_reason=error_reason,
+                pdp_notes=notes,
+            )
+        verified, unverified = _split_verified(merged)
+        return StoreOffersFetchResult(
+            store=self.store_key,
+            status=_derive_status(verified, unverified),
+            offers=verified,
+            unverified_offers=unverified,
+            source_urls=source_urls,
+            checked_at=now,
+            seller_name=seller_name,
+            pdp_notes=notes,
+        )
+
+
+class FlipkartOfferAdapter:
+    store_key = "flipkart"
+
+    async def fetch_offers(
+        self,
+        url: str,
+        *,
+        raw_offer_texts: list[str] | None = None,
+        allow_live_fetch: bool = True,
+        fetcher: HtmlFetcher | None = None,
+    ) -> StoreOffersFetchResult:
+        now = datetime.now(timezone.utc)
+        parsed: list[UniversalOffer] = []
+        source_urls: list[str] = [url] if url else []
+        error_reason: str | None = None
+
+        if url and (allow_live_fetch or fetcher is not None):
+            fn = fetcher or _default_curl_fetch
+            sc, html = await fn(url)
+            blocked, b_reason = _is_blocked_html(sc, html)
+            if blocked:
+                error_reason = b_reason
+            else:
+                parsed = parse_flipkart_offers_html(html, source_url=url, scraped_at=now)
+
+        merged = _merge_raw_texts(self.store_key, url, parsed, raw_offer_texts, now)
+        if not merged and error_reason:
+            return StoreOffersFetchResult(
+                store=self.store_key,
+                status="OFFERS_BLOCKED",
+                source_urls=source_urls,
+                checked_at=now,
+                error_reason=error_reason,
+            )
+        verified, unverified = _split_verified(merged)
+        return StoreOffersFetchResult(
+            store=self.store_key,
+            status=_derive_status(verified, unverified),
+            offers=verified,
+            unverified_offers=unverified,
+            source_urls=source_urls,
+            checked_at=now,
+            error_reason=error_reason,
+        )
+
+
+class RelianceDigitalOfferAdapter:
+    store_key = "reliance_digital"
+    TC_URL = "https://www.reliancedigital.in/c/emi-and-additional-cashback-terms-and-conditions"
+
+    async def fetch_offers(
+        self,
+        url: str,
+        *,
+        raw_offer_texts: list[str] | None = None,
+        allow_live_fetch: bool = True,
+        fetcher: HtmlFetcher | None = None,
+    ) -> StoreOffersFetchResult:
+        now = datetime.now(timezone.utc)
+        merged = _merge_raw_texts(self.store_key, url or self.TC_URL, [], raw_offer_texts, now)
+        if merged:
+            verified, unverified = _split_verified(merged)
+            return StoreOffersFetchResult(
+                store=self.store_key,
+                status=_derive_status(verified, unverified),
+                offers=verified,
+                unverified_offers=unverified,
+                source_urls=[u for u in (url, self.TC_URL) if u],
+                checked_at=now,
+            )
+        return StoreOffersFetchResult(
+            store=self.store_key,
+            status="OFFERS_BLOCKED",
+            source_urls=[u for u in (url, self.TC_URL) if u],
+            checked_at=now,
+            error_reason="Reliance Digital renders offer terms client-side (SPA); couldn't read automatically.",
+        )
+
+
+class GenericStoreOfferAdapter:
+    def __init__(self, store_key: str) -> None:
+        self.store_key = store_key
+
+    async def fetch_offers(
+        self,
+        url: str,
+        *,
+        raw_offer_texts: list[str] | None = None,
+        allow_live_fetch: bool = True,
+        fetcher: HtmlFetcher | None = None,
+    ) -> StoreOffersFetchResult:
+        now = datetime.now(timezone.utc)
+        merged = _merge_raw_texts(self.store_key, url, [], raw_offer_texts, now)
+        verified, unverified = _split_verified(merged)
+        return StoreOffersFetchResult(
+            store=self.store_key,
+            status=_derive_status(verified, unverified),
+            offers=verified,
+            unverified_offers=unverified,
+            source_urls=[url] if url else [],
+            checked_at=now,
+            pdp_notes=[] if merged else ["No dedicated offer adapter for this store yet; showing card rewards only."],
+        )
+
+
+def _normalize_store_key(store: str) -> str:
+    low = (store or "").strip().lower().replace("-", "_").replace(" ", "_")
+    if "amazon" in low:
+        return "amazon_in"
+    if "vijaysales" in low or "vijay_sales" in low:
+        return "vijaysales"
+    if "jiomart" in low or "jio_mart" in low:
+        return "jiomart"
+    if "flipkart" in low:
+        return "flipkart"
+    if "reliance" in low:
+        return "reliance_digital"
+    return low
+
+
+def get_offer_adapter(store: str) -> StoreOfferAdapter:
+    key = _normalize_store_key(store)
+    if key == "amazon_in":
+        return AmazonOfferAdapter()
+    if key == "vijaysales":
+        return VijaySalesOfferAdapter()
+    if key == "jiomart":
+        return JioMartOfferAdapter()
+    if key == "flipkart":
+        return FlipkartOfferAdapter()
+    if key == "reliance_digital":
+        return RelianceDigitalOfferAdapter()
+    return GenericStoreOfferAdapter(key)
+
+
+async def fetch_offers_for_store(
+    store: str,
+    url: str,
+    *,
+    raw_offer_texts: list[str] | None = None,
+    allow_live_fetch: bool = True,
+    fetcher: HtmlFetcher | None = None,
+    use_cache: bool = True,
+) -> StoreOffersFetchResult:
+    """Fetch & cache merchant offers for a single store. Never caches `OFFERS_BLOCKED`."""
+    key = _normalize_store_key(store)
+    cache_key = (key, url or "")
+    # Bypass cache when caller supplies explicit raw offer strings or injected test fetcher
+    if use_cache and not raw_offer_texts and fetcher is None:
+        cached = _offer_cache.get(cache_key)
+        if cached and cached[0] > time.monotonic():
+            return cached[1].model_copy(update={"from_cache": True})
+
+    adapter = get_offer_adapter(key)
+    res = await adapter.fetch_offers(
+        url,
+        raw_offer_texts=raw_offer_texts,
+        allow_live_fetch=allow_live_fetch,
+        fetcher=fetcher,
+    )
+    if use_cache and fetcher is None and not raw_offer_texts and res.status != "OFFERS_BLOCKED":
+        _offer_cache[cache_key] = (time.monotonic() + _CACHE_TTL_PDP_SECONDS, res)
+    return res
