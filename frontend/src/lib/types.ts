@@ -127,17 +127,43 @@ export interface MultiSellerReport {
   sellers: SellerAnalysisItem[];
 }
 
+export type StoreTerminalStatus =
+  | "FOUND_EXACT"
+  | "FOUND_CLOSE"
+  | "OUT_OF_STOCK"
+  | "NOT_LISTED"
+  | "NOT_DELIVERABLE_TO_PINCODE"
+  | "BLOCKED"
+  | "TIMEOUT"
+  | "PARSE_ERROR";
+
+export interface StoreCheckStatus {
+  store_id: string;
+  store_name: string;
+  domain: string;
+  status: StoreTerminalStatus;
+  reason: string;
+  retryable: boolean;
+  search_url?: string | null;
+  best_url?: string | null;
+  listed_price?: number | null;
+  ms?: number;
+}
+
 export interface StoreRankingChoice {
   retailer: string;
   store_name: string;
+  title?: string;
   url: string;
   listed_price: number;
+  mrp?: number | null;
   checkout_cash_price?: number;
   best_user_card_net_price?: number;
   effective_price: number;
   in_stock?: boolean;
   is_current_store?: boolean;
   seller_name: string;
+  seller_type?: string;
   peace_of_mind_score: number | null;
   return_terms: string;
   warranty_terms: string;
@@ -145,9 +171,133 @@ export interface StoreRankingChoice {
   rank_badge: string;
   is_overall_winner: boolean;
   store_bucket?: "exact_match" | "lesser_known_store" | "variant_mismatch" | "unverified";
+  terminal_status?: StoreTerminalStatus | null;
   variant_diff_badges?: string[];
   variant_note?: string | null;
   eta_label?: string;
+  pincode_confirmed?: boolean;
+  is_grey_import?: boolean;
+  grey_import_reason?: string | null;
+  title_spec_conflict?: boolean;
+  price_unconfirmed?: boolean;
+  price_delta_vs_exact?: number | null;
+  raw_bank_offers?: string[];
+}
+
+export interface ConditionalOfferVariant {
+  label: string;
+  condition: string;
+  rate_pct?: string | number | null;
+  amount_inr: string | number;
+  requires_membership?: string | null;
+}
+
+export interface StoreOffer {
+  id: string;
+  store: string;
+  group: "GIFT_CARD" | "BANK_CREDIT" | "BANK_DEBIT" | "EMI" | "UPI_WALLET" | "COUPON";
+  offer_type: string;
+  instrument: string;
+  card_network?: string | null;
+  benefit_type: "INSTANT_DISCOUNT" | "CASHBACK" | "REWARD_POINTS" | "COINS" | "GIFT_CARD_DISCOUNT";
+  rate_pct?: string | number | null;
+  flat_amount?: string | number | null;
+  cap?: string | number | null;
+  min_purchase?: string | number | null;
+  emi_only?: boolean;
+  non_emi_only?: boolean;
+  tenure?: string | null;
+  min_tenure_months?: number | null;
+  payment_mode: string;
+  requires_membership?: string | null;
+  validity?: string | null;
+  valid_until?: string | null;
+  is_expired?: boolean;
+  exclusions: string[];
+  mutually_exclusive_with: string[];
+  source_url: string;
+  raw_terms_text: string;
+  scraped_at: string;
+  confidence: "high" | "medium" | "low";
+  terms_available: boolean;
+  eligible: boolean;
+  ineligible_reason?: string | null;
+  computed_amount_inr?: string | number | null;
+  points_count?: number | null;
+  point_value_assumption?: string | null;
+  estimated_value_inr?: string | number | null;
+  conditional_variants?: ConditionalOfferVariant[];
+  matches_user_card?: boolean;
+  conflict_note?: string | null;
+  display_headline: string;
+  display_subtitle: string;
+  arithmetic_line: string;
+}
+
+export interface OfferStackSelection {
+  store: string;
+  listed_price_inr: string | number;
+  max_justified_saving_inr: string | number;
+  winning_offer_ids: string[];
+  winning_instrument?: string | null;
+  winning_benefit_type?: string | null;
+  requires_user_card?: boolean;
+  required_card_name?: string | null;
+  pay_now_inr: string | number;
+  instant_discount_inr: string | number;
+  cashback_later_inr: string | number;
+  gift_card_discount_inr: string | number;
+  effective_price_inr: string | number;
+  arithmetic_explanation: string;
+  steps: string[];
+  caveat?: string | null;
+  mutual_exclusion_note?: string | null;
+  freshness_label: string;
+}
+
+export interface StoreOffersBundle {
+  store: string;
+  listed_price_inr: string | number;
+  freshness_label: string;
+  scraped_at: string;
+  offers_for_my_cards: StoreOffer[];
+  gift_card_offers: StoreOffer[];
+  bank_credit_offers: StoreOffer[];
+  bank_debit_offers: StoreOffer[];
+  emi_offers: StoreOffer[];
+  upi_wallet_offers: StoreOffer[];
+  coupon_offers: StoreOffer[];
+  expired_offers: StoreOffer[];
+  unparsed_offers: StoreOffer[];
+  best_stack: OfferStackSelection;
+}
+
+export interface WhyNotStore {
+  store: string;
+  reason: string;
+  category: string;
+}
+
+export interface FollowUpPrompt {
+  id: string;
+  label: string;
+  query_hint: string;
+}
+
+export interface ActionableRecommendation {
+  headline: string;
+  best_store: string;
+  best_payment_method?: string | null;
+  pay_now_inr: number;
+  effective_price_inr: number;
+  savings_total_inr: number;
+  arithmetic_line: string;
+  steps: string[];
+  caveat: string;
+  mutual_exclusion_note?: string | null;
+  why_not_others: WhyNotStore[];
+  price_history_note: string;
+  follow_up_prompts: FollowUpPrompt[];
 }
 
 export interface QuickCommerceQuote {
@@ -257,6 +407,8 @@ export interface AnalysisResponse {
   quick_commerce_quotes?: QuickCommerceQuote[];
   llm_summary?: ExecutiveSummary | null;
   cash_vs_points?: CashVsPointsReport | null;
+  structured_offers?: StoreOffersBundle | null;
+  recommendation?: ActionableRecommendation | null;
 }
 
 export interface RecentProduct {
@@ -292,6 +444,8 @@ export interface ProductDetails {
   quick_commerce_quotes?: QuickCommerceQuote[];
   llm_summary?: ExecutiveSummary | null;
   cash_vs_points?: CashVsPointsReport | null;
+  structured_offers?: StoreOffersBundle | null;
+  recommendation?: ActionableRecommendation | null;
 }
 
 export interface PriceObservationPoint {

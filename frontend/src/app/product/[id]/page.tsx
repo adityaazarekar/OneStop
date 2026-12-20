@@ -22,6 +22,7 @@ import {
 import { useCardWallet } from "@/components/CardWalletProvider";
 import { CashVsPointsSection } from "@/components/CashVsPointsSection";
 import { CompareProgress, ComparePhase, StoreProgress } from "@/components/CompareProgress";
+import { StoreOffersPanel } from "@/components/StoreOffersPanel";
 import { Accordion } from "@/components/ui/Accordion";
 import { Badge } from "@/components/ui/Badge";
 import { Button } from "@/components/ui/Button";
@@ -72,7 +73,10 @@ export default function ProductDecisionPage({ params }: PageProps) {
   const [refreshingTerms, setRefreshingTerms] = useState(false);
 
   const [pincode, setPincode] = useState<string>("");
+  const [pinHydrated, setPinHydrated] = useState<boolean>(false);
   const pinOk = /^[1-9]\d{5}$/.test(pincode);
+  const [storeSort, setStoreSort] = useState<"cheapest" | "fastest">("cheapest");
+  const [closestNotice, setClosestNotice] = useState<string | null>(null);
   const [storePhase, setStorePhase] = useState<ComparePhase>("idle");
   const [searchMessage, setSearchMessage] = useState<string>("");
   const [storesListed, setStoresListed] = useState(false);
@@ -87,14 +91,21 @@ export default function ProductDecisionPage({ params }: PageProps) {
   const startedRef = useRef(0);
   const lastPinRef = useRef<string | null>(null);
 
-  // The pincode the user typed, from the extension's link or saved in this browser. Never a default.
+  // Sync pincode from ?pincode=, #pincode=, or localStorage BEFORE the first comparison stream runs.
   useEffect(() => {
-    const fromLink = new URLSearchParams(window.location.hash.slice(1)).get("pincode");
-    const saved = fromLink || localStorage.getItem("onestop_pincode") || "";
+    const fromQuery = new URLSearchParams(window.location.search).get("pincode");
+    const fromHash = new URLSearchParams(window.location.hash.slice(1)).get("pincode");
+    const saved = fromQuery || fromHash || localStorage.getItem("onestop_pincode") || "";
     if (/^[1-9]\d{5}$/.test(saved)) setPincode(saved);
+    setPinHydrated(true);
   }, []);
   useEffect(() => {
-    if (pinOk) localStorage.setItem("onestop_pincode", pincode);
+    if (!pinOk) return;
+    localStorage.setItem("onestop_pincode", pincode);
+    const nextHash = `#pincode=${pincode}`;
+    if (window.location.hash !== nextHash) {
+      window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}${nextHash}`);
+    }
   }, [pincode, pinOk]);
   const autoRanRef = useRef<string | null>(null);
   const [quickCommerceQuotes, setQuickCommerceQuotes] = useState<QuickCommerceQuote[]>([]);
@@ -190,9 +201,10 @@ export default function ProductDecisionPage({ params }: PageProps) {
     setStorePhase("running");
     setSearchMessage("");
     setStoresListed(false);
+    setClosestNotice(null);
     setStoreProgress([]);
     setConfirmLinks([]);
-      setLiveStores([]);
+    setLiveStores([]);
     setQuickCommerceQuotes([]);
 
     const finish = (phase: ComparePhase) => {
@@ -261,6 +273,9 @@ export default function ProductDecisionPage({ params }: PageProps) {
             domain: d.domain,
             label: d.label,
             status: d.status,
+            terminal_status: d.terminal_status,
+            reason: d.reason,
+            retryable: d.retryable,
             price: d.price,
             quick: d.stage === "qc_done",
           });
@@ -270,18 +285,22 @@ export default function ProductDecisionPage({ params }: PageProps) {
       on("store_quote", (d) => {
         const q = d.quote;
         if (!q) return;
-        const cashP = Math.round((q.listed_price || 0) + (q.delivery_fee || 0));
+        const rawP = Number(q.listed_price || 0);
+        const cashP = rawP > 0 ? Math.round(rawP + (q.delivery_fee || 0)) : 0;
         const row: StoreRankingChoice = {
           retailer: q.retailer,
           store_name: retailerLabel(q.retailer),
+          title: q.title || "",
           url: q.url,
-          listed_price: q.listed_price,
+          listed_price: rawP,
+          mrp: q.mrp ?? null,
           checkout_cash_price: cashP,
           best_user_card_net_price: cashP,
           effective_price: cashP,
           in_stock: q.in_stock !== false,
           is_current_store: false,
           seller_name: q.seller_name || "Seller not stated",
+          seller_type: q.seller_type || undefined,
           peace_of_mind_score: null,
           return_terms: "Not stated",
           warranty_terms: "Not stated",
@@ -291,7 +310,13 @@ export default function ProductDecisionPage({ params }: PageProps) {
           store_bucket: q.store_bucket || "unverified",
           variant_diff_badges: q.variant_diff_badges || [],
           variant_note: q.variant_note || null,
-          eta_label: q.eta_label || (q.in_stock === false ? "Out of stock" : "Delivery not stated"),
+          eta_label: q.delivery_estimate || q.eta_label || (q.in_stock === false ? "Out of stock" : "Delivery not confirmed"),
+          pincode_confirmed: Boolean(q.pincode_confirmed),
+          is_grey_import: Boolean(q.is_grey_import),
+          grey_import_reason: q.grey_import_reason || null,
+          title_spec_conflict: Boolean(q.title_spec_conflict),
+          price_unconfirmed: Boolean(q.price_unconfirmed),
+          raw_bank_offers: q.raw_bank_offers || [],
         };
         setLiveStores((prev) => (prev.some((s) => s.url === row.url) ? prev : [...prev, row]));
       });
@@ -304,7 +329,10 @@ export default function ProductDecisionPage({ params }: PageProps) {
         );
       });
 
-      on("complete", () => finish("done"));
+      on("complete", (d) => {
+        if (d?.closest_only_notice) setClosestNotice(d.closest_only_notice);
+        finish("done");
+      });
 
       es.onerror = () => {
         if (runId === runRef.current) finish("error");
@@ -314,16 +342,16 @@ export default function ProductDecisionPage({ params }: PageProps) {
     }
   };
 
-  // Compare across stores as soon as the product is on screen; no click needed
+  // Compare across stores once both product AND saved/URL pincode are hydrated
   useEffect(() => {
-    if (!product || autoRanRef.current === productId) return;
+    if (!product || !pinHydrated || autoRanRef.current === productId) return;
     autoRanRef.current = productId;
     try {
       const saved = sessionStorage.getItem(`onestop:load:${productId}`);
       setLoadInfo(saved ? JSON.parse(saved) : null);
     } catch {}
     handleStreamAllStores();
-  }, [product, productId]);
+  }, [product, productId, pinHydrated]);
 
   // Re-check when the delivery pincode changes
   useEffect(() => {
@@ -478,69 +506,68 @@ export default function ProductDecisionPage({ params }: PageProps) {
       })),
   ];
 
-  type UnifiedRow = {
-    key: string;
-    store: string;
-    subtext: string;
-    price: number;
-    delivery: string;
-    trustScore: number | null;
-    inStock: boolean;
-    isBest: boolean;
-    isQuick: boolean;
-    variantNote: string | null;
-    url: string;
+  const isConfirmedVariant = (s: StoreRankingChoice) =>
+    (s.store_bucket === "exact_match" || s.store_bucket === "lesser_known_store") &&
+    !s.is_grey_import &&
+    !s.title_spec_conflict &&
+    !s.price_unconfirmed;
+
+  const exactRows = allStores.filter((s) => isConfirmedVariant(s) && s.in_stock !== false);
+  const closeRows = allStores.filter((s) => !isConfirmedVariant(s) || s.in_stock === false);
+  const exactBaseline = exactRows.reduce(
+    (min, r) => (r.listed_price > 0 && r.listed_price < min ? r.listed_price : min),
+    Infinity
+  );
+
+  const etaRank = (eta: string) => {
+    const low = (eta || "").toLowerCase();
+    const minM = low.match(/(\d+)\s*min/);
+    if (minM) return Number(minM[1]) / 1440;
+    const dayM = low.match(/in\s+(\d+)\s*day/);
+    if (dayM) return Number(dayM[1]);
+    if (low.includes("today")) return 0.5;
+    if (low.includes("tomorrow")) return 1;
+    if (low.includes("out of stock")) return 9999;
+    return 100;
   };
 
-  // Only confirmed exact variants are compared. The same model in another finish is shown beside them with a
-  // label but cannot be best; everything else is listed apart.
-  const isConfirmedVariant = (s: StoreRankingChoice) =>
-    s.store_bucket === "exact_match" || s.store_bucket === "lesser_known_store";
-  const otherVariantStores = allStores.filter((s) => !isConfirmedVariant(s) && !s.variant_note);
+  const sortStores = (list: StoreRankingChoice[]) =>
+    [...list].sort((a, b) => {
+      const aStock = a.in_stock !== false;
+      const bStock = b.in_stock !== false;
+      if (aStock !== bStock) return aStock ? -1 : 1;
+      if (storeSort === "fastest") {
+        const diff = etaRank(a.eta_label || "") - etaRank(b.eta_label || "");
+        if (diff !== 0) return diff;
+      }
+      const ap = a.listed_price > 0 ? a.listed_price : 9e9;
+      const bp = b.listed_price > 0 ? b.listed_price : 9e9;
+      const aPen = (a.variant_diff_badges?.length || 0) + (a.is_grey_import ? 2 : 0);
+      const bPen = (b.variant_diff_badges?.length || 0) + (b.is_grey_import ? 2 : 0);
+      if (aStock && !isConfirmedVariant(a) && !isConfirmedVariant(b) && aPen !== bPen) return aPen - bPen;
+      return ap - bp;
+    });
 
-  const unifiedRows: UnifiedRow[] = [
-    ...allStores
-      .filter((s) => isConfirmedVariant(s) || s.variant_note)
-      .map((s) => {
-        const price = s.best_user_card_net_price ?? s.effective_price ?? s.listed_price;
-        const eta = s.eta_label || (s.in_stock === false ? "Out of stock" : "Delivery not stated");
-        return {
-          key: `store-${s.url || s.retailer}`,
-          store: s.store_name || retailerLabel(s.retailer),
-          subtext: s.seller_name || "Seller not stated",
-          price,
-          delivery: !pinOk ? "Set your pincode" : s.in_stock === false ? "Out of stock" : eta,
-          trustScore: s.peace_of_mind_score ?? null,
-          inStock: s.in_stock !== false,
-          isBest: false,
-          isQuick: false,
-          variantNote: isConfirmedVariant(s) ? null : s.variant_note || null,
-          url: s.url,
-        };
-      }),
-    ...quickCommerceQuotes.map((qc, idx) => ({
-      key: `qc-${qc.platform}-${idx}`,
-      store: qc.app_name,
-      subtext: "Quick delivery app · variant not checked",
-      price: qc.total_payable_inr,
-      delivery: !pinOk ? "Set your pincode" : qc.in_stock ? qc.eta_minutes_label : "Out of stock",
-      trustScore: null,
-      inStock: qc.in_stock,
-      isBest: false,
-      isQuick: true,
-      variantNote: null,
-      url: qc.url,
-    })),
-  ].sort((a, b) => {
-    if (a.inStock !== b.inStock) return a.inStock ? -1 : 1;
-    if (!a.variantNote !== !b.variantNote) return a.variantNote ? 1 : -1;
-    return a.price - b.price;
-  });
+  const sortedExact = sortStores(exactRows);
+  const sortedClose = sortStores(closeRows);
+  const failedProgress = storeProgress.filter(
+    (s) => s.status === "blocked" || s.status === "timeout" || s.status === "no_price"
+  );
+  const cheapest = sortedExact.length > 0 ? sortedExact[0] : null;
+  const verifiedCount = sortedExact.length;
 
-  // Quick-commerce rows have not passed the variant check, so they never win
-  const cheapest = unifiedRows.find((r) => r.inStock && !r.isQuick && !r.variantNote);
-  if (cheapest) cheapest.isBest = true;
-  const verifiedCount = unifiedRows.filter((r) => !r.isQuick && !r.variantNote).length;
+  const specPills: string[] = [];
+  if (product.variant_specs?.ram_gb) specPills.push(`${product.variant_specs.ram_gb}GB RAM`);
+  if (product.variant_specs?.storage_gb) {
+    const sg = Number(product.variant_specs.storage_gb);
+    specPills.push(sg >= 1024 && sg % 1024 === 0 ? `${sg / 1024}TB` : `${sg}GB`);
+  }
+  if (product.variant_specs?.color) specPills.push(String(product.variant_specs.color));
+  if (product.variant_specs?.size) specPills.push(String(product.variant_specs.size));
+  const primaryDelivery =
+    typeof product.variant_specs?.delivery_estimate === "string"
+      ? product.variant_specs.delivery_estimate
+      : null;
 
   // ── Chart Data ──
   const chartPoints = (history?.observations || []).map((pt, idx) => ({
@@ -611,10 +638,22 @@ export default function ProductDecisionPage({ params }: PageProps) {
                 {product.brand} · {retailerLabel(primaryListing.retailer)}
                 {!primaryListing.in_stock && " · Out of stock"}
               </div>
-              <h1 className="text-[22px] sm:text-[28px] font-semibold text-text leading-tight">
+              <h1 className="text-[22px] sm:text-[26px] font-semibold text-text leading-tight">
                 {product.model_name}
               </h1>
-              <div className="flex items-baseline gap-2.5 pt-0.5">
+              {specPills.length > 0 && (
+                <div className="flex flex-wrap gap-1.5 pt-0.5">
+                  {specPills.map((pill) => (
+                    <span
+                      key={pill}
+                      className="inline-flex items-center rounded-[6px] border border-border bg-surface-2 px-2 py-0.5 text-[11px] font-medium text-text"
+                    >
+                      {pill}
+                    </span>
+                  ))}
+                </div>
+              )}
+              <div className="flex flex-wrap items-baseline gap-2.5 pt-0.5">
                 <span className="font-mono text-[20px] font-semibold tabular-nums text-text">
                   {formatINR(todayPrice)}
                 </span>
@@ -623,7 +662,13 @@ export default function ProductDecisionPage({ params }: PageProps) {
                     {formatINR(mrpPrice)}
                   </span>
                 )}
-                <span className="text-[12px] text-muted">price today</span>
+                <span className="text-[12px] text-muted">
+                  {primaryDelivery
+                    ? `${primaryDelivery}${pinOk ? ` · pincode ${pincode}` : ""}`
+                    : pinOk
+                      ? `Delivery date not confirmed for ${pincode}`
+                      : "Set pincode for delivery estimate"}
+                </span>
               </div>
             </div>
           </div>
@@ -644,49 +689,120 @@ export default function ProductDecisionPage({ params }: PageProps) {
         </div>
       </header>
 
-      {/* ── b. Verdict Card (primary visual anchor) ── */}
-      <Card tone="accent" className="p-5 sm:p-6 space-y-3">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+      {/* ── b. Actionable Recommendation Card ── */}
+      <Card tone="accent" className="p-5 sm:p-6 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
           <div className="space-y-2 min-w-0">
-            <Badge tone={verdict.tone}>{verdict.label}</Badge>
-            <p className="text-[15px] text-text leading-relaxed">{verdictReason}</p>
+            <div className="flex flex-wrap items-center gap-2">
+              <Badge tone="accent">OneStop recommendation</Badge>
+              <Badge tone={verdict.tone}>{verdict.label}</Badge>
+            </div>
+            <p className="text-[15px] font-medium text-text leading-relaxed">
+              {product.recommendation?.headline || verdictReason}
+            </p>
+            {product.recommendation?.arithmetic_line && (
+              <div className="text-[12px] font-mono tabular-nums text-muted">
+                {product.recommendation.arithmetic_line}
+              </div>
+            )}
           </div>
 
           <div className="sm:text-right flex-shrink-0 border-t sm:border-t-0 pt-3 sm:pt-0 border-border">
-            <div className="text-[12px] text-muted">Best price</div>
+            <div className="text-[12px] text-muted">Effective price</div>
             <div className="font-mono text-[28px] font-semibold tabular-nums text-accent leading-tight">
-              {formatINR(bestPriceValue)}
+              {formatINR(product.recommendation?.effective_price_inr || bestPriceValue)}
             </div>
-            <div className="text-[12px] text-muted mt-0.5">on {bestStoreName}</div>
+            <div className="text-[12px] text-muted mt-0.5">
+              on {product.recommendation?.best_store || bestStoreName}
+            </div>
           </div>
         </div>
 
-        {selectedIds.length === 0 && (
-          <div className="pt-2 border-t border-border flex flex-wrap items-center justify-between gap-2 text-[13px]">
-            <span className="text-muted">No cards selected — add yours to see card savings.</span>
+        {product.recommendation?.steps && product.recommendation.steps.length > 0 && (
+          <ol className="list-decimal list-inside space-y-1 text-[13px] text-text border-t border-border/70 pt-3">
+            {product.recommendation.steps.map((step, i) => (
+              <li key={i} className="leading-relaxed">{step}</li>
+            ))}
+          </ol>
+        )}
+
+        {product.recommendation?.caveat && (
+          <div className="text-[12px] text-muted">
+            <span className="font-medium text-text">Watch out: </span>
+            {product.recommendation.caveat}
+          </div>
+        )}
+
+        {product.recommendation?.why_not_others && product.recommendation.why_not_others.length > 0 && (
+          <details className="border-t border-border/70 pt-2.5 text-[12px]">
+            <summary className="cursor-pointer font-medium text-text">
+              Why not the others? ({product.recommendation.why_not_others.length})
+            </summary>
+            <ul className="mt-2 space-y-1 text-muted">
+              {product.recommendation.why_not_others.map((w, idx) => (
+                <li key={`${w.store}-${idx}`}>
+                  <strong className="text-text">{w.store}:</strong> {w.reason}
+                </li>
+              ))}
+            </ul>
+          </details>
+        )}
+
+        <div className="pt-2 border-t border-border/70 flex flex-wrap items-center justify-between gap-2 text-[12px]">
+          <div className="flex flex-wrap gap-1.5">
+            {(product.recommendation?.follow_up_prompts || []).map((fp) => (
+              <button
+                key={fp.id}
+                type="button"
+                onClick={() => {
+                  if (fp.id === "exchange") {
+                    document.getElementById("exchange-calculator")?.scrollIntoView({ behavior: "smooth" });
+                  } else if (fp.id === "sale") {
+                    document.getElementById("price-history-card")?.scrollIntoView({ behavior: "smooth" });
+                  } else {
+                    document.getElementById("store-comparison-card")?.scrollIntoView({ behavior: "smooth" });
+                  }
+                }}
+                className="rounded-full border border-border bg-surface px-3 py-1 text-[12px] font-medium text-text hover:bg-surface-2 transition-colors"
+              >
+                {fp.label}
+              </button>
+            ))}
+          </div>
+          {selectedIds.length === 0 && (
             <button
               type="button"
               onClick={openWallet}
-              className="font-medium text-accent hover:underline min-h-[36px]"
+              className="font-medium text-accent hover:underline min-h-[32px]"
             >
-              Choose cards
+              Add my cards
             </button>
-          </div>
-        )}
+          )}
+        </div>
       </Card>
 
       {/* ── c. Store Comparison ── */}
-      <Card className="p-5 sm:p-6 space-y-4">
+      <Card id="store-comparison-card" className="p-5 sm:p-6 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
             <h2 className="text-[20px] font-semibold text-text">Store comparison</h2>
             <p className="text-[13px] text-muted mt-0.5">
-              {`${verifiedCount} verified price${verifiedCount === 1 ? "" : "s"}`}
-              {!pinOk && " · Set your pincode for delivery and quick delivery apps"}
+              {`${verifiedCount} exact in-stock store${verifiedCount === 1 ? "" : "s"}`}
+              {sortedClose.length > 0 ? ` · ${sortedClose.length} close / other` : ""}
+              {pinOk ? ` · pincode ${pincode}` : " · Set your pincode for delivery"}
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <Toggle
+              ariaLabel="Sort stores"
+              value={storeSort}
+              onChange={(v) => setStoreSort(v as "cheapest" | "fastest")}
+              options={[
+                { value: "cheapest", label: "Cheapest" },
+                { value: "fastest", label: "Fastest" },
+              ]}
+            />
             <input
               type="text"
               aria-label="Delivery pincode"
@@ -707,7 +823,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
                 strokeWidth={1.5}
                 className={`w-3.5 h-3.5 ${streamingStores ? "animate-spin" : ""}`}
               />
-              <span>{streamingStores ? "Checking..." : "Re-check stores"}</span>
+              <span>{streamingStores ? "Checking..." : "Re-check"}</span>
             </Button>
           </div>
         </div>
@@ -719,190 +835,205 @@ export default function ProductDecisionPage({ params }: PageProps) {
           storesListed={storesListed}
           stores={storeProgress}
           elapsedMs={elapsedMs}
-          cheapest={cheapest ? { store: cheapest.store, price: cheapest.price } : null}
+          cheapest={cheapest ? { store: cheapest.store_name, price: cheapest.listed_price } : null}
+          onRetry={handleStreamAllStores}
         />
 
-        {unifiedRows.length === 0 && !streamingStores ? (
-          <p className="text-[13px] text-muted py-4">
-            No store listings found. Try Re-check stores.
-          </p>
-        ) : (
-          <>
-            {/* Desktop Table */}
-            <div className="hidden md:block">
-              <TableWrapper>
-                <thead>
-                  <tr>
-                    <Th>Store</Th>
-                    <Th>Price</Th>
-                    <Th>Delivery</Th>
-                    <Th>Trust</Th>
-                    <Th className="text-right">Link</Th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {unifiedRows.map((row) => {
-                    const trust = trustTone(row.trustScore);
-                    return (
-                      <tr
-                        key={row.key}
-                        className={`animate-fade-in-up transition-colors duration-500 ${
-                          row.isBest ? "bg-accent-subtle/40" : "hover:bg-surface-2/40"
-                        }`}
-                      >
-                        <Td>
-                          <div className="flex items-center gap-2">
-                            <span className="font-medium text-text">{row.store}</span>
-                            {row.isBest && <Badge tone="accent">Best</Badge>}
-                            {row.isQuick && <Badge tone="neutral">Quick</Badge>}
-                          </div>
-                          <div className="text-[12px] text-muted">{row.subtext}</div>
-                          {row.variantNote && <div className="text-[12px] text-warn">{row.variantNote}</div>}
-                        </Td>
-                        <Td className="font-mono font-medium tabular-nums text-text">
-                          {formatINR(row.price)}
-                        </Td>
-                        <Td className={row.inStock ? "text-text" : "text-danger"}>
-                          {row.delivery}
-                        </Td>
-                        <Td>
-                          <span
-                            title={row.trustScore === null ? "No seller data" : `Seller trust score: ${row.trustScore}/100`}
-                            className="inline-flex items-center gap-1.5 text-[13px]"
-                          >
-                            <Badge tone={trust.tone}>{trust.label}</Badge>
-                            {row.trustScore !== null && (
-                              <span className="font-mono text-[12px] text-muted tabular-nums">
-                                {row.trustScore}/100
-                              </span>
-                            )}
-                          </span>
-                        </Td>
-                        <Td className="text-right">
-                          {row.url && (
-                            <a
-                              href={row.url}
-                              target="_blank"
-                              rel="noreferrer"
-                              className="inline-flex items-center gap-1 text-[13px] font-medium text-accent hover:underline"
-                            >
-                              <span>Open</span>
-                              <ExternalLink strokeWidth={1.5} className="w-3.5 h-3.5" />
-                            </a>
-                          )}
-                        </Td>
-                      </tr>
-                    );
-                  })}
+        {/* Exact in-stock store rows */}
+        <div className="divide-y divide-border rounded-[10px] border border-border bg-surface overflow-hidden">
+          {sortedExact.map((s, idx) => {
+            const isBest = idx === 0 && s.in_stock !== false;
+            const trust = trustTone(s.peace_of_mind_score ?? null);
+            const showStructuredPanel =
+              (s.is_current_store || s.retailer === primaryListing.retailer) &&
+              product.structured_offers;
+            return (
+              <div
+                key={`exact-${s.url || s.retailer}`}
+                className={`p-4 space-y-2 ${isBest ? "bg-accent-subtle/30" : ""}`}
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-[14px] font-semibold text-text">
+                        {s.store_name || retailerLabel(s.retailer)}
+                      </span>
+                      {isBest && <Badge tone="accent">Best verified</Badge>}
+                      {s.is_current_store && <Badge tone="neutral">This page</Badge>}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 text-[12px] text-muted">
+                      <span>{s.seller_name || "Seller not stated"}</span>
+                      <span>·</span>
+                      <span>
+                        {!pinOk
+                          ? "Set pincode for delivery"
+                          : s.is_current_store && primaryDelivery
+                            ? primaryDelivery
+                            : s.eta_label || `Delivery not confirmed for ${pincode}`}
+                      </span>
+                      <span>·</span>
+                      <span>Trust: {trust.label}{s.peace_of_mind_score !== null ? ` (${s.peace_of_mind_score}/100)` : ""}</span>
+                    </div>
+                  </div>
 
-                </tbody>
-              </TableWrapper>
+                  <div className="flex-shrink-0 text-right">
+                    {s.url ? (
+                      <a
+                        href={s.url}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1.5 rounded-[8px] bg-accent px-3 py-2 font-mono text-[14px] font-semibold tabular-nums text-accent-fg hover:bg-accent-hover whitespace-nowrap"
+                      >
+                        <span>{formatINR(s.listed_price)}</span>
+                        <ExternalLink strokeWidth={1.75} className="w-3.5 h-3.5" />
+                      </a>
+                    ) : (
+                      <span className="font-mono text-[15px] font-semibold tabular-nums text-text">
+                        {formatINR(s.listed_price)}
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                {showStructuredPanel && product.structured_offers && (
+                  <StoreOffersPanel
+                    bundle={product.structured_offers}
+                    storeLabel={s.store_name || retailerLabel(s.retailer)}
+                    defaultOpen={isBest}
+                    onManageCards={openWallet}
+                  />
+                )}
+              </div>
+            );
+          })}
+
+          {streamingStores && sortedExact.length === 0 && (
+            <div className="p-4 space-y-2">
+              <Skeleton className="h-5 w-40" />
+              <Skeleton className="h-4 w-64" />
+            </div>
+          )}
+        </div>
+
+        {/* Plain one-sentence explanation + INLINE close-variant matches */}
+        {sortedClose.length > 0 && (
+          <div className="space-y-2 pt-1">
+            <div className="rounded-[8px] border border-border bg-surface-2/60 px-3.5 py-2.5 text-[13px] text-muted">
+              {closestNotice ||
+                "Searched top Indian stores — couldn't find another in-stock listing for this exact variant. These are the closest matches found:"}
             </div>
 
-            {/* Mobile Stacked Rows (375px safe) */}
-            <div className="md:hidden divide-y divide-border border-t border-border">
-              {unifiedRows.map((row) => {
-                const trust = trustTone(row.trustScore);
+            <div className="divide-y divide-border rounded-[10px] border border-border bg-surface overflow-hidden">
+              {sortedClose.map((s) => {
+                const isOos = s.in_stock === false;
+                const delta =
+                  s.listed_price > 0 && Number.isFinite(exactBaseline)
+                    ? Math.round(s.listed_price - exactBaseline)
+                    : null;
                 return (
                   <div
-                    key={row.key}
-                    className={`py-3.5 space-y-2 animate-fade-in-up transition-colors duration-500 ${row.isBest ? "bg-accent-subtle/30 -mx-5 px-5" : ""}`}
+                    key={`close-${s.url || s.retailer}`}
+                    className={`p-4 space-y-1.5 ${isOos ? "opacity-75 bg-surface-2/30" : ""}`}
                   >
                     <div className="flex items-start justify-between gap-3">
-                      <div className="min-w-0">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="text-[14px] font-medium text-text">{row.store}</span>
-                          {row.isBest && <Badge tone="accent">Best</Badge>}
-                          {row.isQuick && <Badge tone="neutral">Quick</Badge>}
+                      <div className="min-w-0 space-y-1.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-[14px] font-semibold text-text">
+                            {s.store_name || retailerLabel(s.retailer)}
+                          </span>
+                          {isOos && <Badge tone="danger">Out of stock</Badge>}
+                          {s.is_grey_import && <Badge tone="danger">Grey import risk</Badge>}
+                          {s.title_spec_conflict && <Badge tone="warn">Conflicting details</Badge>}
                         </div>
-                        <div className="text-[12px] text-muted truncate">{row.subtext}</div>
-                        {row.variantNote && <div className="text-[12px] text-warn">{row.variantNote}</div>}
-                      </div>
-                      <div className="font-mono text-[15px] font-semibold tabular-nums text-text flex-shrink-0">
-                        {formatINR(row.price)}
-                      </div>
-                    </div>
 
-                    <div className="flex items-center justify-between gap-2 text-[12px]">
-                      <div className="flex items-center gap-2 text-muted">
-                        <span className={row.inStock ? "" : "text-danger"}>{row.delivery}</span>
-                        <span>·</span>
-                        <span>
-                          Trust: {trust.label}{row.trustScore === null ? "" : ` (${row.trustScore}/100)`}
-                        </span>
+                        {(s.variant_diff_badges || []).length > 0 && (
+                          <div className="flex flex-wrap gap-1.5">
+                            {(s.variant_diff_badges || []).slice(0, 4).map((chip) => (
+                              <span
+                                key={chip}
+                                className="inline-flex items-center rounded-[6px] border border-warn/40 bg-warn-subtle px-2 py-0.5 text-[11px] font-medium text-warn"
+                              >
+                                {chip}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+
+                        {s.title && (
+                          <div className="text-[12px] text-muted line-clamp-1">{s.title}</div>
+                        )}
                       </div>
-                      {row.url && (
-                        <a
-                          href={row.url}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="min-h-[44px] px-2 inline-flex items-center gap-1 font-medium text-accent"
-                        >
-                          <span>Open</span>
-                          <ExternalLink strokeWidth={1.5} className="w-3.5 h-3.5" />
-                        </a>
-                      )}
+
+                      <div className="flex-shrink-0 text-right space-y-1">
+                        {s.url ? (
+                          <a
+                            href={s.url}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex items-center gap-1.5 rounded-[8px] border border-border bg-surface-2 px-3 py-1.5 font-mono text-[13px] font-semibold tabular-nums text-text hover:bg-surface whitespace-nowrap"
+                          >
+                            <span>
+                              {s.listed_price > 0 && !s.price_unconfirmed
+                                ? formatINR(s.listed_price)
+                                : "View price"}
+                            </span>
+                            <ExternalLink strokeWidth={1.5} className="w-3.5 h-3.5 text-muted" />
+                          </a>
+                        ) : null}
+                        {delta !== null && delta !== 0 && !s.price_unconfirmed && (
+                          <div className="text-[11px] font-mono tabular-nums text-muted">
+                            {delta > 0 ? `+${formatINR(delta)}` : formatINR(delta)} vs exact
+                          </div>
+                        )}
+                      </div>
                     </div>
                   </div>
                 );
               })}
-
             </div>
-          </>
+          </div>
+        )}
+
+        {/* Couldn't check stores (blocked/timeout/parse error) with retry */}
+        {!streamingStores && failedProgress.length > 0 && (
+          <div className="rounded-[8px] border border-border bg-surface-2/40 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-[12px] text-muted">
+            <span>
+              <strong className="text-text">Couldn&apos;t check:</strong>{" "}
+              {failedProgress.map((f) => f.label).join(", ")} (anti-bot block or timeout).
+            </span>
+            <button
+              type="button"
+              onClick={handleStreamAllStores}
+              className="font-medium text-accent hover:underline"
+            >
+              Retry
+            </button>
+          </div>
         )}
 
         {confirmLinks.length > 0 && (
-          <ul className="mt-3 space-y-1 text-[13px] text-muted">
+          <ul className="mt-2 space-y-1 text-[13px] text-muted">
             {confirmLinks.map((c) => (
               <li key={c.url} className="flex justify-between gap-3">
                 <span className="truncate">{c.store_name} · {c.title}</span>
-                <a href={c.url} target="_blank" rel="noopener noreferrer" className="text-accent">
+                <a href={c.url} target="_blank" rel="noopener noreferrer" className="text-accent whitespace-nowrap">
                   Open to confirm
                 </a>
               </li>
             ))}
           </ul>
         )}
-        {otherVariantStores.length > 0 && (
-          <details className="border-t border-border pt-3">
-            <summary className="cursor-pointer text-[13px] font-medium text-muted">
-              {`${otherVariantStores.length} listing${otherVariantStores.length === 1 ? "" : "s"} not compared: different variant or variant not confirmed`}
-            </summary>
-            <ul className="mt-2 divide-y divide-border">
-              {otherVariantStores.map((s) => (
-                <li key={`other-${s.url || s.retailer}`} className="py-2.5 flex items-start justify-between gap-3">
-                  <div className="min-w-0 space-y-1">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="text-[13px] font-medium text-text">{s.store_name || retailerLabel(s.retailer)}</span>
-                      <Badge tone="neutral">
-                        {s.store_bucket === "variant_mismatch" ? "Different variant" : "Needs review"}
-                      </Badge>
-                    </div>
-                    {(s.variant_diff_badges || []).length > 0 && (
-                      <div className="text-[12px] text-muted">{(s.variant_diff_badges || []).slice(0, 3).join(" · ")}</div>
-                    )}
-                  </div>
-                  <div className="flex items-center gap-2 flex-shrink-0">
-                    <span className="font-mono text-[13px] tabular-nums text-muted">{formatINR(s.listed_price)}</span>
-                    {s.url && (
-                      <a href={s.url} target="_blank" rel="noreferrer" className="min-h-[44px] px-2 inline-flex items-center text-accent" aria-label={`Open ${s.store_name}`}>
-                        <ExternalLink strokeWidth={1.5} className="w-3.5 h-3.5" />
-                      </a>
-                    )}
-                  </div>
-                </li>
-              ))}
-            </ul>
-          </details>
-        )}
       </Card>
 
       {/* ── d. Price History Chart ── */}
-      <Card className="p-5 sm:p-6 space-y-4">
+      <Card id="price-history-card" className="p-5 sm:p-6 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
             <h2 className="text-[20px] font-semibold text-text">Price history</h2>
-            <div className="flex flex-wrap items-center gap-4 text-[13px] text-muted mt-0.5">
+            <p className="text-[13px] text-muted mt-0.5">
+              {product.recommendation?.price_history_note || "Tracked from store checks over time"}
+            </p>
+            <div className="flex flex-wrap items-center gap-4 text-[13px] text-muted mt-1">
               {minPoint && (
                 <span>
                   Low:{" "}
@@ -919,7 +1050,6 @@ export default function ProductDecisionPage({ params }: PageProps) {
                   </strong>
                 </span>
               )}
-              {!minPoint && <span>Tracked from store checks over time</span>}
             </div>
           </div>
 
@@ -1124,10 +1254,11 @@ export default function ProductDecisionPage({ params }: PageProps) {
           )}
         </Accordion>
 
-        <Accordion
-          title="Exchange value"
-          summary="Compare store trade-in against external buyback quotes"
-        >
+        <div id="exchange-calculator">
+          <Accordion
+            title="Exchange value"
+            summary="Compare store trade-in against external buyback quotes"
+          >
           <div className="space-y-4">
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div>
@@ -1189,7 +1320,8 @@ export default function ProductDecisionPage({ params }: PageProps) {
               </div>
             )}
           </div>
-        </Accordion>
+          </Accordion>
+        </div>
 
         <Accordion title="Warranty" summary={warrantySummary}>
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-[13px]">

@@ -261,13 +261,48 @@
     const box = shadow?.getElementById("osSavings");
     if (!box) return;
     requestSavings();
-    const pageOffers = (currentPayload?.raw_live_offers || []).filter((o) => o.offer_type !== "fee").slice(0, 5);
+    const so = currentAnalysis?.structured_offers || null;
+    const rec = currentAnalysis?.recommendation || null;
+    const maxSave = Number(so?.best_stack?.max_justified_saving_inr || 0);
     const open = shadow.getElementById("osWallet")?.open ? "open" : "";
+
+    const renderGroup = (title, items) => {
+      if (!items || !items.length) return "";
+      return `
+        <div style="margin-top:8px;">
+          <div style="font-size:11px;font-weight:600;color:var(--muted);margin-bottom:4px;">${esc(title)}</div>
+          <div style="display:flex;gap:6px;overflow-x:auto;padding-bottom:4px;">
+            ${items.slice(0, 6).map((o) => `
+              <div style="flex:0 0 170px;border:1px solid ${o.matches_user_card ? "var(--accent)" : "var(--border)"};background:${o.matches_user_card ? "var(--accent-subtle)" : "var(--surface)"};border-radius:8px;padding:7px 8px;">
+                <div style="font-family:'Geist Mono',monospace;font-size:12px;font-weight:600;color:var(--accent);">${esc(o.display_headline)}</div>
+                <div style="font-size:11px;font-weight:500;color:var(--text);margin-top:2px;">${esc(o.instrument)}</div>
+                <div style="font-size:10px;color:var(--muted);margin-top:2px;">${esc(o.eligible ? (o.display_subtitle || o.payment_mode) : (o.ineligible_reason || "Not eligible"))}</div>
+              </div>
+            `).join("")}
+          </div>
+        </div>`;
+    };
+
+    const structuredHtml = so
+      ? `
+        <div style="font-size:12px;font-weight:600;color:var(--accent);margin-bottom:2px;">
+          ${maxSave > 0 ? `Save up to ${fmt(maxSave)} extra with offers` : "Offers on this store"}
+        </div>
+        ${so.best_stack?.arithmetic_explanation ? `<div style="font-family:'Geist Mono',monospace;font-size:11px;color:var(--text);margin-bottom:2px;">${esc(so.best_stack.arithmetic_explanation)}</div>` : ""}
+        ${so.freshness_label ? `<div style="font-size:10px;color:var(--muted);">${esc(so.freshness_label)}</div>` : ""}
+        ${renderGroup("Offers for my cards", so.offers_for_my_cards)}
+        ${renderGroup("Gift Card Offers", so.gift_card_offers)}
+        ${renderGroup("Bank Offers (Credit)", so.bank_credit_offers)}
+        ${renderGroup("Bank Offers (Debit)", so.bank_debit_offers)}
+        ${renderGroup("EMI Offers", so.emi_offers)}
+        ${so.best_stack?.mutual_exclusion_note ? `<div style="margin-top:6px;font-size:10px;color:var(--muted);">${esc(so.best_stack.mutual_exclusion_note)}</div>` : ""}
+        ${rec?.caveat ? `<div style="margin-top:4px;font-size:10px;color:var(--muted);">Watch out: ${esc(rec.caveat)}</div>` : ""}
+      `
+      : savingsBody();
+
     box.innerHTML = `
-      <div style="font-size:13px;font-weight:600;margin-bottom:4px;">Savings</div>
-      ${savingsBody()}
-      ${pageOffers.length ? `<div style="margin-top:8px;color:var(--muted);">Offers on this page (not counted):
-        ${pageOffers.map((o) => `<div>• ${esc(String(o.raw_text || o.title || "").slice(0, 140))}</div>`).join("")}</div>` : ""}
+      <div style="font-size:13px;font-weight:600;margin-bottom:4px;">Offers &amp; Savings</div>
+      ${structuredHtml}
       <details id="osWallet" ${open} style="margin-top:8px;">
         <summary>My wallet (${wallet.instruments.length})</summary>
         ${wallet.instruments.map((i, n) => `<div>${esc(i.bank)} ${esc(i.product)} (${esc(i.type.replace("_", " "))})
@@ -550,10 +585,12 @@
 
       .os-table-wrap { width: 100%; overflow-x: auto; margin-top: 10px; }
       .os-table { width: 100%; border-collapse: collapse; font-size: 12px; }
-      .os-table th, .os-table td { text-align: left; padding: 7px 6px; border-bottom: 1px solid var(--border); }
-      .os-table th { color: var(--muted); font-weight: 500; font-size: 11px; }
+      .os-table th, .os-table td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--border); vertical-align: top; }
+      .os-table th { color: var(--muted); font-weight: 500; font-size: 11px; white-space: nowrap; }
       .os-table tr.os-win { background: var(--accent-subtle); }
-      .os-mono { font-family: "Geist Mono", ui-monospace, monospace; font-variant-numeric: tabular-nums; font-weight: 500; }
+      .os-mono { font-family: "Geist Mono", ui-monospace, monospace; font-variant-numeric: tabular-nums; font-weight: 600; white-space: nowrap; }
+      .os-nowrap { white-space: nowrap; }
+      .os-chip { display: inline-block; font-size: 10px; padding: 1px 6px; border-radius: 5px; border: 1px solid var(--warn); background: var(--warn-subtle); color: var(--warn); margin-top: 3px; margin-right: 3px; }
 
       .os-link { color: var(--accent); text-decoration: none; font-weight: 500; }
       .os-link:hover { text-decoration: underline; }
@@ -673,18 +710,21 @@
     const a = data.analysis;
     const cvp = a.cash_vs_points || null;
     const bw = a.buy_wait || null;
+    const rec = a.recommendation || null;
 
     const priceToday = cvp ? cvp.checkout_payable_inr : a.listed_price;
     const bestPrice =
+      rec?.effective_price_inr ||
       a.llm_summary?.final_net_price ||
       cvp?.best_user_card_net_price_cash ||
       priceToday;
-    const bestStore = a.llm_summary?.best_store ? retailerLabel(a.llm_summary.best_store) : retailerLabel(currentPayload?.retailer);
+    const bestStore = rec?.best_store || (a.llm_summary?.best_store ? retailerLabel(a.llm_summary.best_store) : retailerLabel(currentPayload?.retailer));
 
     pill.querySelector(".os-pill-text").textContent = `OneStop · ${fmt(bestPrice)}`;
 
     const vm = verdictMeta(bw?.verdict || "FAIR_PRICE");
     const reasonText =
+      rec?.headline ||
       (bw?.reasoning || a.llm_summary?.why_this_wins || "Current price is within the usual range.").split(/(?<=[.!?])\s+/)[0];
 
     let bodyHtml = `
@@ -710,20 +750,22 @@
       </div>
     `;
 
-    // ── Compare Across Stores ──
-    const ranked = (a.ranked_store_choices || []).filter((s) => s.store_bucket !== "variant_mismatch");
+    // ── Compare Across Stores (exact first, then close variants inline with chips, OOS at bottom) ──
+    const ranked = a.ranked_store_choices || [];
     const qcList = a.quick_commerce_quotes || [];
 
     const combinedRows = [
       ...ranked.map((st) => ({
         store: st.store_name || retailerLabel(st.retailer),
-        price: st.best_user_card_net_price || st.effective_price || st.listed_price,
+        price: st.listed_price > 0 && !st.price_unconfirmed ? (st.best_user_card_net_price || st.effective_price || st.listed_price) : null,
         eta: st.in_stock === false ? "Out of stock" : st.eta_label || "Delivery not stated",
         inStock: st.in_stock !== false,
         url: st.url,
         isCurrent: !!st.is_current_store,
         isBest: !!st.is_overall_winner && st.in_stock !== false,
-        confirmed: st.store_bucket === "exact_match" || st.store_bucket === "lesser_known_store",
+        confirmed: (st.store_bucket === "exact_match" || st.store_bucket === "lesser_known_store") && !st.is_grey_import && !st.price_unconfirmed,
+        chips: st.variant_diff_badges || [],
+        isGrey: !!st.is_grey_import,
       })),
       ...qcList.map((qc) => ({
         store: `${qc.app_name} (quick)`,
@@ -734,10 +776,12 @@
         isCurrent: false,
         isBest: false,
         confirmed: false,
+        chips: [],
+        isGrey: false,
       })),
     ].sort((x, y) => {
-      if (x.confirmed !== y.confirmed) return x.confirmed ? -1 : 1;
       if (x.inStock !== y.inStock) return x.inStock ? -1 : 1;
+      if (x.confirmed !== y.confirmed) return x.confirmed ? -1 : 1;
       return (x.price || 9999999) - (y.price || 9999999);
     });
 
@@ -765,20 +809,19 @@
               <tr><th>Store</th><th>Delivery</th><th>Price</th><th></th></tr>
             </thead>
             <tbody>
-              ${combinedRows.slice(0, 6).map((row, idx) => `
-                <tr class="${idx === 0 && row.inStock && row.confirmed ? "os-win" : ""}">
-                  <td>
-                    <span style="font-weight:500;">${esc(row.store)}</span>
-                    ${row.isCurrent ? `<span class="os-badge" style="margin-left:4px;">Here</span>` : ""}
-                    ${row.confirmed ? "" : `<span class="os-badge" style="margin-left:4px;">Not confirmed</span>`}
+              ${combinedRows.slice(0, 8).map((row, idx) => `
+                <tr class="${idx === 0 && row.inStock && row.confirmed ? "os-win" : ""}" style="${row.inStock ? "" : "opacity:0.75;"}">
+                  <td style="min-width:120px;">
+                    <div style="font-weight:600;">${esc(row.store)}${row.isCurrent ? ` <span class="os-badge">Here</span>` : ""}${row.inStock ? "" : ` <span class="os-badge os-badge-danger">Out of stock</span>`}${row.isGrey ? ` <span class="os-badge os-badge-danger">Grey import</span>` : ""}</div>
+                    ${row.chips.length ? `<div>${row.chips.slice(0, 2).map((c) => `<span class="os-chip">${esc(c)}</span>`).join("")}</div>` : (!row.confirmed ? `<div style="font-size:10px;color:var(--muted);margin-top:2px;">Not confirmed</div>` : "")}
                   </td>
-                  <td style="color:${row.inStock ? "var(--muted)" : "var(--danger)"};"><span data-eta="${esc(row.eta)}">${esc(userPincode ? row.eta : "Set your pincode")}</span></td>
-                  <td class="os-mono">${fmt(row.price)}</td>
-                  <td style="text-align:right;">${
+                  <td style="font-size:11px;color:${row.inStock ? "var(--muted)" : "var(--danger)"};"><span data-eta="${esc(row.eta)}">${esc(userPincode ? row.eta : "Set pincode")}</span></td>
+                  <td class="os-mono">${row.price != null ? fmt(row.price) : "—"}</td>
+                  <td class="os-nowrap" style="text-align:right;">${
                     row.isCurrent
                       ? "—"
                       : safeHref(row.url)
-                      ? `<a href="${safeHref(row.url)}" target="_blank" rel="noopener noreferrer" class="os-link">Open</a>`
+                      ? `<a href="${safeHref(row.url)}" target="_blank" rel="noopener noreferrer" class="os-link os-nowrap">${row.price != null ? "Open" : "View"}</a>`
                       : "—"
                   }</td>
                 </tr>

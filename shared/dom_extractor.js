@@ -543,6 +543,15 @@
     var normalizedWhole = String(rawText).replace(/\s+/g, " ").trim();
     normalizedWhole = normalizedWhole.replace(/\s*(?:see\s+details|view\s+plans|t&c|terms\s+&\s+conditions|apply|\d+\s+offers?\s*[>›]?)\s*$/gi, "").trim();
 
+    // Strip duplicated half-strings (Amazon DOM often concatenates truncated + full offer text)
+    for (var splitLen = Math.min(Math.floor(normalizedWhole.length / 2), 140); splitLen >= 22; splitLen--) {
+      var pref = normalizedWhole.slice(0, splitLen).trim();
+      if (pref.length >= 22 && normalizedWhole.indexOf(pref, splitLen - 2) !== -1) {
+        normalizedWhole = pref;
+        break;
+      }
+    }
+
     // If the whole tile is already a compact single offer (e.g. "₹891 off\nHDFC\nCredit Card"),
     // keep it intact as ONE joined string instead of splitting on \n+ and destroying both halves!
     if (
@@ -899,6 +908,15 @@
       if (storM) specs.storage_gb = parseInt(storM[1], 10) * (/tb/i.test(storM[0]) ? 1024 : 1);
     });
 
+    var delivEl = qs("#mir-layout-DELIVERY_BLOCK-slot-PRIMARY_DELIVERY_MESSAGE_LARGE span[data-csa-c-delivery-time]") ||
+      qs("#mir-layout-DELIVERY_BLOCK-slot-PRIMARY_DELIVERY_MESSAGE_LARGE .a-text-bold") ||
+      qs("#mir-layout-DELIVERY_BLOCK .a-text-bold") ||
+      qs("#deliveryBlockMessage .a-text-bold");
+    var deliveryEstimate = delivEl
+      ? ((delivEl.getAttribute && delivEl.getAttribute("data-csa-c-delivery-time")) || delivEl.textContent || "").replace(/\s+/g, " ").trim()
+      : null;
+    if (deliveryEstimate && deliveryEstimate.length > 60) deliveryEstimate = deliveryEstimate.slice(0, 60);
+
     return {
       title: title,
       sku: sku,
@@ -906,6 +924,7 @@
       listed_price: listedPrice,
       mrp: mrp,
       in_stock: inStock,
+      delivery_estimate: deliveryEstimate || null,
       seller_name: sellerName,
       seller_rating: null,
       sellers: sellers,
@@ -1015,6 +1034,9 @@
       if (t.length > 20) reviews.push(t.substring(0, 400));
     });
 
+    var fkDeliv = txt("div._3XINqE, div.Y8v7Fl, span.Y8v7Fl") || null;
+    if (fkDeliv && fkDeliv.length > 60) fkDeliv = fkDeliv.slice(0, 60);
+
     return {
       title: title,
       sku: sku,
@@ -1023,6 +1045,7 @@
       mrp: mrp,
       retailer_advertised_lowest_price: advertisedLowestPrice,
       in_stock: inStock,
+      delivery_estimate: fkDeliv,
       seller_name: sellerName,
       seller_rating: sellerRating,
       sellers: sellers,

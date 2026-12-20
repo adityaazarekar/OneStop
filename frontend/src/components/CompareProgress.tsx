@@ -23,6 +23,9 @@ export interface StoreProgress {
   domain: string;
   label: string;
   status: StoreStatus;
+  terminal_status?: string;
+  reason?: string;
+  retryable?: boolean;
   price?: number | null;
   quick?: boolean;
 }
@@ -37,22 +40,23 @@ interface Props {
   stores: StoreProgress[];
   elapsedMs: number;
   cheapest: { store: string; price: number } | null;
+  onRetry?: () => void;
 }
 
 const STATUS_TEXT: Record<StoreStatus, string> = {
   queued: "queued",
   checking: "checking price",
-  found: "found",
+  found: "exact match",
   out_of_stock: "out of stock",
-  not_same_model: "different product",
-  different_variant: "different variant",
-  unconfirmed: "variant not confirmed",
+  not_same_model: "not listed / different product",
+  different_variant: "close variant",
+  unconfirmed: "needs check",
   not_a_store: "price-comparison site, skipped",
-  no_price: "no price on page",
+  no_price: "couldn't check",
   not_available: "not sold there",
-  blocked: "blocked the request",
+  blocked: "couldn't check (blocked)",
   open_to_confirm: "open to confirm",
-  timeout: "too slow",
+  timeout: "couldn't check (timeout)",
 };
 
 const seconds = (ms: number) => `${(ms / 1000).toFixed(1)}s`;
@@ -117,6 +121,7 @@ export function CompareProgress({
   stores,
   elapsedMs,
   cheapest,
+  onRetry,
 }: Props) {
   const [open, setOpen] = useState(true);
   const running = phase === "running";
@@ -137,6 +142,8 @@ export function CompareProgress({
   const checking = stores.filter((s) => s.status === "checking");
   const settled = stores.filter((s) => s.status !== "queued" && s.status !== "checking");
   const priced = stores.filter((s) => s.status === "found");
+  const closeCount = stores.filter((s) => s.status === "different_variant" || s.status === "unconfirmed" || s.status === "out_of_stock").length;
+  const failedCount = stores.filter((s) => s.status === "blocked" || s.status === "timeout" || s.status === "no_price").length;
   const percent = stores.length ? Math.round((settled.length / stores.length) * 100) : 0;
 
   const headline =
@@ -153,9 +160,11 @@ export function CompareProgress({
             : "Searching for stores that sell this…"
         : priced.length
           ? `Checked ${stores.length} stores in ${seconds(elapsedMs)}${
-              cheapest ? ` · cheapest: ${cheapest.store} ${formatINR(cheapest.price)}` : ""
+              cheapest ? ` · cheapest exact: ${cheapest.store} ${formatINR(cheapest.price)}` : ""
             }`
-          : `Checked ${stores.length} stores in ${seconds(elapsedMs)} · no other prices found`;
+          : closeCount > 0
+            ? `Checked ${stores.length} stores in ${seconds(elapsedMs)} · ${closeCount} close/OOS match${closeCount === 1 ? "" : "es"}${failedCount ? ` · ${failedCount} couldn't check` : ""}`
+            : `Checked ${stores.length} stores in ${seconds(elapsedMs)} · ${failedCount ? `${failedCount} couldn't check` : "no other listings found"}`;
 
   return (
     <div className="rounded-[12px] border border-border bg-surface overflow-hidden animate-fade-in-up">
@@ -217,6 +226,18 @@ export function CompareProgress({
                   <StoreChip key={`${s.quick ? "qc" : "web"}-${s.domain}`} store={s} />
                 ))}
               </ul>
+            )}
+            {!running && failedCount > 0 && onRetry && (
+              <div className="pt-1 flex items-center gap-2 text-[12px] text-muted">
+                <span>{failedCount} store{failedCount === 1 ? "" : "s"} couldn&apos;t be checked due to timeouts or anti-bot blocks.</span>
+                <button
+                  type="button"
+                  onClick={onRetry}
+                  className="font-medium text-accent hover:underline"
+                >
+                  Retry
+                </button>
+              </div>
             )}
           </div>
         </div>

@@ -28,6 +28,23 @@ export async function startCompareAllStores(
   return res.json();
 }
 
+export async function previewStoreOffers(params: {
+  store: string;
+  listed_price: number;
+  raw_offer_texts?: string[];
+  raw_coupons?: string[];
+  source_url?: string;
+  user_cards?: string[];
+}) {
+  const res = await fetch(`${API_BASE}/store-offers`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(params),
+  });
+  if (!res.ok) throw new Error("Failed to compute store offers");
+  return res.json();
+}
+
 export async function fetchCards(): Promise<CreditCard[]> {
   try {
     const res = await fetch(`${API_BASE}/cards`, { cache: "no-store" });
