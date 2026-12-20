@@ -13,13 +13,18 @@ def _no_live_robots_lookup(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _no_live_store_search(monkeypatch):
-    """discover_stores also searches stores' own catalogs; tests that need it call store_search directly."""
+    """discover_stores also searches stores' own catalogs; tests that need it call store_search/store_adapters directly."""
+    from app.discovery.store_adapters import build_query_bundle
     from app.services import shopping_discovery
 
     async def nothing(query, pincode):
         return []
 
+    async def nothing_adapters(payload, *, pincode=None, exclude_domain=""):
+        return build_query_bundle(payload), [], {}
+
     monkeypatch.setattr(shopping_discovery, "search_stores", nothing)
+    monkeypatch.setattr(shopping_discovery, "run_direct_store_adapters", nothing_adapters)
 
 
 @pytest.fixture(autouse=True)

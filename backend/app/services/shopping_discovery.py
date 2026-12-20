@@ -26,10 +26,24 @@ import redis.asyncio as aioredis
 
 from app.config import settings
 from app.discovery.domain_reputation import learned_status, refresh_snapshot
+from app.discovery.store_adapters import (
+    AdapterOutcome,
+    QueryBundle,
+    REGIONAL_AND_CATEGORY_STORES,
+    build_query_bundle,
+    run_direct_store_adapters,
+)
 from app.discovery.store_search import search_stores
 from app.matching.live_gate import gate_live_candidate, title_variant_alignment
 from app.matching.shadow import log_shadow_decision
-from app.schemas.extraction import ClientPayload, CompetitorQuote, ConfirmLink, DiscoverStoresResponse
+from app.schemas.extraction import (
+    ClientPayload,
+    CompetitorQuote,
+    ConfirmLink,
+    DiscoverStoresResponse,
+    StoreCheckStatus,
+    StoreTerminalStatus,
+)
 from app.services.product_identity import (
     _extract_core_alphanumeric_model_codes,
     _generations,
@@ -87,6 +101,7 @@ BLOCKED_URL_PATH_FRAGMENTS = (
     "/search", "/s?", "/category/", "/blog/", "/news/", "/review", "/reviews",
     "/compare", "/cart", "/login", "/price-history", "/coupon", "/deal",
     "/forum", "/topic/", "/article/", "/spec", "/specifications",
+    "/unboxed/", "/editorial/", "/stories/", "/tag/", "/tags/",
 )
 
 
@@ -323,15 +338,31 @@ async def _query_searxng(
         return []
 
 
-async def _query_serper_organic(payload: ClientPayload, query: str) -> list[dict[str, Any]]:
-    """Google organic results via Serper: these link straight to store product pages.
-
-    Serper /shopping links to google.com and SearXNG's engines get suspended, so neither finds stores.
-    One query keeps the page title (with its variant), the other the core model. Capped per product."""
+async def _query_serper_organic(
+    payload: ClientPayload, query: str, qb: QueryBundle | None = None
+) -> list[dict[str, Any]]:
+    """Google organic results via Serper using concise multi-query bundles (never raw 20-word marketing titles)."""
     if not settings.serper_api_key:
         return []
-    title = re.sub(r"[()|,]", " ", payload.title or "")
-    queries = list(dict.fromkeys(q for q in (" ".join(title.split()[:14]), f"{query} price") if q.strip()))
+    bundle = qb or build_query_bundle(payload)
+    cat = bundle.category or "general"
+    regional_sites = (
+        "site:myntra.com OR site:ajio.com OR site:nykaa.com"
+        if cat in ("fashion", "beauty")
+        else "site:digihaat.in OR site:paiinternational.in OR site:sangeetha.com"
+    )
+    candidate_queries: list[str] = [
+        f"{bundle.full_variant} buy online India",
+        f"{bundle.core_model} {regional_sites}",
+    ]
+    if bundle.identifiers:
+        candidate_queries.append(f"{bundle.identifiers[0]} buy India")
+    elif bundle.model_and_spec != bundle.full_variant:
+        candidate_queries.append(f"{bundle.model_and_spec} price India")
+    else:
+        candidate_queries.append(f"{query} buy online India price")
+
+    queries = list(dict.fromkeys(q.strip() for q in candidate_queries if q.strip()))
     queries = queries[: max(0, settings.max_serper_credits_per_product)]
     out: list[dict[str, Any]] = []
 
@@ -340,14 +371,25 @@ async def _query_serper_organic(payload: ClientPayload, query: str) -> list[dict
             resp = await client.post(
                 "https://google.serper.dev/search",
                 headers={"X-API-KEY": settings.serper_api_key, "Content-Type": "application/json"},
-                json={"q": q, "gl": "in", "hl": "en"},  # no retry: a failed query just finds fewer stores
+                json={"q": q, "gl": "in", "hl": "en", "num": 15},
             )
             if resp.status_code != 200:
                 logger.warning("Serper search returned %s", resp.status_code)
                 return
             for item in resp.json().get("organic") or []:
-                out.append({"url": item.get("link", ""), "title": item.get("title", ""),
-                            "snippet": item.get("snippet", ""), "source": "serper"})
+                snippet = item.get("snippet", "") or ""
+                rich_price = parse_price_decimal(item.get("price")) or parse_price_decimal(
+                    (re.search(r"(?:₹|Rs\.?|INR)\s*([0-9][0-9,]{2,7})", snippet) or [None, None])[1]
+                )
+                out.append(
+                    {
+                        "url": item.get("link", ""),
+                        "title": item.get("title", ""),
+                        "snippet": snippet,
+                        "price_hint": rich_price,
+                        "source": "serper",
+                    }
+                )
         except Exception as exc:
             logger.warning("Serper search failed: %s", exc)
 
@@ -487,10 +529,14 @@ def select_diverse_candidates(
 
 
 STORE_LABELS = {
-    "amazon.in": "Amazon", "flipkart.com": "Flipkart", "croma.com": "Croma",
+    "amazon.in": "Amazon India", "flipkart.com": "Flipkart", "croma.com": "Croma",
     "reliancedigital.in": "Reliance Digital", "vijaysales.com": "Vijay Sales", "tatacliq.com": "Tata CLiQ",
-    "jiomart.com": "JioMart", "myntra.com": "Myntra", "indiamart.com": "IndiaMART", "meesho.com": "Meesho",
-    "snapdeal.com": "Snapdeal", "ajio.com": "Ajio", "nykaa.com": "Nykaa",
+    "tataneu.com": "Tata Neu", "jiomart.com": "JioMart", "myntra.com": "Myntra", "indiamart.com": "IndiaMART",
+    "meesho.com": "Meesho", "snapdeal.com": "Snapdeal", "ajio.com": "Ajio", "nykaa.com": "Nykaa",
+    "oneplus.in": "OnePlus India", "poorvika.com": "Poorvika", "sangeetha.com": "Sangeetha Mobiles",
+    "sangeethamobiles.com": "Sangeetha Mobiles", "digihaat.in": "Digihaat",
+    "paiinternational.in": "Pai International", "swiftronicsinc.com": "Swiftronics",
+    "bigbasket.com": "BigBasket",
 }
 
 
@@ -558,8 +604,9 @@ async def discover_stores(
                 pass
 
     # Pincode is in the key: store-search prices depend on where the order is delivered
+    qb = build_query_bundle(payload)
     key_src = "|".join((query.lower(), payload.retailer, payload.title.lower(), payload.pincode or ""))
-    cache_key = f"discover:v10:{hashlib.sha256(key_src.encode()).hexdigest()}"
+    cache_key = f"discover:v12:{hashlib.sha256(key_src.encode()).hexdigest()}"
     r = redis_client or await _get_redis()
     if r is not None:
         try:
@@ -568,10 +615,26 @@ async def discover_stores(
                 cached = DiscoverStoresResponse.model_validate_json(cached_raw)
                 cached.cached = True
                 stores = [{"domain": extract_root_domain(q.url), "label": store_label(q.url)} for q in cached.quotes]
+                for st in cached.store_statuses:
+                    if st.domain and all(s["domain"] != st.domain for s in stores):
+                        stores.append({"domain": st.domain, "label": st.store_name})
                 await _emit("stores_found", {"stores": stores, "cached": True})
-                for q, s in zip(cached.quotes, stores):
+                for q in cached.quotes:
                     await _emit_quote(q)
-                    await _emit("store_done", {**s, "status": "found", "price": q.listed_price})
+                status_by_dom = {st.domain: st for st in cached.store_statuses}
+                for s in stores:
+                    st_obj = status_by_dom.get(s["domain"])
+                    await _emit(
+                        "store_done",
+                        {
+                            **s,
+                            "status": _ui_progress_status(st_obj.status if st_obj else "FOUND_EXACT"),
+                            "terminal_status": st_obj.status if st_obj else "FOUND_EXACT",
+                            "reason": st_obj.reason if st_obj else "",
+                            "retryable": st_obj.retryable if st_obj else False,
+                            "price": st_obj.listed_price if st_obj else None,
+                        },
+                    )
                 for link in cached.confirm_links:
                     await _emit("confirm_link", link.model_dump())
                 return cached
@@ -579,17 +642,18 @@ async def discover_stores(
             pass
 
     await refresh_snapshot()  # learned allow/deny list, at most every few minutes
-    await _emit("searching", {"message": f"Searching the web for {query}"})
+    await _emit("searching", {"message": f"Searching stores for {qb.full_variant or query}"})
     current_domain = extract_domain(payload.url)
     clean_brand = extract_clean_brand(payload.brand, payload.title, domain=payload.url)
     target_codes = extract_model_codes(payload.title)
-    searx_hits, serper_hits, store_hits = await asyncio.gather(
+    searx_hits, serper_hits, legacy_store_hits, (_, adapter_hits, adapter_outcomes) = await asyncio.gather(
         _query_searxng(query, max_results=20, brand=clean_brand, model_codes=target_codes),
-        _query_serper_organic(payload, query),
+        _query_serper_organic(payload, query, qb=qb),
         search_stores(query, payload.pincode),
+        run_direct_store_adapters(payload, pincode=payload.pincode, exclude_domain=current_domain),
     )
 
-    combined = store_hits + serper_hits + searx_hits
+    combined = adapter_hits + legacy_store_hits + serper_hits + searx_hits
     ranked_candidates = select_diverse_candidates(
         combined,
         current_domain,
@@ -602,40 +666,146 @@ async def discover_stores(
 
     quotes: list[CompetitorQuote] = []
     confirm_links: list[ConfirmLink] = []
+    status_by_domain: dict[str, StoreCheckStatus] = {
+        dom: out.to_check_status() for dom, out in adapter_outcomes.items()
+    }
     rejected_count = 0
     errors: list[str] = []
     stores = [
         {"domain": extract_root_domain(c["url"]), "label": store_label(c["url"])} for c in ranked_candidates
     ]
-    await _emit("stores_found", {"stores": stores})
+    # Include direct adapters that finished without candidates (e.g. BLOCKED / NOT_LISTED) in the progress roster
+    cand_domains = {s["domain"] for s in stores}
+    extra_progress_stores = [
+        {"domain": dom, "label": st.store_name}
+        for dom, st in status_by_domain.items()
+        if dom and dom not in cand_domains
+    ]
+    await _emit("stores_found", {"stores": stores + extra_progress_stores})
+    for dom, st in list(status_by_domain.items()):
+        if dom and dom not in cand_domains:
+            if st.status == "BLOCKED":
+                errors.append(f"{dom}: {st.reason}")
+            await _emit(
+                "store_done",
+                {
+                    "domain": dom,
+                    "label": st.store_name,
+                    "status": _ui_progress_status(st.status),
+                    "terminal_status": st.status,
+                    "reason": st.reason,
+                    "retryable": st.retryable,
+                    "search_url": st.search_url,
+                    "price": None,
+                },
+            )
+
+    def _record_domain_status(
+        domain: str,
+        label: str,
+        status: StoreTerminalStatus,
+        reason: str,
+        *,
+        url: str | None = None,
+        price: float | None = None,
+        retryable: bool = False,
+    ) -> None:
+        prev = status_by_domain.get(domain)
+        status_by_domain[domain] = StoreCheckStatus(
+            store_id=prev.store_id if prev else detect_retailer_key(url or f"https://{domain}"),
+            store_name=prev.store_name if prev else label,
+            domain=domain,
+            status=status,
+            reason=reason,
+            retryable=retryable,
+            search_url=prev.search_url if prev else url,
+            best_url=url or (prev.best_url if prev else None),
+            listed_price=price,
+            ms=prev.ms if prev else 0,
+        )
 
     async def _evaluate_candidate(idx: int, cand: dict[str, Any], store: dict[str, str]) -> None:
         nonlocal rejected_count
         url = cand["url"]
+        dom = store["domain"]
         hit_title = cand.get("title") or ""
         url_codes = _codes_in(urlparse(url).path, hit_title)
 
-        async def _done(status: str, price: float | None = None) -> None:
-            await _emit("store_done", {**store, "status": status, "price": price})
+        async def _done(
+            status: str,
+            terminal: StoreTerminalStatus,
+            reason: str,
+            price: float | None = None,
+            *,
+            retryable: bool = False,
+        ) -> None:
+            _record_domain_status(dom, store["label"], terminal, reason, url=url, price=price, retryable=retryable)
+            await _emit(
+                "store_done",
+                {
+                    **store,
+                    "status": status,
+                    "terminal_status": terminal,
+                    "reason": reason,
+                    "retryable": retryable,
+                    "best_url": url,
+                    "price": price,
+                },
+            )
 
         await _emit("store_checking", store)
         if cand.get("_payload") is not None:  # the store's own search already gave title, price and stock
             extracted, tier_info = cand["_payload"], "tier0_store_search"
         else:
-            extracted, tier_info = await _extract_store_page(url, allow_tier2=idx < 6, redis_client=r)
+            extracted, tier_info = await _extract_store_page(url, allow_tier2=idx < 8, redis_client=r)
+
+        unconfirmed_configurator = bool(
+            extracted is not None and (extracted.variant_specs or {}).get("price_unconfirmed")
+        )
+        # CSR regional storefront fallback: organic lead names the exact product page, but static fetch read no price
+        if (
+            extracted is None
+            and tier_info == "extraction_failed"
+            and hit_title
+            and not title_conflicts(payload, url, hit_title)
+            and shares_product_words(payload, url, hit_title)
+        ):
+            hint_dec = cand.get("price_hint")
+            hint_val = float(hint_dec) if hint_dec and float(hint_dec) > 0 else None
+            extracted = ClientPayload(
+                retailer=detect_retailer_key(url),
+                url=url,
+                title=strip_store_name(hit_title, url)[:300],
+                brand=clean_brand,
+                listed_price=hint_val,
+                pincode=payload.pincode,
+                in_stock=True,
+                variant_specs={
+                    **extract_variant_specs_from_title(f"{hit_title} {urlparse(url).path}"),
+                    "extraction_tier": "tier_lead_unconfirmed",
+                    "price_unconfirmed": True,
+                },
+                source="server",
+            )
+            unconfirmed_configurator = True
+            tier_info = "tier_lead_unconfirmed"
 
         if not (
             extracted
-            and ((extracted.listed_price and extracted.listed_price > 0) or not extracted.in_stock)
+            and (
+                (extracted.listed_price and extracted.listed_price > 0)
+                or not extracted.in_stock
+                or unconfirmed_configurator
+            )
         ):
             rejected_count += 1
             if tier_info.startswith("aggregator:"):
-                await _done("not_a_store")
-            elif tier_info.startswith(("circuit_open:", "blocked:")):
+                await _done("not_a_store", "NOT_LISTED", "Page is an aggregator/directory, not a direct store")
+            elif tier_info.startswith(("circuit_open:", "blocked:", "robots_disallowed")):
                 errors.append(f"{extract_domain(url)}: {tier_info}")
-                await _done("blocked")
+                await _done("blocked", "BLOCKED", f"Couldn't check {store['label']} ({tier_info})", retryable=True)
             else:
-                await _done("no_price")
+                await _done("no_price", "PARSE_ERROR", f"Couldn't read price on {store['label']} ({tier_info})", retryable=True)
             return
 
         def _classify(title: str):
@@ -646,7 +816,7 @@ async def discover_stores(
                 target_brand=payload.brand,
                 target_specs=payload.variant_specs,
                 candidate_specs=extracted.variant_specs,
-                candidate_price=extracted.listed_price,
+                candidate_price=extracted.listed_price or payload.listed_price,
                 reference_median_price=payload.listed_price,
                 in_stock=extracted.in_stock,
                 retailer_key=extracted.retailer,
@@ -657,16 +827,23 @@ async def discover_stores(
             # Title has no model code (e.g. Croma): accept only if the page itself names our model
             page_codes = set(extracted.variant_specs.get("model_codes") or [])
             page_codes |= _codes_in(urlparse(extracted.url).path, extracted.title, extracted.sku) | url_codes
-            if model_codes_match(target_codes, page_codes):
+            if target_codes and model_codes_match(target_codes, page_codes):
                 decision = _classify(f"{max(target_codes, key=len).upper()} {extracted.title}")
         asyncio.create_task(log_shadow_decision(
             payload, extracted,
             legacy_bucket=decision.bucket, legacy_accepted=decision.accepted, tier_info=tier_info,
         ))
-        if not decision.accepted or decision.bucket in ("rejected", "unverified"):
+        if not decision.accepted or decision.bucket == "rejected":
             rejected_count += 1
-            await _done("not_same_model")
+            await _done("not_same_model", "NOT_LISTED", decision.reject_reason or "Different product on this store")
             return
+        # When target carries an explicit manufacturer model code (e.g. HL7713, WH1000XM5) and candidate never names it, keep unverified rather than exact
+        if decision.bucket == "unverified" and target_codes:
+            page_codes = set(extracted.variant_specs.get("model_codes") or []) | _codes_in(
+                urlparse(extracted.url).path, extracted.title, extracted.sku
+            ) | url_codes
+            if not page_codes and not unconfirmed_configurator:
+                pass  # gate_live_candidate below will mark unverified with specific unconfirmed attribute badges
 
         # Exact-variant gate: every variant attribute must be confirmed identical to be a match
         gate = gate_live_candidate(
@@ -674,54 +851,99 @@ async def discover_stores(
         )
         if gate.bucket == "rejected":
             rejected_count += 1
-            await _done("not_same_model")
+            await _done("not_same_model", "NOT_LISTED", "Different GTIN / product identity")
             return
+
+        final_bucket = "unverified" if unconfirmed_configurator and gate.bucket in ("exact_match", "lesser_known_store") else gate.bucket
+        badges = list(gate.badges)
+        if unconfirmed_configurator and not extracted.listed_price and "Check live price & variant on store" not in badges:
+            badges.append("Check live price & variant on store")
+        elif unconfirmed_configurator and extracted.listed_price and "Price from search snippet — verify on store" not in badges:
+            badges.append("Price from search snippet — verify on store")
 
         quote = payload_to_competitor_quote(
             extracted,
             match_score=decision.match_score,
             extraction_tier=tier_info,
             source=cand.get("source", "searxng"),
-            store_bucket=gate.bucket,
-            variant_diff_badges=gate.badges,
+            store_bucket=final_bucket,
+            variant_diff_badges=badges,
             variant_note=gate.variant_note,
+            price_unconfirmed=unconfirmed_configurator,
         )
         # Appended here (not after gather) so a slow store cannot discard the finished ones
         quotes.append(quote)
         await _emit_quote(quote)
-        if quote.store_bucket == "variant_mismatch":
-            await _done("different_variant", quote.listed_price)
-        elif quote.store_bucket == "unverified":
-            await _done("unconfirmed", quote.listed_price)
+        if not extracted.in_stock:
+            await _done("out_of_stock", "OUT_OF_STOCK", "Exact/close listing found, currently out of stock", quote.listed_price)
+        elif quote.store_bucket in ("variant_mismatch", "unverified") or quote.price_unconfirmed:
+            reason_txt = ", ".join(quote.variant_diff_badges[:2]) or "Closest variant match"
+            await _done(
+                "different_variant" if quote.store_bucket == "variant_mismatch" else "unconfirmed",
+                "FOUND_CLOSE",
+                reason_txt,
+                quote.listed_price,
+            )
         else:
-            await _done("found" if extracted.in_stock else "out_of_stock", quote.listed_price)
+            await _done("found", "FOUND_EXACT", "Exact variant verified in stock", quote.listed_price)
 
     async def _evaluate_with_timeout(idx: int, cand: dict[str, Any], store: dict[str, str]) -> None:
         try:
             await asyncio.wait_for(_evaluate_candidate(idx, cand, store), timeout=PER_STORE_TIMEOUT_SECONDS)
         except asyncio.TimeoutError:
-            await _emit("store_done", {**store, "status": "timeout", "price": None})
+            _record_domain_status(store["domain"], store["label"], "TIMEOUT", f"Timed out checking {store['label']}", url=cand.get("url"), retryable=True)
+            await _emit("store_done", {**store, "status": "timeout", "terminal_status": "TIMEOUT", "reason": f"Timed out checking {store['label']}", "retryable": True, "price": None})
 
     tasks = {
-        asyncio.create_task(_evaluate_with_timeout(i, c, s)): s
+        asyncio.create_task(_evaluate_with_timeout(i, c, s)): (c, s)
         for i, (c, s) in enumerate(zip(ranked_candidates, stores))
     }
     if tasks:
         done, pending = await asyncio.wait(tasks, timeout=DISCOVERY_BUDGET_SECONDS)
         for task in pending:
             task.cancel()
-            await _emit("store_done", {**tasks[task], "status": "timeout", "price": None})
+            cand_p, st_p = tasks[task]
+            _record_domain_status(st_p["domain"], st_p["label"], "TIMEOUT", f"Timed out within {DISCOVERY_BUDGET_SECONDS:.0f}s budget", url=cand_p.get("url"), retryable=True)
+            await _emit("store_done", {**st_p, "status": "timeout", "terminal_status": "TIMEOUT", "reason": "Timed out", "retryable": True, "price": None})
         if pending:
             errors.append(f"Some store lookups timed out within {DISCOVERY_BUDGET_SECONDS:.0f}s budget")
         for task in done:
             if task.exception() is not None:
-                logger.warning("Store lookup for %s failed: %s", tasks[task]["domain"], task.exception())
-                await _emit("store_done", {**tasks[task], "status": "blocked", "price": None})
+                cand_d, st_d = tasks[task]
+                logger.warning("Store lookup for %s failed: %s", st_d["domain"], task.exception())
+                _record_domain_status(st_d["domain"], st_d["label"], "PARSE_ERROR", f"Lookup error on {st_d['label']}", url=cand_d.get("url"), retryable=True)
+                await _emit("store_done", {**st_d, "status": "blocked", "terminal_status": "PARSE_ERROR", "reason": f"Couldn't check {st_d['label']}", "retryable": True, "price": None})
+
+    # Ensure tracked regional/category stores that had zero search/web leads also record explicit NOT_LISTED
+    cur_root = extract_root_domain(payload.url)
+    for reg in REGIONAL_AND_CATEGORY_STORES:
+        if reg.domain == cur_root or reg.domain in status_by_domain:
+            continue
+        if "all" in reg.categories or qb.category in reg.categories:
+            status_by_domain[reg.domain] = StoreCheckStatus(
+                store_id=reg.store_id,
+                store_name=reg.store_name,
+                domain=reg.domain,
+                status="NOT_LISTED",
+                reason=f"No matching product page found on {reg.store_name}",
+                retryable=False,
+            )
+
+    has_other_exact = any(q.store_bucket == "exact_match" and q.in_stock and not q.price_unconfirmed for q in quotes)
+    has_close = any(q.store_bucket in ("variant_mismatch", "unverified") or not q.in_stock for q in quotes)
+    closest_notice = (
+        "Searched top Indian stores — couldn't find another in-stock listing for this exact variant. These are the closest matches found:"
+        if (not has_other_exact and has_close)
+        else None
+    )
 
     response = DiscoverStoresResponse(
         query=query,
+        queries_used=qb.ordered_queries(),
         quotes=quotes,
+        store_statuses=list(status_by_domain.values()),
         confirm_links=confirm_links,
+        closest_only_notice=closest_notice,
         rejected_count=rejected_count,
         cached=False,
         errors=errors,
@@ -734,3 +956,16 @@ async def discover_stores(
             pass
 
     return response
+
+
+def _ui_progress_status(terminal: StoreTerminalStatus) -> str:
+    return {
+        "FOUND_EXACT": "found",
+        "FOUND_CLOSE": "different_variant",
+        "OUT_OF_STOCK": "out_of_stock",
+        "NOT_LISTED": "not_same_model",
+        "NOT_DELIVERABLE_TO_PINCODE": "no_price",
+        "BLOCKED": "blocked",
+        "TIMEOUT": "timeout",
+        "PARSE_ERROR": "no_price",
+    }.get(terminal, "no_price")

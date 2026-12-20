@@ -155,6 +155,27 @@ class AmazonInScraper(BaseScraper):
             if not images and landing_img.attributes.get("src"):
                 images = [landing_img.attributes["src"]]
 
+        # ── Delivery estimate & page pincode ──
+        delivery_estimate = None
+        for dsel in (
+            "#mir-layout-DELIVERY_BLOCK-slot-PRIMARY_DELIVERY_MESSAGE_LARGE span[data-csa-c-delivery-time]",
+            "#mir-layout-DELIVERY_BLOCK-slot-PRIMARY_DELIVERY_MESSAGE_LARGE .a-text-bold",
+            "#mir-layout-DELIVERY_BLOCK .a-text-bold",
+            "#deliveryBlockMessage .a-text-bold",
+        ):
+            del_el = tree.css_first(dsel)
+            if del_el:
+                dt = (del_el.attributes.get("data-csa-c-delivery-time") or del_el.text(strip=True) or "").strip()
+                if dt and len(dt) <= 60:
+                    delivery_estimate = dt
+                    break
+        page_pincode = None
+        pin_el = tree.css_first("#glow-ingress-line2, #contextualIngressPtLabel_deliveryShortLine")
+        if pin_el:
+            pm = re.search(r"\b([1-9]\d{5})\b", pin_el.text(strip=True))
+            if pm:
+                page_pincode = pm.group(1)
+
         return ClientPayload(
             retailer="amazon_in",
             url=url,
@@ -165,6 +186,9 @@ class AmazonInScraper(BaseScraper):
             mrp=mrp,
             image_url=images[0] if images else None,
             images=images,
+            pincode=page_pincode,
+            page_pincode=page_pincode,
+            delivery_estimate=delivery_estimate,
             in_stock=in_stock,
             seller_name=seller_name,
             seller_rating=seller_rating,

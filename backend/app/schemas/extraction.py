@@ -75,6 +75,8 @@ class ClientPayload(BaseModel):
     raw_live_offers: list[LiveOfferRaw] = Field(default_factory=list)
     delivery_fee: float = 0.0
     handling_fee: float = 0.0
+    delivery_estimate: str | None = None
+    page_pincode: str | None = None
     recent_reviews: list[str] = Field(default_factory=list)
     variant_specs: dict = Field(default_factory=dict)
 
@@ -121,6 +123,7 @@ class CompetitorQuote(BaseModel):
     retailer: str
     title: str
     listed_price: float | None = None
+    mrp: float | None = None
     currency: str = "INR"
     url: str
     sku: str = ""
@@ -140,6 +143,14 @@ class CompetitorQuote(BaseModel):
     variant_diff_badges: list[str] = Field(default_factory=list)
     variant_note: str | None = None  # same model in another finish: shown with this label, never wins
     eta_label: str | None = None
+    delivery_estimate: str | None = None
+    pincode_confirmed: bool = False
+    seller_type: str | None = None
+    is_grey_import: bool = False
+    grey_import_reason: str | None = None
+    title_spec_conflict: bool = False
+    price_unconfirmed: bool = False
+    raw_bank_offers: list[str] = Field(default_factory=list)
     unit_price_label: str | None = None
     match_reasons: list[str] = Field(default_factory=list)
 
@@ -426,17 +437,47 @@ class MultiSellerReport(BaseModel):
 # ───────────────────────────────────────────
 # Fair Multi-Site Ranking Schemas
 # ───────────────────────────────────────────
+StoreTerminalStatus = Literal[
+    "FOUND_EXACT",
+    "FOUND_CLOSE",
+    "OUT_OF_STOCK",
+    "NOT_LISTED",
+    "NOT_DELIVERABLE_TO_PINCODE",
+    "BLOCKED",
+    "TIMEOUT",
+    "PARSE_ERROR",
+]
+
+
+class StoreCheckStatus(BaseModel):
+    """Explicit terminal check status for every store queried during discovery (never silent empty)."""
+
+    store_id: str
+    store_name: str
+    domain: str
+    status: StoreTerminalStatus
+    reason: str
+    retryable: bool = False
+    search_url: str | None = None
+    best_url: str | None = None
+    listed_price: float | None = None
+    ms: int = 0
+
+
 class StoreRankingChoice(BaseModel):
     retailer: str
     store_name: str
+    title: str = ""
     url: str
     listed_price: float
+    mrp: float | None = None
     checkout_cash_price: float = 0.0
     best_user_card_net_price: float = 0.0
     effective_price: float
     in_stock: bool = True
     is_current_store: bool = False
     seller_name: str = ""
+    seller_type: str = "marketplace_third_party"
     peace_of_mind_score: int | None = None
     return_terms: str = ""
     warranty_terms: str = ""
@@ -444,9 +485,16 @@ class StoreRankingChoice(BaseModel):
     rank_badge: str = ""  # "Lowest Net Price", "Official & Peace of Mind", "Overall Best Choice"
     is_overall_winner: bool = False
     store_bucket: Literal["exact_match", "unverified", "lesser_known_store", "variant_mismatch"] = "unverified"
+    terminal_status: StoreTerminalStatus | None = None
     variant_diff_badges: list[str] = Field(default_factory=list)
     variant_note: str | None = None  # same model in another finish: shown with this label, never wins
     eta_label: str = "Delivery not stated"
+    pincode_confirmed: bool = False
+    is_grey_import: bool = False
+    grey_import_reason: str | None = None
+    title_spec_conflict: bool = False
+    price_unconfirmed: bool = False
+    price_delta_vs_exact: float | None = None
     unit_price_label: str | None = None
     match_reasons: list[str] = Field(default_factory=list)
 
@@ -570,9 +618,12 @@ class ConfirmLink(BaseModel):
 
 class DiscoverStoresResponse(BaseModel):
     query: str
+    queries_used: list[str] = Field(default_factory=list)
     quotes: list[CompetitorQuote] = Field(default_factory=list)
+    store_statuses: list[StoreCheckStatus] = Field(default_factory=list)
     confirm_links: list[ConfirmLink] = Field(default_factory=list)
     quick_commerce_quotes: list[QuickCommerceQuote] = Field(default_factory=list)
+    closest_only_notice: str | None = None
     rejected_count: int = 0
     cached: bool = False
     errors: list[str] = Field(default_factory=list)

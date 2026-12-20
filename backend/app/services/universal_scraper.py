@@ -1061,11 +1061,19 @@ def payload_to_competitor_quote(
     store_bucket: str = "exact_match",
     variant_diff_badges: list[str] | None = None,
     variant_note: str | None = None,
+    *,
+    price_unconfirmed: bool = False,
+    seller_type: str | None = None,
+    is_grey_import: bool = False,
+    grey_import_reason: str | None = None,
+    title_spec_conflict: bool = False,
 ) -> CompetitorQuote:
+    unconf = price_unconfirmed or bool((payload.variant_specs or {}).get("price_unconfirmed"))
     return CompetitorQuote(
         retailer=payload.retailer,
         title=payload.title,
         listed_price=payload.listed_price,
+        mrp=payload.mrp,
         currency=getattr(payload, "currency", "INR") or "INR",
         url=payload.url,
         sku=payload.sku,
@@ -1074,7 +1082,11 @@ def payload_to_competitor_quote(
         seller_name=payload.seller_name,
         seller_rating=payload.seller_rating,
         delivery_fee=payload.delivery_fee,
+        delivery_estimate=getattr(payload, "delivery_estimate", None),
+        eta_label=getattr(payload, "delivery_estimate", None),
+        pincode_confirmed=bool(getattr(payload, "delivery_estimate", None) and getattr(payload, "pincode", None)),
         bank_offer_summary=payload.raw_bank_offers[0] if payload.raw_bank_offers else None,
+        raw_bank_offers=list(payload.raw_bank_offers or []),
         match_score=match_score,
         extraction_tier=extraction_tier,
         image_url=payload.image_url,
@@ -1082,4 +1094,9 @@ def payload_to_competitor_quote(
         store_bucket=store_bucket,  # type: ignore[arg-type]
         variant_diff_badges=variant_diff_badges or [],
         variant_note=variant_note,
+        price_unconfirmed=unconf,
+        seller_type=seller_type,
+        is_grey_import=is_grey_import,
+        grey_import_reason=grey_import_reason,
+        title_spec_conflict=title_spec_conflict,
     )
