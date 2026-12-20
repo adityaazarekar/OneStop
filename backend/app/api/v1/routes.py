@@ -1780,3 +1780,145 @@ async def set_domain_reputation(req: DomainVerdictRequest):
     row = await DbDomainReputationStore().set_status(req.domain, req.status, req.note)
     await refresh_snapshot(force=True)
     return {**row, "first_seen_at": str(row.get("first_seen_at")), "updated_at": str(row.get("updated_at"))}
+
+
+class CompareOfferStoreInput(BaseModel):
+    store: str
+    url: str = ""
+    sticker_price_inr: float = Field(gt=0)
+    raw_offer_texts: list[str] = Field(default_factory=list)
+    seller_name: str | None = None
+    delivery_estimate: str | None = None
+
+
+class CompareOffersRequest(BaseModel):
+    stores: list[CompareOfferStoreInput] = Field(min_length=1, max_length=20)
+    brand: str | None = None
+    category: str | None = None
+    sku: str | None = None
+    title: str | None = None
+    user_card_ids: list[str] = Field(default_factory=list)
+    redemption_pref: Literal["conservative", "typical", "best", "cash", "vouchers", "travel", "miles"] = "typical"
+    inr_per_mile: float | None = Field(default=None, gt=0, le=20)
+    is_prime_member: bool | None = None
+    sort_by: Literal["effective", "sticker"] = "effective"
+    allow_live_fetch: bool = True
+
+
+@router.get("/rewards/programs")
+async def get_rewards_programs():
+    """Workstream 3: Versioned reward-program registry with official valuations and devaluation notes."""
+    from app.pricing.rewards_registry import list_all_programs
+
+    return {"programs": list_all_programs()}
+
+
+@router.post("/compare-offers")
+async def compare_offers_universal(
+    req: CompareOffersRequest,
+    session: AsyncSession = Depends(get_db),
+):
+    """Workstream 1 & 4: Compute Layer A merchant offers + Layer B card rewards for EVERY store row."""
+    from app.discovery.offer_adapters import fetch_offers_for_store
+    from app.pricing.rewards_registry import REWARD_PROGRAMS
+    from app.pricing.universal_calculator import (
+        evaluate_store_offers,
+        rank_stores_by_effective_price,
+    )
+
+    # Load real DB cards + include extra registry programs (never marked owned unless requested)
+    db_cards = list((await session.execute(select(CreditCard))).scalars().all())
+    catalog: list[dict] = [
+        {
+            "id": str(c.id),
+            "card_name": c.card_name,
+            "bank_name": c.bank_name,
+            "card_network": c.card_network,
+            "card_type": "credit_card",
+        }
+        for c in db_cards
+    ]
+    seen_names = {c["card_name"].strip().lower() for c in catalog}
+    for p in REWARD_PROGRAMS:
+        if p.card_name.strip().lower() not in seen_names:
+            seen_names.add(p.card_name.strip().lower())
+            catalog.append(
+                {
+                    "id": p.program_id,
+                    "card_name": p.card_name,
+                    "bank_name": p.bank_name,
+                    "card_network": p.card_network,
+                    "card_type": p.card_type,
+                }
+            )
+
+    # Resolve user_card_ids (accepts DB UUIDs OR card names / program IDs)
+    requested_low = {s.strip().lower() for s in req.user_card_ids if s and s.strip()}
+    owned_names: list[str] = []
+    for c in catalog:
+        if c["id"].lower() in requested_low or c["card_name"].strip().lower() in requested_low:
+            owned_names.append(c["card_name"])
+    # Include any unmatched explicit string names in case extension passes a raw card name
+    matched_low = {n.lower() for n in owned_names}
+    for raw_id in req.user_card_ids:
+        if raw_id and len(raw_id) != 36 and raw_id.strip().lower() not in matched_low:
+            owned_names.append(raw_id.strip())
+
+    async def _run_one(item: CompareOfferStoreInput):
+        try:
+            fetched = await asyncio.wait_for(
+                fetch_offers_for_store(
+                    item.store,
+                    item.url,
+                    raw_offer_texts=item.raw_offer_texts or None,
+                    allow_live_fetch=req.allow_live_fetch,
+                ),
+                timeout=10.0,
+            )
+        except Exception as exc:
+            logger.warning("compare-offers fetch timeout/error for %s: %s", item.store, exc)
+            return evaluate_store_offers(
+                store=item.store,
+                url=item.url,
+                sticker_price=item.sticker_price_inr,
+                offer_status="OFFERS_BLOCKED",
+                error_reason="Timed out reading offers from store.",
+                seller_name=item.seller_name,
+                delivery_estimate=item.delivery_estimate,
+                brand=req.brand,
+                category=req.category,
+                sku=req.sku,
+                title=req.title,
+                catalog_cards=catalog,
+                owned_card_names=owned_names,
+                redemption_pref=req.redemption_pref,
+                inr_per_mile=req.inr_per_mile,
+                is_prime_member=req.is_prime_member,
+            )
+
+        return evaluate_store_offers(
+            store=item.store,
+            url=item.url,
+            sticker_price=item.sticker_price_inr,
+            merchant_offers=fetched.offers,
+            unverified_offers=fetched.unverified_offers,
+            offer_status=fetched.status,
+            checked_at=fetched.checked_at,
+            seller_name=fetched.seller_name or item.seller_name,
+            delivery_estimate=fetched.delivery_estimate or item.delivery_estimate,
+            pdp_notes=fetched.pdp_notes,
+            error_reason=fetched.error_reason,
+            brand=req.brand,
+            category=req.category,
+            sku=req.sku,
+            title=req.title,
+            catalog_cards=catalog,
+            owned_card_names=owned_names,
+            redemption_pref=req.redemption_pref,
+            inr_per_mile=req.inr_per_mile,
+            is_prime_member=req.is_prime_member,
+        )
+
+    summaries = list(await asyncio.gather(*(_run_one(s) for s in req.stores)))
+    ranked = rank_stores_by_effective_price(summaries, sort_by=req.sort_by)
+    return ranked.model_dump(mode="json")
