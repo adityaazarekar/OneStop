@@ -345,22 +345,17 @@ async def _query_serper_organic(
     if not settings.serper_api_key:
         return []
     bundle = qb or build_query_bundle(payload)
-    cat = bundle.category or "general"
-    regional_sites = (
-        "site:myntra.com OR site:ajio.com OR site:nykaa.com"
-        if cat in ("fashion", "beauty")
-        else "site:digihaat.in OR site:paiinternational.in OR site:sangeetha.com"
-    )
+    # Note: Free Serper accounts reject `site:... OR site:...` with HTTP 400 ("Query pattern not allowed").
     candidate_queries: list[str] = [
         f"{bundle.full_variant} buy online India",
-        f"{bundle.core_model} {regional_sites}",
+        f"{bundle.core_model} price India",
     ]
     if bundle.identifiers:
-        candidate_queries.append(f"{bundle.identifiers[0]} buy India")
+        candidate_queries.append(f"{bundle.identifiers[0]} India")
     elif bundle.model_and_spec != bundle.full_variant:
-        candidate_queries.append(f"{bundle.model_and_spec} price India")
+        candidate_queries.append(f"{bundle.model_and_spec} online India")
     else:
-        candidate_queries.append(f"{query} buy online India price")
+        candidate_queries.append(f"{query} buy online India")
 
     queries = list(dict.fromkeys(q.strip() for q in candidate_queries if q.strip()))
     queries = queries[: max(0, settings.max_serper_credits_per_product)]

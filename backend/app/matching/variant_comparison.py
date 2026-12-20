@@ -179,12 +179,14 @@ def classify_seller_type(url: str, seller_name: str | None, brand: str, is_grey_
 def detect_grey_import(title: str, url: str, warranty: str | None = None) -> tuple[bool, str | None]:
     host = (urlparse(url or "").hostname or "").lower().removeprefix("www.")
     haystack = f"{title or ''} {warranty or ''}"
+    is_phone = bool(re.search(r"\b(?:5g|phone|mobile|smartphone|dual\s+sim|ram|gb|tb|cph\d+|iphone|galaxy|oneplus|pixel)\b", haystack, re.I))
+    tail = "check India warranty & 5G bands" if is_phone else "check India warranty & import duties"
     m = _GREY_IMPORT_PHRASES_RE.search(haystack)
     if m:
         phrase = m.group(0).strip()
-        return True, f"International / grey-import model ({phrase}) — check India warranty & 5G bands"
+        return True, f"International / grey-import model ({phrase}) — {tail}"
     if any(host == d or host.endswith("." + d) for d in _CROSS_BORDER_DOMAINS):
-        return True, "Cross-border / imported seller — check India manufacturer warranty & 5G bands"
+        return True, f"Cross-border / imported seller — {tail}"
     return False, None
 
 
@@ -300,9 +302,13 @@ def compare_normalized_listings(source_payload: ClientPayload, cand_payload: Cli
     s_mod_norm = re.sub(r"[^a-z0-9]+", " ", src.model.lower()).strip()
     c_mod_norm = re.sub(r"[^a-z0-9]+", " ", cand.model.lower()).strip()
     if s_mod_norm and c_mod_norm and s_mod_norm != c_mod_norm:
-        # Check if numeric+suffix model token differs (e.g. "13s" vs "13" or "13r")
-        s_toks = {t for t in s_mod_norm.split() if any(ch.isdigit() for ch in t)}
-        c_toks = {t for t in c_mod_norm.split() if any(ch.isdigit() for ch in t)}
+        # Ignore screen-size / core-count tokens so "MacBook Air M4 13.6 inch" vs "13-inch MacBook Air M4 10-core" aren't flagged as different models
+        def _model_id_toks(s: str) -> set[str]:
+            stripped = re.sub(r"\b\d+(?:\.\d+)?\s*(?:inch(?:es)?|in|core|cm|ton|star|hz|w|watts?)\b", " ", s, flags=re.I)
+            return {t for t in stripped.split() if any(ch.isdigit() for ch in t) and t not in ("5g", "4g", "4k", "8k")}
+
+        s_toks = _model_id_toks(s_mod_norm)
+        c_toks = _model_id_toks(c_mod_norm)
         if s_toks and c_toks and s_toks != c_toks:
             chips.append(f"Different model: {cand.model}")
             penalty += 40

@@ -448,7 +448,10 @@ def parse_poorvika_next_data(html: str, pincode: str | None = None) -> list[dict
             in_stock = "out of stock" not in avail and "sold out" not in avail and bool(doc.get("sellable", 1))
             specs = {**extract_variant_specs_from_title(name), "extraction_tier": TIER_DIRECT}
             if doc.get("color"):
-                specs.setdefault("color", str(doc["color"]))
+                col_raw = doc["color"]
+                col_str = str(col_raw[0] if isinstance(col_raw, list) and col_raw else col_raw).strip()
+                if col_str:
+                    specs.setdefault("color", col_str)
             if doc.get("ean"):
                 eans = doc["ean"] if isinstance(doc["ean"], list) else [doc["ean"]]
                 if eans and str(eans[0]).strip():
@@ -519,8 +522,17 @@ def parse_vijaysales_unbxd_json(data: dict[str, Any], pincode: str | None = None
     return hits
 
 
-def parse_shopify_suggest_json(data: dict[str, Any], base_url: str, pincode: str | None = None) -> list[dict[str, Any]]:
-    """Parse Shopify `/search/suggest.json?resources[type]=product` response."""
+def parse_shopify_suggest_json(
+    data: dict[str, Any],
+    base_url: str,
+    pincode: str | None = None,
+    *,
+    is_inr_confirmed: bool = True,
+) -> list[dict[str, Any]]:
+    """Parse Shopify `/search/suggest.json?resources[type]=product` response.
+
+    Never labels a foreign-currency Shopify price (e.g. CAD from swiftronicsinc.com) as INR.
+    """
     products = (((data or {}).get("resources") or {}).get("results") or {}).get("products") or []
     hits: list[dict[str, Any]] = []
     for p in products:
@@ -533,8 +545,10 @@ def parse_shopify_suggest_json(data: dict[str, Any], base_url: str, pincode: str
         if not title or not raw_url:
             continue
         url = urljoin(base_url, raw_url)
-        # Shopify suggest prices are sometimes in decimal ("67999.00") or minor units; normalize safely
-        price_val = float(price_dec) if price_dec and price_dec > 0 else None
+        price_val = float(price_dec) if (is_inr_confirmed and price_dec and price_dec > 0) else None
+        specs = {**extract_variant_specs_from_title(title), "extraction_tier": TIER_DIRECT}
+        if not is_inr_confirmed:
+            specs["price_unconfirmed"] = True
         payload = ClientPayload(
             retailer=detect_retailer_key(url),
             url=url,
@@ -542,14 +556,14 @@ def parse_shopify_suggest_json(data: dict[str, Any], base_url: str, pincode: str
             brand=extract_clean_brand(p.get("vendor"), title, domain=url),
             sku=str(p.get("id") or "")[:64],
             listed_price=price_val,
-            mrp=float(mrp_dec) if (mrp_dec and price_val and mrp_dec >= Decimal_or_float(price_val)) else None,
+            mrp=float(mrp_dec) if (is_inr_confirmed and mrp_dec and price_val and mrp_dec >= Decimal_or_float(price_val)) else None,
             pincode=pincode,
             in_stock=bool(p.get("available", True)),
             seller_name=str(p.get("vendor") or "").strip() or None,
-            variant_specs={**extract_variant_specs_from_title(title), "extraction_tier": TIER_DIRECT},
+            variant_specs=specs,
             source="server",
         )
-        hits.append({"url": url, "title": title, "snippet": "", "source": "store_search", "_payload": payload if price_val else None})
+        hits.append({"url": url, "title": title, "snippet": "", "source": "store_search", "_payload": payload})
     return hits
 
 
@@ -888,11 +902,20 @@ class TataCliqAdapter(StoreAdapter):
 class ShopifyStoreAdapter(StoreAdapter):
     """Generic Shopify `/search/suggest.json` + `/products/<handle>.json` adapter."""
 
-    def __init__(self, store_id: str, store_name: str, domain: str, categories: tuple[str, ...] = ("all", "electronics")) -> None:
+    def __init__(
+        self,
+        store_id: str,
+        store_name: str,
+        domain: str,
+        categories: tuple[str, ...] = ("all", "electronics"),
+        *,
+        is_inr_confirmed: bool = True,
+    ) -> None:
         self.store_id = store_id
         self.store_name = store_name
         self.domain = domain
         self.categories = categories
+        self.is_inr_confirmed = is_inr_confirmed
 
     async def search(self, query: str | QueryBundle, pincode: str | None = None) -> AdapterOutcome:
         qb = self._coerce_bundle(query)
@@ -904,7 +927,7 @@ class ShopifyStoreAdapter(StoreAdapter):
         hits: list[dict[str, Any]] = []
         if code == 200 and not err:
             try:
-                hits = parse_shopify_suggest_json(json.loads(body), base, pin)
+                hits = parse_shopify_suggest_json(json.loads(body), base, pin, is_inr_confirmed=self.is_inr_confirmed)
             except ValueError:
                 err = "json_decode_error"
         return self._outcome_from_http(status_code=code, err=err, hits=hits, search_url=url, t0=t0, is_accessory=qb.is_accessory)
@@ -1098,7 +1121,7 @@ def active_direct_adapters(qb: QueryBundle, exclude_domain: str = "") -> list[St
         TataCliqAdapter(),
         CromaAdapter(),
         TataNeuAdapter(),
-        ShopifyStoreAdapter("swiftronics", "Swiftronics", "swiftronicsinc.com", ("all", "electronics")),
+        ShopifyStoreAdapter("swiftronics", "Swiftronics", "swiftronicsinc.com", ("all", "electronics"), is_inr_confirmed=False),
         SnapdealAdapter(),
     ]
     if qb.brand:

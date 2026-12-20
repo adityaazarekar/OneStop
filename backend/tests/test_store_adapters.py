@@ -234,6 +234,11 @@ def test_parse_poorvika_vijaysales_shopify_tatacliq_snapdeal():
     sh = sa.parse_shopify_suggest_json(SHOPIFY_SUGGEST_FIXTURE, "https://swiftronicsinc.com", "411027")
     assert len(sh) == 1 and sh[0]["_payload"].listed_price == 58999.0
 
+    # Non-INR Shopify storefront (e.g. CAD from swiftronicsinc.com) must NEVER display raw foreign number as ₹
+    sh_fx = sa.parse_shopify_suggest_json(SHOPIFY_SUGGEST_FIXTURE, "https://swiftronicsinc.com", "411027", is_inr_confirmed=False)
+    assert len(sh_fx) == 1 and sh_fx[0]["_payload"].listed_price is None
+    assert sh_fx[0]["_payload"].variant_specs["price_unconfirmed"] is True
+
     tc = sa.parse_tatacliq_serp_json(TATACLIQ_SERP_FIXTURE, "411027")
     assert len(tc) == 1 and tc[0]["_payload"].listed_price == 67997.0
 
