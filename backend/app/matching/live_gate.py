@@ -34,6 +34,7 @@ _STORE_LOCAL_ATTRS = frozenset({"asin", "fsn"})
 _STATES_NON_NEW_DOMAINS = (
     "amazon.in", "flipkart.com", "croma.com", "reliancedigital.in", "vijaysales.com",
     "tatacliq.com", "jiomart.com", "myntra.com", "ajio.com", "nykaa.com",
+    "poorvika.com", "sangeethamobiles.com", "paiinternational.in", "myg.in",
 )
 _NON_NEW_RE = re.compile(
     r"\b(?:refurb\w*|renewed|reconditioned|pre[\s\-_]?owned|second[\s\-_]?hand|used|open[\s\-_]?box|unboxed)\b", re.I
@@ -115,7 +116,10 @@ def _assume_new_at_established_retailer(src: VariantSpec, cand: VariantSpec, pay
         return cand
     url = getattr(payload, "url", "") or ""
     host = (urlparse(url).hostname or "").lower()
-    if not any(host == d or host.endswith("." + d) for d in _STATES_NON_NEW_DOMAINS):
+    # The maker's own store ("lg.com", "store.sony.com") names refurbished units as such too
+    brand = re.sub(r"[^a-z0-9]", "", (getattr(payload, "brand", "") or "").lower())
+    own_store = len(brand) >= 2 and brand in host.split(".")[:-1]
+    if not own_store and not any(host == d or host.endswith("." + d) for d in _STATES_NON_NEW_DOMAINS):
         return cand
     text = f"{getattr(payload, 'title', '') or ''} {re.sub(r'[/_-]+', ' ', urlparse(url).path)}"
     if _NON_NEW_RE.search(text):

@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field
 from app.matching.contracts import Verdict
 from app.matching.spec_builder import build_variant_spec
 from app.schemas.extraction import ClientPayload, CompetitorQuote
+from app.services.product_identity import extract_model_codes, model_codes_match
 from app.services.product_matcher import extract_clean_brand, extract_variant_specs_from_title
 
 SellerType = Literal["official", "authorised", "marketplace_third_party", "grey_import"]
@@ -297,6 +298,12 @@ def normalize_listing(payload: ClientPayload) -> NormalizedListing:
     )
 
 
+def _same_factory_code(a: str | None, b: str | None) -> bool:
+    """Both titles carry the same long manufacturer code ("US-Q19FWZE"), whatever words stand around it."""
+    codes = [{c for c in extract_model_codes(re.sub(r"[/_.\-()\[\]]", " ", t or "")) if len(c) >= 6} for t in (a, b)]
+    return bool(codes[0] and codes[1]) and model_codes_match(*codes)
+
+
 def compare_normalized_listings(source_payload: ClientPayload, cand_payload: ClientPayload) -> VariantComparisonResult:
     """Compare candidate against user's exact selection attribute by attribute with crisp human difference chips."""
     src = normalize_listing(source_payload)
@@ -316,7 +323,7 @@ def compare_normalized_listings(source_payload: ClientPayload, cand_payload: Cli
 
         s_toks = _model_id_toks(s_mod_norm)
         c_toks = _model_id_toks(c_mod_norm)
-        if s_toks and c_toks and s_toks != c_toks:
+        if s_toks and c_toks and s_toks != c_toks and not _same_factory_code(source_payload.title, cand_payload.title):
             chips.append(f"Different model: {cand.model}")
             penalty += 40
 

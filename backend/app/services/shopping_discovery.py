@@ -18,6 +18,7 @@ import hashlib
 import json
 import logging
 import re
+from dataclasses import replace
 from typing import Any
 from urllib.parse import urlparse
 
@@ -37,6 +38,7 @@ from app.discovery.store_search import search_stores
 from app.matching.live_gate import gate_live_candidate, title_variant_alignment
 from app.matching.shadow import log_shadow_decision
 from app.schemas.extraction import (
+    ProductCard,
     ClientPayload,
     CompetitorQuote,
     ConfirmLink,
@@ -44,6 +46,7 @@ from app.schemas.extraction import (
     StoreCheckStatus,
     StoreTerminalStatus,
 )
+from app.services.llm_parser import get_llm_parser
 from app.services.product_identity import (
     _extract_core_alphanumeric_model_codes,
     _generations,
@@ -75,6 +78,7 @@ DISCOVERY_BUDGET_SECONDS = 40.0
 # One slow store must not hold its progress chip until the whole budget runs out
 PER_STORE_TIMEOUT_SECONDS = 25.0
 # The page stops waiting here and shows what it has; slower stores still join when they finish
+CARD_WAIT_SECONDS = 3.0  # longest an exact match waits for the product's own name
 RESULTS_READY_SECONDS = 8.0
 MAX_BROWSER_STORES = 10
 LISTING_PATH_RE = re.compile(r"/(?:collections?/[^/]+/?$|collections?/?$|c/|brands?/)")
@@ -195,6 +199,9 @@ def _candidate_quality_score(
         score += 12
     if any(k in snippet for k in ("add to cart", "buy now", "add to bag", "in stock", "authorized reseller", "official store")):
         score += 10
+
+    if cand.get("_names_card"):
+        score += 50
 
     # A sibling model (Pro, Neo...) is only worth a slot when the store offers nothing closer
     if query and sibling_model_tier(query, cand.get("title", "")):
@@ -518,12 +525,17 @@ def select_diverse_candidates(
         if not dom or dom == cur_root:
             continue
         # Drop a conflicting hit before the one-page-per-store pick, so a store's right page is not lost to it
-        if source_payload is not None and (
-            title_conflicts(source_payload, u, hit.get("title") or "")
-            or not names_target_model(source_payload, u, hit.get("title") or "")
-            or not shares_product_words(source_payload, u, hit.get("title") or "")
-        ):
-            continue
+        if source_payload is not None:
+            # A hit carrying the product's own name is judged by it, not by the marketing words of our title
+            wanted = source_payload
+            if hit.get("_names_card"):
+                wanted = source_payload.model_copy(update={"title": hit["_names_card"]})
+            if (
+                title_conflicts(wanted, u, hit.get("title") or "")
+                or not names_target_model(wanted, u, hit.get("title") or "")
+                or not shares_product_words(wanted, u, hit.get("title") or "")
+            ):
+                continue
         if source_payload is not None and "_variant_align" not in hit:
             try:
                 hit["_variant_align"] = title_variant_alignment(source_payload, u, hit.get("title") or "")
@@ -557,6 +569,19 @@ def store_label(url: str) -> str:
     """Human-readable store name for progress messages."""
     root = extract_root_domain(url)
     return STORE_LABELS.get(root) or root.split(".")[0].replace("-", " ").title()
+
+
+def names_card(card: ProductCard | None, *texts: str | None) -> bool | None:
+    """Do these texts carry every word of the product's own name ("Max Ninja 61")? None when it has no name."""
+    name = card and (card.model_name or card.model_number)
+    wanted = re.findall(r"[a-z0-9]+", (name or "").lower().replace("-", ""))
+    if not wanted:
+        return None
+    text = " ".join(t or "" for t in texts).lower()
+    words = re.findall(r"[a-z0-9]+", text)
+    # "WH-1000XM5", "WH 1000XM5" and "WH1000XM5" are the same name
+    known = {*words, *re.findall(r"[a-z0-9]+", text.replace("-", "")), *(a + b for a, b in zip(words, words[1:]))}
+    return known.issuperset(wanted)
 
 
 def strip_store_name(title: str, url: str) -> str:
@@ -659,6 +684,18 @@ async def discover_stores(
     current_domain = extract_domain(payload.url)
     clean_brand = extract_clean_brand(payload.brand, payload.title, domain=payload.url)
     target_codes = extract_model_codes(payload.title)
+    # The product's own name, read from the title by the model. Searches start without it.
+    card_task = asyncio.create_task((await get_llm_parser()).product_card(payload.title or ""))
+
+    def _card() -> ProductCard | None:
+        done = card_task.done() and not card_task.cancelled() and not card_task.exception()
+        return card_task.result() if done else None
+
+    def _card_title() -> str:
+        card = _card()
+        name = (card.model_name or card.model_number or "") if card else ""
+        return " ".join(dict.fromkeys(f"{clean_brand or ''} {name}".split())) if name else ""
+
     quotes: list[CompetitorQuote] = []
     quote_by_domain: dict[str, CompetitorQuote] = {}
     confirm_links: list[ConfirmLink] = []
@@ -778,10 +815,10 @@ async def discover_stores(
                 await _done("no_price", "PARSE_ERROR", f"Couldn't read price on {store['label']} ({tier_info})", retryable=True)
             return
 
-        def _classify(title: str):
+        def _classify(title: str, wanted: str = payload.title):
             title = strip_store_name(title, url)
             return classify_store_candidate(
-                payload.title,
+                wanted,
                 title,
                 target_brand=payload.brand,
                 target_specs=payload.variant_specs,
@@ -799,6 +836,15 @@ async def discover_stores(
             page_codes |= _codes_in(urlparse(extracted.url).path, extracted.title, extracted.sku) | url_codes
             if target_codes and model_codes_match(target_codes, page_codes):
                 decision = _classify(f"{max(target_codes, key=len).upper()} {extracted.title}")
+        by_name = False
+        if not decision.accepted or decision.bucket in ("rejected", "variant_mismatch"):
+            # Words around the name ("... Double Shot Keycaps, 1.5m Cable") can make our title look like another
+            # product. Compare again by the name alone; that shows the store but never lets it win.
+            await asyncio.wait({card_task}, timeout=CARD_WAIT_SECONDS)
+            if _card_title() and names_card(_card(), extracted.title):
+                again = _classify(extracted.title, _card_title())
+                if again.accepted and again.bucket not in ("rejected", "variant_mismatch"):
+                    decision, by_name = again, True
         asyncio.create_task(log_shadow_decision(
             payload, extracted,
             legacy_bucket=decision.bucket, legacy_accepted=decision.accepted, tier_info=tier_info,
@@ -826,6 +872,17 @@ async def discover_stores(
 
         final_bucket = "unverified" if unconfirmed_configurator and gate.bucket in ("exact_match", "lesser_known_store") else gate.bucket
         badges = list(gate.badges)
+        if final_bucket in ("exact_match", "lesser_known_store") and "same_barcode" not in gate.reasons:
+            # A title whose search words hold no model ("Zebronics Mechanical Keyboard") waits for the name
+            if not any(re.search(r"\d", w) for w in qb.core_model.split()):
+                await asyncio.wait({card_task}, timeout=CARD_WAIT_SECONDS)
+            card = _card()
+            if by_name:
+                final_bucket = "unverified"
+                badges.append(f"Matched by model name ({card.model_name or card.model_number})")
+            elif names_card(card, extracted.title, urlparse(extracted.url).path, hit_title, extracted.sku) is False:
+                final_bucket = "unverified"
+                badges.append(f"Model name not confirmed ({card.model_name or card.model_number})")
         if unconfirmed_configurator and not extracted.listed_price and "Check live price & variant on store" not in badges:
             badges.append("Check live price & variant on store")
         elif unconfirmed_configurator and extracted.listed_price and "Price from search snippet — verify on store" not in badges:
@@ -894,6 +951,10 @@ async def discover_stores(
 
     def _start(hits: list[dict[str, Any]]) -> None:
         combined.extend(hits)
+        if _card_title():
+            for h in combined:
+                if "_names_card" not in h:
+                    h["_names_card"] = _card_title() if names_card(_card(), h.get("title"), h.get("url")) else ""
         for cand in _pick(max_stores):
             dom = extract_root_domain(cand["url"])
             if dom in started or len(started) >= max_stores:
@@ -928,9 +989,26 @@ async def discover_stores(
     async def _source(coro) -> None:
         found = await coro
         if isinstance(found, tuple):  # direct store adapters: (bundle, hits, outcome per store)
-            adapter_outcomes.update(found[2])
-            found = found[1]
+            for dom, outcome in found[2].items():
+                if outcome.hits or dom not in adapter_outcomes:
+                    adapter_outcomes[dom] = outcome
+            found = []  # already handed over store by store
         arrived.put_nowait(found)
+
+    async def _search_by_name() -> list[dict[str, Any]]:
+        """Search again by the product's own name when the first searches did not use it."""
+        card = await card_task
+        name = card and (card.model_name or card.model_number)
+        if not name or names_card(card, qb.core_model, *qb.identifiers):
+            return []
+        core = " ".join(dict.fromkeys(f"{clean_brand or card.brand or ''} {name}".split()))
+        named = replace(qb, core_model=core, model_and_spec=core, full_variant=core, identifiers=())
+        await asyncio.gather(
+            _source(run_direct_store_adapters(
+                payload, pincode=payload.pincode, exclude_domain=current_domain, qb=named, on_hits=arrived.put_nowait)),
+            _source(_query_serper_organic(payload, core, qb=named, on_hits=arrived.put_nowait)),
+        )
+        return []
 
     searches = {
         asyncio.create_task(_source(c))
@@ -938,7 +1016,9 @@ async def discover_stores(
             _query_searxng(query, max_results=20, brand=clean_brand, model_codes=target_codes),
             _query_serper_organic(payload, query, qb=qb, on_hits=arrived.put_nowait),
             search_stores(query, payload.pincode),
-            run_direct_store_adapters(payload, pincode=payload.pincode, exclude_domain=current_domain),
+            run_direct_store_adapters(
+                payload, pincode=payload.pincode, exclude_domain=current_domain, on_hits=arrived.put_nowait),
+            _search_by_name(),
         )
     }
     try:
@@ -958,7 +1038,7 @@ async def discover_stores(
                 _start(arrived.get_nowait())
             await _announce()
     except BaseException:
-        for t in (*searches, *tasks, ready_task):
+        for t in (*searches, *tasks, ready_task, card_task):
             t.cancel()
         raise
 

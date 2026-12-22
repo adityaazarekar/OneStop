@@ -413,7 +413,8 @@ def _extract_title_attributes_and_core_model(
     if "color" not in attrs:
         # Sort known color words longest-first so "Deep Blue" / "Natural Titanium" match before "Blue"
         for cw in sorted(_KNOWN_COLOR_WORDS, key=len, reverse=True):
-            m_col = re.search(rf"\b({re.escape(cw)})\b", title, re.I)
+            # "Copper Condenser" and "100% Copper Tubes" say what the part is made of
+            m_col = re.search(rf"\b({re.escape(cw)})\b(?!\s+(?:cond|coil|tub|pipe|wir|wind|bottom))", title, re.I)
             if m_col:
                 a_col = _build_typed_attr("color", m_col.group(1), Source.TITLE_PARSE, span=m_col.group(1))
                 if a_col:

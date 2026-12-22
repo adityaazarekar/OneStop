@@ -303,7 +303,7 @@ class AmazonInScraper(BaseScraper):
         ):
             el = tree.css_first(sel)
             if el:
-                val = el.text(strip=True)
+                val = re.sub(r"_\d+$", "", el.text(strip=True))  # sellers number their options: "Black_61"
                 if val and val.lower() not in ("select", "select color", "select colour"):
                     specs["color"] = val
                     selected_attrs["color"] = {"value": val, "source": "dom_selected", "span": val}

@@ -620,7 +620,7 @@ async def match_or_create(
     if (raw_brand or "").strip().lower() in {"", "generic", "unknown"} and variant and (variant.brand or "").lower() in page_text:
         raw_brand = variant.brand
     brand = (extract_clean_brand(raw_brand, payload.title, domain=payload.url) or "Unknown")[:100]
-    model_name = (payload.title or "")[:80].strip()
+    model_name = (payload.title or "").strip()
     # Guard against "Generic LG ..." prefix bug
     if model_name.lower().startswith("generic ") and brand.lower() != "unknown":
         model_name = model_name[8:].strip()

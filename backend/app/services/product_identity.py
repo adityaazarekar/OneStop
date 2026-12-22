@@ -796,7 +796,7 @@ def _format_diff_badge(attr_key: str, cand_val: str) -> str:
 
 
 # Words that, right after the model number, name a sibling model ("11 Pro XL", "PIC 20 Neo")
-_TIER_AFTER_NUMBER = r"(?:\.0)?\b[\s\-]*((?:(?:pro|max|xl|plus|mini|lite|ultra|neo|wiz|fe|fold)\b[\s\-]*)*)"
+_TIER_AFTER_NUMBER = r"(?:\.0)?\b[\s\-)]*((?:(?:pro|max|xl|plus|mini|lite|ultra|neo|wiz|fe|fold)\b[\s\-]*)*)"
 
 
 def sibling_model_tier(target_title: str, candidate_title: str) -> str | None:
@@ -805,7 +805,8 @@ def sibling_model_tier(target_title: str, candidate_title: str) -> str | None:
     or None when the tiers agree or the two titles do not share a model number.
     Also detects single-letter series suffixes on >=2-digit model numbers (e.g. "OnePlus 13s" vs "OnePlus 13" or "13R").
     """
-    anchor = re.search(r"\b([a-z]?\d{1,4})\b(?!\s*(?:gb|tb|w|watts?|ml|l|kg|g|mm|cm|inch)\b)", target_title.lower())
+    # "3a" too, but not the network in "5G": "Phone (3a) Lite" is not the Phone 3a
+    anchor = re.search(r"\b(?![45]g\b|[48]k\b)([a-z]?\d{1,4}[a-z]?)\b(?!\s*(?:gb|tb|w|watts?|ml|l|kg|g|mm|cm|inch)\b)", target_title.lower())
     if anchor:
         pattern = rf"\b{anchor.group(1)}{_TIER_AFTER_NUMBER}"
         t_hit = re.search(pattern, target_title.lower())

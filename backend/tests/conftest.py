@@ -20,7 +20,7 @@ def _no_live_store_search(monkeypatch):
     async def nothing(query, pincode):
         return []
 
-    async def nothing_adapters(payload, *, pincode=None, exclude_domain=""):
+    async def nothing_adapters(payload, **_):
         return build_query_bundle(payload), [], {}
 
     monkeypatch.setattr(shopping_discovery, "search_stores", nothing)

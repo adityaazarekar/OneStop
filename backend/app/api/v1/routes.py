@@ -264,6 +264,8 @@ async def _run_analysis_pipeline(
         payload.title or "",
         str(payload.variant_specs or {}),
     )
+    # The store search that follows needs the product's real name, so start reading it now
+    parser._in_background(parser.product_card(payload.title or ""))
     offers_task = parser.parse_bank_offers(
         payload.raw_bank_offers or []
     )

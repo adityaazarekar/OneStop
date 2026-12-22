@@ -23,6 +23,7 @@ from app.schemas.extraction import (
     BankOfferRule,
     ExecutiveSummary,
     InvoiceExtracted,
+    ProductCard,
     ReviewScamSignals,
     VariantAttributes,
 )
@@ -37,6 +38,7 @@ LLM_CALL_TIMEOUT_SECONDS = 4.0
 # Tracks runtime LLM availability: None (untested), "ok", or "degraded"
 _llm_health_state: str | None = None
 _BACKGROUND_TASKS: set[asyncio.Task] = set()
+_CARD_TASKS: dict[str, asyncio.Task] = {}  # one request per title, shared by everyone waiting for it
 
 
 def _llm_endpoint() -> tuple[str, str]:
@@ -504,6 +506,43 @@ class LLMParser:
             return cached
         self._in_background(self.parse_variant_attributes(title, specs_text))
         return _deterministic_variant(title, specs_text)
+
+    async def product_card(self, title: str) -> ProductCard | None:
+        """The product's own name, without the marketing words around it. Every word must be in the title,
+        so the model can pick words out but never invent a product. Concurrent callers share one request."""
+        title = " ".join((title or "").split())[:400]
+        if self._client is None or not title:
+            return None
+        key = self._hash(title, "product_card")
+        cached = await self._get_cached(key, ProductCard)
+        if cached:
+            return cached
+        task = _CARD_TASKS.get(key)
+        if task is None:
+            task = _CARD_TASKS[key] = asyncio.create_task(self._read_product_card(key, title))
+            task.add_done_callback(lambda _: _CARD_TASKS.pop(key, None))
+        return await asyncio.shield(task)
+
+    async def _read_product_card(self, key: str, title: str) -> ProductCard | None:
+        prompt = (
+            "This is one product's title from an Indian online store. Return JSON "
+            "{\"brand\",\"model_name\",\"model_number\"}, copying words exactly as the title writes them.\n"
+            "model_name: the name that sets this model apart from the brand's others, without the brand, product type, "
+            "size, capacity, colour, features or marketing words. null if the title names none.\n"
+            "model_number: the manufacturer's code, null if there is none.\n\nTitle: " + title
+        )
+        try:
+            card = await self._call(prompt, ProductCard)
+        except Exception as exc:
+            logger.warning("product_card failed: %s", exc)
+            return None
+        words = set(re.findall(r"[a-z0-9]+", title.lower()))
+        for name in ("brand", "model_name", "model_number"):
+            value = getattr(card, name)
+            if value and not set(re.findall(r"[a-z0-9]+", value.lower())) <= words:
+                setattr(card, name, None)
+        await self._set_cache(key, card)
+        return card
 
     async def review_signals_now(self, reviews: list[str]) -> ReviewScamSignals:
         """Same rule as `variant_attributes_now`, for reviews."""

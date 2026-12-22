@@ -134,7 +134,7 @@ def _gate(cand_title, src_ids, cand_ids, legacy="exact_match", cand_specs=None):
 
     src = ClientPayload(retailer="croma", url="https://www.croma.com/x/p/1", title="Samsung Galaxy S26 5G (256GB, Black)",
                         variant_specs={**SRC_SPECS, **src_ids})
-    cand = ClientPayload(retailer="poorvika", url="https://www.poorvika.com/x/p", title=cand_title,
+    cand = ClientPayload(retailer="poorvika", url="https://www.somephoneshop.in/x/p", title=cand_title,
                          variant_specs={"condition": "new", **(cand_specs or {}), **cand_ids})
     return gate_live_candidate(src, cand, legacy_bucket=legacy)
 

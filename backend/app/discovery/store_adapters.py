@@ -16,14 +16,13 @@ import json
 import logging
 import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 from urllib.parse import quote, quote_plus, urljoin, urlparse
 
 from selectolax.lexbor import LexborHTMLParser as HTMLParser
 
 from app.fetch.guards import server_fetch_refusal
-from app.fetch.orchestrator import get_orchestrator
 from app.fetch.robots import RobotsDisallowedError, ensure_allowed
 from app.schemas.extraction import ClientPayload, StoreCheckStatus, StoreTerminalStatus
 from app.services.product_identity import extract_model_codes, induce_product_identity_sync
@@ -153,6 +152,20 @@ def _extract_color_hint(title: str, specs: dict[str, Any]) -> str:
     return ""
 
 
+def _code_as_written(code: str, title: str) -> str:
+    """The title's own spelling of a normalised model code: "q19fwze" -> "US-Q19FWZE"."""
+    m = re.search(r"(?:\b[A-Za-z]{1,4}-)?\b" + r"[\s./_-]?".join(map(re.escape, code)) + r"\b", title, re.I)
+    return m.group(0) if m else code.upper()
+
+
+def query_variants(qb: QueryBundle) -> list[QueryBundle]:
+    """The searches worth sending to a store: the model number when there is one, the model, and the exact variant
+    (a store with twenty versions of a phone may not list ours on the first page)."""
+    texts = [*qb.identifiers[:1], qb.core_model] if qb.identifiers else [qb.core_model, qb.full_variant]
+    unique = {t.lower(): t for t in reversed(texts) if t}
+    return [replace(qb, core_model=t, model_and_spec=t if t != qb.core_model else qb.model_and_spec) for t in reversed(list(unique.values()))]
+
+
 def build_query_bundle(payload: ClientPayload) -> QueryBundle:
     """Build 3-4 concise, high-recall queries from product identity + variant specs + SKU/GTIN."""
     title = (payload.title or "").strip()
@@ -175,6 +188,8 @@ def build_query_bundle(payload: ClientPayload) -> QueryBundle:
         core = _MARKETING_TAIL_NOISE_RE.sub("", head).strip()[:70]
     if brand and not core.lower().startswith(brand.lower()):
         core = f"{brand} {core}".strip()
+    # "Phone 3a 5G" finds nothing on Flipkart, "Phone 3a" does; the matcher still checks connectivity
+    core = " ".join(re.sub(r"\b[45]G\b", " ", core, flags=re.I).split()) or core
 
     ram = specs.get("ram_gb")
     storage = specs.get("storage_gb")
@@ -203,13 +218,17 @@ def build_query_bundle(payload: ClientPayload) -> QueryBundle:
         val = str(specs.get(key) or "").strip()
         if len(val) >= 5 and val not in ids:
             ids.append(val)
-    for mc in sorted(extract_model_codes(title), key=len, reverse=True):
+    codes = extract_model_codes(title) | {str(c) for c in specs.get("model_codes") or []}
+    for mc in sorted(codes, key=lambda c: (-len(c), c)):
         if len(mc) >= 5 and not _STORE_LOCAL_SKU_RE.match(mc):
-            q_mc = f"{brand} {mc.upper()}".strip()
+            q_mc = f"{brand} {_code_as_written(mc, title)}".strip()
             if q_mc not in ids:
                 ids.append(q_mc)
-    if payload.sku and len(payload.sku) >= 5 and not _STORE_LOCAL_SKU_RE.match(payload.sku):
-        ids.append(f"{brand} {payload.sku}".strip())
+    # A store's own item number ("314520") finds nothing anywhere else
+    if payload.sku and len(payload.sku) >= 5 and payload.sku.lower() in title.lower() and not _STORE_LOCAL_SKU_RE.match(payload.sku):
+        q_sku = f"{brand} {payload.sku}".strip()
+        if q_sku not in ids:
+            ids.append(q_sku)
 
     is_acc = identity.product_type.startswith("accessory_or_part:") or bool(_ACCESSORY_TITLE_RE.search(title))
     cat = _guess_category(f"{core} {title}")
@@ -312,6 +331,13 @@ def parse_flipkart_search_html(html: str, pincode: str | None = None) -> list[di
                         pricing = val.get("pricing") or {}
                         final_p = parse_price_decimal((pricing.get("finalPrice") or {}).get("value"))
                         mrp_p = parse_price_decimal((pricing.get("mrp") or {}).get("value"))
+                        for row in pricing.get("prices") or []:  # Flipkart serves either layout
+                            if not isinstance(row, dict):
+                                continue
+                            if row.get("strikeOff"):
+                                mrp_p = mrp_p or parse_price_decimal(row.get("value"))
+                            else:
+                                final_p = final_p or parse_price_decimal(row.get("value"))
                         raw_url = str(val.get("baseUrl") or val.get("smartUrl") or "").strip()
                         if not full_t or not final_p or final_p <= 0 or not raw_url:
                             continue
@@ -388,8 +414,9 @@ def parse_amazon_search_html(html: str, pincode: str | None = None) -> list[dict
             continue
         if card.css_first(".puis-sponsored-label-text"):
             continue
-        t_el = card.css_first("h2 span")
-        title = t_el.text(strip=True) if t_el else ""
+        # Phones and fashion put the brand in a heading of its own: "Apple" + "iPhone 17 256 GB: ..."
+        headings = list(dict.fromkeys(h.text(strip=True) for h in card.css("h2") if h.text(strip=True)))
+        title = " ".join(headings)
         p_el = card.css_first(".a-price:not(.a-text-price) .a-offscreen")
         price_dec = parse_price_decimal(p_el.text(strip=True) if p_el else None)
         mrp_el = card.css_first(".a-price.a-text-price .a-offscreen")
@@ -450,7 +477,11 @@ def parse_poorvika_next_data(html: str, pincode: str | None = None) -> list[dict
             if doc.get("color"):
                 col_raw = doc["color"]
                 col_str = str(col_raw[0] if isinstance(col_raw, list) and col_raw else col_raw).strip()
-                if col_str:
+                # The filter colour is only a family ("Black"); the name states the real one ("( Obsidian, 12GB-256GB )")
+                named = re.search(r"\(\s*([A-Za-z][A-Za-z ]{2,30}?)\s*,", name)
+                if named:
+                    specs["color"] = named.group(1)
+                elif col_str:
                     specs.setdefault("color", col_str)
             if doc.get("ean"):
                 eans = doc["ean"] if isinstance(doc["ean"], list) else [doc["ean"]]
@@ -604,6 +635,24 @@ def parse_tatacliq_serp_json(data: dict[str, Any], pincode: str | None = None) -
     return hits
 
 
+def parse_croma_search_json(data: dict[str, Any]) -> list[dict[str, Any]]:
+    """Parse Croma's own search response. It states no stock, so hits carry no payload and the page is checked."""
+    hits: list[dict[str, Any]] = []
+    for p in (data or {}).get("products") or []:
+        if not isinstance(p, dict):
+            continue
+        name = " ".join(str(p.get("name") or "").split())
+        price = parse_price_decimal((p.get("price") or {}).get("value"))
+        path = str(p.get("url") or "")
+        if not name or "/p/" not in path or not price or price <= 1:  # delisted items are priced 0.01
+            continue
+        hits.append({
+            "url": urljoin("https://www.croma.com", path), "title": name[:240],
+            "snippet": f"₹{price:,.0f}", "price_hint": price, "source": "store_search",
+        })
+    return hits
+
+
 def parse_snapdeal_search_html(html: str, pincode: str | None = None) -> list[dict[str, Any]]:
     """Parse Snapdeal `/search?keyword=` SSR product cards."""
     tree = HTMLParser(html or "")
@@ -645,6 +694,7 @@ class StoreAdapter:
     store_name: str = "Store"
     domain: str = ""
     categories: tuple[str, ...] = ("all",)
+    several_queries: bool = False  # send every query of `query_variants`, not just the model name
 
     @staticmethod
     def _coerce_bundle(query: str | QueryBundle) -> QueryBundle:
@@ -697,6 +747,7 @@ class AmazonStoreAdapter(StoreAdapter):
     store_id = "amazon_in"
     store_name = "Amazon India"
     domain = "amazon.in"
+    several_queries = True
 
     async def search(self, query: str | QueryBundle, pincode: str | None = None) -> AdapterOutcome:
         qb = self._coerce_bundle(query)
@@ -722,6 +773,7 @@ class FlipkartStoreAdapter(StoreAdapter):
     store_id = "flipkart"
     store_name = "Flipkart"
     domain = "flipkart.com"
+    several_queries = True
 
     async def search(self, query: str | QueryBundle, pincode: str | None = None) -> AdapterOutcome:
         qb = self._coerce_bundle(query)
@@ -749,6 +801,7 @@ class RelianceDigitalAdapter(StoreAdapter):
     store_name = "Reliance Digital"
     domain = "reliancedigital.in"
     categories = ("all", "electronics", "home")
+    several_queries = True
 
     async def search(self, query: str | QueryBundle, pincode: str | None = None) -> AdapterOutcome:
         from app.discovery.store_search import fynd_items_to_hits, reliance_items_from_html
@@ -807,6 +860,7 @@ class VijaySalesAdapter(StoreAdapter):
     store_name = "Vijay Sales"
     domain = "vijaysales.com"
     categories = ("all", "electronics", "home")
+    several_queries = True
     _api_key: str = "bb8ef7667d38c04e8a81c80f4a43a998"
     _site_key: str = "ss-unbxd-aapac-prod-vijaysales-magento33881704883825"
 
@@ -857,6 +911,7 @@ class PoorvikaAdapter(StoreAdapter):
     store_name = "Poorvika"
     domain = "poorvika.com"
     categories = ("all", "electronics")
+    several_queries = True
 
     async def search(self, query: str | QueryBundle, pincode: str | None = None) -> AdapterOutcome:
         qb = self._coerce_bundle(query)
@@ -878,11 +933,11 @@ class TataCliqAdapter(StoreAdapter):
         pin = sanitize_pincode(pincode)
         t0 = time.perf_counter()
         api_url = (
-            "https://www.tatacliq.com/marketplacewebservices/v2/mpl/products/serpsearch"
-            f"?type=category&channel=WEB&pageSize=12&typeID=all&page=0"
-            f"&searchText={quote(qb.core_model)}&isFilter=false&isTextSearch=true"
+            "https://searchbff.tatacliq.com/products/mpl/search"
+            f"?searchText={quote(qb.core_model)}%3Arelevance&isKeywordRedirect=false&isKeywordRedirectEnabled=true"
+            "&channel=WEB&isTextSearch=true&isFilter=false&page=0&isPwa=true&pageSize=20&typeID=all"
         )
-        code, body, err = await _http_get(api_url)
+        code, body, err = await _http_get(api_url, headers={"Referer": "https://www.tatacliq.com/"})
         hits: list[dict[str, Any]] = []
         if code == 200 and not err:
             try:
@@ -953,39 +1008,24 @@ class CromaAdapter(StoreAdapter):
     store_name = "Croma"
     domain = "croma.com"
     categories = ("all", "electronics", "home")
+    several_queries = True
 
     async def search(self, query: str | QueryBundle, pincode: str | None = None) -> AdapterOutcome:
         qb = self._coerce_bundle(query)
         t0 = time.perf_counter()
-        url = f"https://www.croma.com/searchB?q={quote_plus(qb.core_model)}%3Arelevance&text={quote_plus(qb.core_model)}"
-        try:
-            page = await asyncio.wait_for(get_orchestrator().fetch(url, use_browser=False), timeout=8.0)
-        except RobotsDisallowedError:
-            return AdapterOutcome(self.store_id, self.store_name, self.domain, "BLOCKED", "Disallowed by robots.txt", search_url=url)
-        except asyncio.TimeoutError:
-            return AdapterOutcome(self.store_id, self.store_name, self.domain, "TIMEOUT", "Croma search timed out", search_url=url, retryable=True, ms=8000)
-        ms = round((time.perf_counter() - t0) * 1000)
-        if not page.ok:
-            return AdapterOutcome(
-                self.store_id,
-                self.store_name,
-                self.domain,
-                "BLOCKED",
-                "Couldn't check Croma directly (anti-bot challenge); checking product links",
-                search_url=url,
-                retryable=True,
-                ms=ms,
-            )
-        tree = HTMLParser(page.body or "")
+        shown = f"https://www.croma.com/searchB?q={quote_plus(qb.core_model)}%3Arelevance&text={quote_plus(qb.core_model)}"
+        api_url = (
+            f"https://api.croma.com/searchservices/v1/search?currentPage=0&query={quote(qb.core_model)}%3Arelevance"
+            "&fields=FULL&channel=WEB&channelCode=400049&spellOpt=DEFAULT"
+        )
+        code, body, err = await _http_get(api_url, headers={"Referer": "https://www.croma.com/", "Accept": "application/json"})
         hits: list[dict[str, Any]] = []
-        for a in tree.css("a[href*='/p/']"):
-            href = a.attributes.get("href") or ""
-            if "/unboxed/" in href:
-                continue
-            t = a.text(strip=True)
-            if t and len(t) > 5:
-                hits.append({"url": urljoin("https://www.croma.com", href), "title": t[:240], "snippet": "", "source": "store_search"})
-        return self._outcome_from_http(status_code=page.status, err="", hits=hits, search_url=url, t0=t0, is_accessory=qb.is_accessory)
+        if code == 200 and not err:
+            try:
+                hits = parse_croma_search_json(json.loads(body))
+            except ValueError:
+                err = "json_decode_error"
+        return self._outcome_from_http(status_code=code, err=err, hits=hits, search_url=shown, t0=t0, is_accessory=qb.is_accessory)
 
 
 class TataNeuAdapter(StoreAdapter):
@@ -1144,44 +1184,39 @@ async def run_direct_store_adapters(
     *,
     pincode: str | None = None,
     exclude_domain: str = "",
+    qb: QueryBundle | None = None,
+    on_hits=None,
 ) -> tuple[QueryBundle, list[dict[str, Any]], dict[str, AdapterOutcome]]:
-    """Run all active direct store adapters concurrently with bounded per-store timeouts."""
-    qb = build_query_bundle(payload)
+    """Run all active direct store adapters concurrently with bounded per-store timeouts.
+    `on_hits(hits)` receives each store's results as they arrive."""
+    qb = qb or build_query_bundle(payload)
     pin = sanitize_pincode(pincode or payload.pincode)
     adapters = active_direct_adapters(qb, exclude_domain=exclude_domain)
 
-    async def _run_one(adapter: StoreAdapter) -> AdapterOutcome:
+    async def _run_one(adapter: StoreAdapter, bundle: QueryBundle) -> AdapterOutcome:
         t0 = time.perf_counter()
         try:
-            return await asyncio.wait_for(adapter.search(qb, pin), timeout=ADAPTER_TIMEOUT_S + 2.0)
+            out = await asyncio.wait_for(adapter.search(bundle, pin), timeout=ADAPTER_TIMEOUT_S + 2.0)
+            if on_hits and out.hits:
+                on_hits(out.hits)
+            return out
         except asyncio.TimeoutError:
-            return AdapterOutcome(
-                adapter.store_id,
-                adapter.store_name,
-                adapter.domain,
-                "TIMEOUT",
-                f"Timed out checking {adapter.store_name}",
-                retryable=True,
-                ms=round((time.perf_counter() - t0) * 1000),
-            )
+            status, reason = "TIMEOUT", f"Timed out checking {adapter.store_name}"
         except Exception as exc:
             logger.debug("Adapter %s error: %s", adapter.store_id, exc)
-            return AdapterOutcome(
-                adapter.store_id,
-                adapter.store_name,
-                adapter.domain,
-                "PARSE_ERROR",
-                f"Couldn't parse {adapter.store_name} ({type(exc).__name__})",
-                retryable=True,
-                ms=round((time.perf_counter() - t0) * 1000),
-            )
+            status, reason = "PARSE_ERROR", f"Couldn't parse {adapter.store_name} ({type(exc).__name__})"
+        return AdapterOutcome(
+            adapter.store_id, adapter.store_name, adapter.domain, status, reason,
+            retryable=True, ms=round((time.perf_counter() - t0) * 1000),
+        )
 
-    outcomes = await asyncio.gather(*(_run_one(a) for a in adapters))
+    outcomes = await asyncio.gather(
+        *(_run_one(a, b) for a in adapters for b in (query_variants(qb) if a.several_queries else [qb]))
+    )
     all_hits: list[dict[str, Any]] = []
     by_domain: dict[str, AdapterOutcome] = {}
     for out in outcomes:
-        if out.domain:
+        if out.domain and (out.domain not in by_domain or (out.hits and not by_domain[out.domain].hits)):
             by_domain[out.domain] = out
         all_hits.extend(out.hits)
     return qb, all_hits, by_domain
-

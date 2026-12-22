@@ -210,6 +210,14 @@ class VariantAttributes(BaseModel):
         return "" if v is None else str(v)
 
 
+class ProductCard(BaseModel):
+    """What the product is called, read once from the page and used to search other stores."""
+
+    brand: str | None = None
+    model_name: str | None = None
+    model_number: str | None = None
+
+
 class BankOfferRule(BaseModel):
     """Single parsed bank/card offer from raw T&C text."""
 

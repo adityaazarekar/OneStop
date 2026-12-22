@@ -679,7 +679,20 @@ export default function ProductDecisionPage({ params }: PageProps) {
 
   const sortedExact = sortStores(exactRows);
   const sortedClose = sortStores(closeRows);
-  const visibleClose = sortedClose.filter((s) => !s.is_long_tail);
+  // Same model with only its colour or condition left unsaid. It never wins, but it is not "another variant".
+  const isLikelySame = (s: StoreRankingChoice) =>
+    s.store_bucket === "unverified" &&
+    s.in_stock !== false &&
+    s.listed_price > 0 &&
+    !s.price_unconfirmed &&
+    !s.is_grey_import &&
+    !s.title_spec_conflict &&
+    !s.unusually_low_price &&
+    (s.variant_diff_badges || []).length > 0 &&
+    (s.variant_diff_badges || []).every((b) => /^((condition|colour) not confirmed|matched by model name)/i.test(b));
+  const visibleClose = sortedClose
+    .filter((s) => !s.is_long_tail)
+    .sort((a, b) => Number(isLikelySame(b)) - Number(isLikelySame(a)));
   const longTailClose = sortedClose.filter((s) => Boolean(s.is_long_tail));
   const bestUniversalWinner = universalRanking?.ranked_stores?.[0] || null;
   const failedProgress = storeProgress.filter(
@@ -770,7 +783,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
                 {product.brand} · {retailerLabel(primaryListing.retailer)}
                 {!primaryListing.in_stock && " · Out of stock"}
               </div>
-              <h1 className="font-display text-[26px] sm:text-[32px] font-semibold text-text leading-[1.12] tracking-tight">
+              <h1 title={product.model_name} className="line-clamp-2 font-display text-[26px] sm:text-[32px] font-semibold text-text leading-[1.12] tracking-tight">
                 {product.model_name}
               </h1>
               {specPills.length > 0 && (
@@ -1234,12 +1247,13 @@ export default function ProductDecisionPage({ params }: PageProps) {
                               {displayLabel}
                             </span>
                             {isOos && <StatusTag kind="oos" label="Out of stock" compact />}
+                            {isLikelySame(s) && <StatusTag kind="close" label="Probably the same" compact />}
                             {s.unusually_low_price && (
                               <StatusTag kind="unusual" label="Unusually low price" compact />
                             )}
                             {s.is_grey_import && <StatusTag kind="risk" label="Grey import risk" compact />}
                             {s.title_spec_conflict && <StatusTag kind="close" label="Conflicting details" compact />}
-                            {!comparable && !s.unusually_low_price && (
+                            {!comparable && !s.unusually_low_price && !isLikelySame(s) && (
                               <StatusTag kind="not_comparable" label="Not comparable" compact />
                             )}
                           </div>
