@@ -78,11 +78,11 @@ def test_barcode_is_validated_and_padded():
     assert normalize_gtin("ABC123") is None and normalize_gtin(None) is None
 
 
-def test_store_listing_with_another_barcode_is_rejected():
+def test_store_listing_with_another_barcode_cannot_win():
     from app.matching.live_gate import gate_live_candidate
 
     src = SOURCE.model_copy(update={"variant_specs": {"gtin": "4548736132610"}})
     same = ss.fynd_items_to_hits([XM5], "https://www.reliancedigital.in")[0]["_payload"]
     other = same.model_copy(update={"variant_specs": {**same.variant_specs, "gtin": "4548736132627"}})
     assert gate_live_candidate(src, same, legacy_bucket="exact_match").bucket != "rejected"
-    assert gate_live_candidate(src, other, legacy_bucket="exact_match").bucket == "rejected"
+    assert gate_live_candidate(src, other, legacy_bucket="exact_match").bucket == "unverified"

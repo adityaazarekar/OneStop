@@ -110,3 +110,47 @@ def test_flipkart_ram_comes_from_its_own_heading_only():
     parse = FlipkartScraper()._parse_product_page
     assert parse(html % "<h1>REDMI Note 15 5G (Black, 256 GB) (8 GB RAM)</h1>", url).variant_specs["ram_gb"] == 8
     assert "ram_gb" not in parse(html % "<h1>REDMI Note 15 5G (Black, 256 GB)</h1>", url).variant_specs
+
+
+def test_two_word_colour_in_the_title_is_read_whole():
+    src = "Bosch 7 kg Fully Automatic Front Loading Washing Machine, WGA12208IN, Black Grey"
+    specs = {"color": "Black Grey", "condition": "new"}
+    assert _gate(src, specs, src).bucket == "exact_match"
+    assert _gate(src, specs, "Bosch 7 kg Fully Automatic Front Loading Washing Machine, WGA12208IN, Black").bucket != "exact_match"
+    assert _gate(src, specs, "Bosch 7 kg Fully Automatic Front Loading Washing Machine, WGA12208IN, White").bucket != "exact_match"
+
+
+# ── Real titles from the 15-product timing run, 23 Dec 2026 ──
+
+def _live(src_title, cand_title, src_specs=None, prices=(100, 100)):
+    src = ClientPayload(retailer="croma", url="https://www.croma.com/x/p/1", title=src_title, listed_price=prices[0],
+                        variant_specs={"condition": "new", **(src_specs or {})})
+    cand = ClientPayload(retailer="amazon_in", url="https://www.amazon.in/dp/B0X", title=cand_title, listed_price=prices[1])
+    return gate_live_candidate(src, cand, legacy_bucket="exact_match").bucket
+
+
+def test_two_word_colour_inside_a_segment_and_lowercase_5g():
+    specs = {"storage_gb": 256, "ram_gb": 12, "color": "Astral Trail"}
+    title = "OnePlus 13R | Smarter with OnePlus AI (12GB RAM, 256GB Storage {})"
+    assert _live("OnePlus 13R 5g (Astral Trail, 256 GB)", title.format("Astral Trail"), specs) == "exact_match"
+    assert _live("OnePlus 13R 5g (Astral Trail, 256 GB)", title.format("Nebula Noir"), specs) != "exact_match"
+
+
+def test_another_generation_at_another_price_is_not_exact():
+    specs, mine = {"storage_gb": 128, "color": "Blue"}, "Apple iPad Air Wi-Fi (11 Inch, 128GB, Blue)"
+    theirs = "Apple iPad Air M4 2026 11-inch | Wi-Fi | 128GB (MH314HN/A, Blue)"
+    assert _live(mine, theirs, specs, (57990, 83790)) == "unverified"
+    assert _live(mine, theirs, specs, (81990, 83790)) == "exact_match"  # same price: the year alone is no doubt
+
+
+def test_memory_cards_of_different_speed_are_different_products():
+    mine = "SanDisk Ultra 128GB microSDXC UHS-I, 140MB/s R, Memory Card"
+    assert _live(mine, "SanDisk Ultra 128 GB microSDXC 100 MB/s Class 10 UHS-I Memory Card") == "variant_mismatch"
+    assert _live(mine, "SanDisk Ultra 128GB microSDXC UHS-I, 140MB/s R, Memory Card, 10 Y Warranty") == "exact_match"
+
+
+def test_colour_the_model_used_to_supply_is_read_from_the_title():
+    from app.services.llm_parser import _deterministic_variant
+
+    title = "logitech MX Master 3S Wireless Mouse with Thumb Wheel (8000 DPI Adjustable, Multi Device Connectivity, Graphite)"
+    assert _deterministic_variant(title).color == "Graphite"

@@ -14,9 +14,15 @@ import asyncio
 import hashlib
 import json
 import logging
+import multiprocessing
+import os
 import re
+import time
+from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from datetime import datetime, timezone
 from decimal import Decimal
+from functools import partial
 from typing import Any
 from urllib.parse import urlparse
 
@@ -228,7 +234,48 @@ def detect_retailer_key(url: str) -> str:
     return (slug or "generic")[:20]
 
 
-def _aggregator_rejection(html: str, final_url: str) -> str | None:
+_PARSE_POOL: ProcessPoolExecutor | None = None
+
+
+def start_parse_pool(workers: int = 3) -> None:
+    """Parsing a store page is 0.1-0.9s of pure CPU. In one process, 20 stores queue behind each other."""
+    global _PARSE_POOL
+    if _PARSE_POOL is None and (os.cpu_count() or 1) > 2:
+        if "forkserver" in multiprocessing.get_all_start_methods():
+            # Workers fork from one process that has this module loaded, so they share its ~185MB
+            context = multiprocessing.get_context("forkserver")
+            context.set_forkserver_preload([__name__])
+        else:
+            context = multiprocessing.get_context("spawn")
+        _PARSE_POOL = ProcessPoolExecutor(max_workers=min(workers, (os.cpu_count() or 2) - 1), mp_context=context)
+        for _ in range(workers):
+            _PARSE_POOL.submit(_warm_up)
+
+
+def stop_parse_pool() -> None:
+    global _PARSE_POOL
+    if _PARSE_POOL is not None:
+        _PARSE_POOL.shutdown(wait=False, cancel_futures=True)
+        _PARSE_POOL = None
+
+
+def _warm_up() -> None:
+    time.sleep(0.3)  # long enough that every worker starts, instead of one taking all the warm-ups
+
+
+async def _off_loop(fn, *args, **kwargs):
+    """Run a pure parsing function in the pool, or right here when there is none (tests, scripts)."""
+    global _PARSE_POOL
+    if _PARSE_POOL is not None:
+        try:
+            return await asyncio.get_running_loop().run_in_executor(_PARSE_POOL, partial(fn, *args, **kwargs))
+        except BrokenProcessPool:
+            logger.warning("Parse pool died; parsing in-process from now on")
+            _PARSE_POOL = None
+    return fn(*args, **kwargs)
+
+
+async def _aggregator_rejection(html: str, final_url: str) -> str | None:
     """Structural price-comparison/affiliate check for stores we do not already know.
     Returns a tier_info like "aggregator:go_to_store_buttons:4,..." when the page is not a shop."""
     from app.discovery.aggregator import detect_aggregator_page
@@ -237,7 +284,7 @@ def _aggregator_rejection(html: str, final_url: str) -> str | None:
     domain = extract_domain(final_url)
     if any(domain == k or domain.endswith("." + k) for k in DOMAIN_TO_RETAILER) or learned_status(final_url) == "allow":
         return None
-    verdict = detect_aggregator_page(html, final_url)
+    verdict = await _off_loop(detect_aggregator_page, html, final_url)
     if not verdict.is_aggregator:
         return None
     logger.info("Rejected aggregator page %s (score=%s, %s)", final_url, verdict.score, verdict.signals)
@@ -307,6 +354,22 @@ def _page_model_codes(title: str, products: list[dict]) -> list[str]:
         texts.append(str(prod.get("description") or "")[:600])
     text = re.sub(r"<[^>]+>|[\(\)\[\]]", " ", " ".join(texts))
     return sorted(extract_model_codes(text))
+
+
+_BARCODE_RE = re.compile(
+    r"""(?:\bgtin(?:8|12|13|14)?|\bean(?:[ _-]?code)?|\bupc|\bbarcode)(?:\\?["'])?\s*(?:<[^>]{0,120}>|[\s:=,\\"'\[]|value){1,14}(\d{8,14})\b""",
+    re.I,
+)
+
+
+def page_barcode(html: str) -> str | None:
+    """The barcode a page states outside its JSON-LD (Croma, JioMart and Vijay Sales keep it in embedded data).
+
+    None unless every valid barcode on the page is the same one: a second number belongs to another product."""
+    from app.matching.normalize import normalize_gtin
+
+    found = {code for raw in _BARCODE_RE.findall(html) if len(set(raw)) > 2 and (code := normalize_gtin(raw))}
+    return found.pop() if len(found) == 1 else None
 
 
 def _flatten_jsonld_products(items: list[dict]) -> list[dict]:
@@ -695,10 +758,12 @@ def parse_html_to_payload(
     model_codes = _page_model_codes(title, products)
     if model_codes:
         specs["model_codes"] = model_codes
-    # The page's own barcode; the matcher validates it and rejects a listing whose barcode differs
+    # The page's own barcode; the matcher validates it before use
     barcode = next((products[0].get(k) for k in ("gtin13", "gtin", "gtin12", "gtin14", "gtin8") if products and products[0].get(k)), None)
     if barcode:
         specs["gtin"] = str(barcode)
+    elif found := page_barcode(html):
+        specs["page_barcode"] = found  # weaker evidence: may confirm a match, never counts against one
 
     return ClientPayload(
         retailer=retailer,
@@ -1027,12 +1092,12 @@ async def extract_from_url(
     while page.ok:
         if is_blocked_non_retailer_domain(page.final_url):
             return None, "blocked_non_retailer"
-        if agg := _aggregator_rejection(page.body, page.final_url):
+        if agg := await _aggregator_rejection(page.body, page.final_url):
             return None, agg
         read_any = True
         label = ("cached_" if page.from_cache else "") + _TIER_LABELS[page.tier]
-        payload = parse_html_to_payload(page.body, page.final_url, extraction_tier=label,
-                                        require_transactional_signals=require_transactional)
+        payload = await _off_loop(parse_html_to_payload, page.body, page.final_url, extraction_tier=label,
+                                  require_transactional_signals=require_transactional)
         if payload and payload.listed_price and payload.listed_price > 0 \
                 and not is_generic_or_invalid_listing(payload.title, payload.listed_price, payload.url)[0]:
             await orch.confirm(page)

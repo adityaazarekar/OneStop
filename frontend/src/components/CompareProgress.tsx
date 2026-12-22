@@ -31,7 +31,7 @@ export interface StoreProgress {
   quick?: boolean;
 }
 
-export type ComparePhase = "idle" | "running" | "done" | "error";
+export type ComparePhase = "idle" | "running" | "late" | "done" | "error"; // late: results shown, slow stores still coming
 
 interface Props {
   phase: ComparePhase;
@@ -146,6 +146,7 @@ export function CompareProgress({
   const priced = stores.filter((s) => s.status === "found");
   const closeCount = stores.filter((s) => s.status === "different_variant" || s.status === "unconfirmed" || s.status === "out_of_stock").length;
   const failedCount = stores.filter((s) => s.status === "blocked" || s.status === "timeout" || s.status === "no_price").length;
+  const stillChecking = phase === "late" ? stores.length - settled.length : 0;
   const percent = stores.length ? Math.round((settled.length / stores.length) * 100) : 0;
 
   const headline =
@@ -161,12 +162,12 @@ export function CompareProgress({
             ? "Finishing up…"
             : "Searching for stores that sell this…"
         : priced.length
-          ? `Checked ${stores.length} stores in ${seconds(elapsedMs)}${
+          ? `Checked ${stores.length - stillChecking} stores in ${seconds(elapsedMs)}${
               cheapest ? ` · cheapest exact: ${cheapest.store} ${formatINR(cheapest.price)}` : ""
             }`
           : closeCount > 0
-            ? `Checked ${stores.length} stores in ${seconds(elapsedMs)} · ${closeCount} close/OOS match${closeCount === 1 ? "" : "es"}${failedCount ? ` · ${failedCount} couldn't check` : ""}`
-            : `Checked ${stores.length} stores in ${seconds(elapsedMs)} · ${failedCount ? `${failedCount} couldn't check` : "no other listings found"}`;
+            ? `Checked ${stores.length - stillChecking} stores in ${seconds(elapsedMs)} · ${closeCount} close/OOS match${closeCount === 1 ? "" : "es"}${failedCount ? ` · ${failedCount} couldn't check` : ""}`
+            : `Checked ${stores.length - stillChecking} stores in ${seconds(elapsedMs)} · ${failedCount ? `${failedCount} couldn't check` : "no other listings found"}`;
 
   return (
     <div className="rounded-[12px] border border-border bg-surface overflow-hidden animate-fade-in-up">
@@ -182,7 +183,12 @@ export function CompareProgress({
           ) : (
             <Check strokeWidth={2} className="h-4 w-4 flex-shrink-0 text-accent animate-scale-in" />
           )}
-          <span className="text-[14px] font-medium text-text">{headline}</span>
+          <span className="text-[14px] font-medium text-text">
+            {headline}
+            {stillChecking > 0 && (
+              <span className="text-muted"> · {stillChecking} slower store{stillChecking === 1 ? "" : "s"} still loading</span>
+            )}
+          </span>
         </span>
         <span className="flex flex-shrink-0 items-center gap-2 text-[12px] text-muted">
           {running && <span className="money">{seconds(elapsedMs)}</span>}

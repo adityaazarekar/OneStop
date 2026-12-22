@@ -22,7 +22,9 @@ from urllib.parse import urlparse
 
 from app.matching.comparator import decide
 from app.matching.contracts import Attr, AttrDiff, AttrKind, Evidence, Source, VariantSpec, Verdict
+from app.matching.normalize import normalize_gtin
 from app.matching.spec_builder import build_variant_spec
+from app.matching.variant_comparison import title_names_colour
 
 # Store-local identifiers: another store never shows Amazon's ASIN, so "not stated" is not doubt.
 _STORE_LOCAL_ATTRS = frozenset({"asin", "fsn"})
@@ -130,11 +132,16 @@ def _read_colour_named_like_source(src: VariantSpec, cand: VariantSpec, payload:
 
     It must be a whole part of the title, so "Black" is not found in "Black Titanium"."""
     wanted = src.attrs.get("color")
-    if wanted is None or not wanted.raw or "color" in cand.attrs:
+    if wanted is None or not wanted.raw:
+        return cand
+    # A colour read from the title may be cut short ("Black" out of "Black Grey"); one the page selected stands.
+    if "color" in cand.attrs and cand.attrs["color"].evidence.source != Source.TITLE_PARSE:
         return cand
     parts = re.split(r"\s*[,;/|()\[\]]\s*|\s+[-–—]\s+", (getattr(payload, "title", "") or ""))
     name = " ".join(wanted.raw.casefold().split())
     hit = next((p for p in parts if " ".join(p.casefold().split()) == name), None)
+    if hit is None and title_names_colour(getattr(payload, "title", "") or "", wanted.raw):
+        hit = wanted.raw
     if hit is None:
         return cand
     colour = wanted.model_copy(
@@ -172,6 +179,35 @@ def _variant_note(diffs: list[AttrDiff], legacy_badges: list[str], src: VariantS
     return " · ".join(notes) or None
 
 
+_VERSION_RE = re.compile(r"\b(20[12]\d|\d{1,2}(?:st|nd|rd|th)\s+gen)", re.I)
+_TRANSFER_SPEED_RE = re.compile(r"\b(\d{2,5})\s*MB(?:/s|ps)\b", re.I)
+
+
+def _title_doubts(source_payload: Any, cand_payload: Any) -> tuple[str | None, str | None]:
+    """(difference, doubt) that only the two titles together show.
+
+    Difference: both state a transfer speed and none agree (a 100MB/s and a 140MB/s card are different products).
+    Doubt: one names a model year or generation the other does not, and the prices are over 25% apart."""
+    a, b = (getattr(p, "title", "") or "" for p in (source_payload, cand_payload))
+    mine, theirs = set(_TRANSFER_SPEED_RE.findall(a)), set(_TRANSFER_SPEED_RE.findall(b))
+    if mine and theirs and not mine & theirs:
+        return f"Speed: {max(theirs, key=int)}MB/s (you picked {max(mine, key=int)}MB/s)", None
+    mine, theirs = ({v.lower() for v in _VERSION_RE.findall(t)} for t in (a, b))
+    p, q = (float(getattr(x, "listed_price", None) or 0) for x in (source_payload, cand_payload))
+    if mine != theirs and not mine & theirs and p > 0 and q > 0 and max(p, q) / min(p, q) > 1.25:
+        return None, f"Version not confirmed: {', '.join(sorted(theirs or mine))} is named on one page only"
+    return None, None
+
+
+def _barcodes(src: VariantSpec, cand: VariantSpec, source_payload: Any, cand_payload: Any) -> tuple[bool, bool]:
+    """(same, different). "Different" needs a barcode in both pages' structured product data."""
+    def scanned(payload: Any) -> str | None:
+        return normalize_gtin((getattr(payload, "variant_specs", None) or {}).get("page_barcode"))
+
+    a, b = src.gtin or scanned(source_payload), cand.gtin or scanned(cand_payload)
+    return bool(a and a == b), bool(src.gtin and cand.gtin and src.gtin != cand.gtin)
+
+
 def gate_live_candidate(
     source_payload: Any,
     cand_payload: Any,
@@ -179,7 +215,11 @@ def gate_live_candidate(
     legacy_bucket: str,
     legacy_badges: list[str] | None = None,
 ) -> GateResult:
-    """Return the final bucket for one store listing. Never upgrades the legacy verdict."""
+    """Return the final bucket for one store listing.
+
+    Only an equal barcode can raise the legacy verdict, and only from "unverified": it confirms what a page leaves
+    out, never a stated difference. A different barcode cannot win, but is not proof of another product
+    (regional packs and revisions get their own), so it does not reject."""
     legacy_badges = list(legacy_badges or [])
     if legacy_bucket == "rejected":
         return GateResult("rejected", legacy_badges, ["legacy_rejected"])
@@ -188,6 +228,9 @@ def gate_live_candidate(
     cand = build_variant_spec(_as_payload(cand_payload))
     # Identity is the legacy matcher's job; compare attributes only.
     neutral = {"brand": None, "product_type": None, "core_model": "x"}
+    same_barcode, other_barcode = _barcodes(src, cand, source_payload, cand_payload)
+    if other_barcode:
+        neutral["gtin"] = None
     src = src.model_copy(update=neutral)
     cand = cand.model_copy(update=neutral)
     cand = _assume_new_at_established_retailer(src, cand, cand_payload)
@@ -195,12 +238,18 @@ def gate_live_candidate(
     dec = decide(src, cand)
 
     if dec.bucket.value == "rejected":
-        # Only a GTIN difference can reject here (identity fields are neutralised).
         return GateResult("rejected", legacy_badges, list(dec.reasons))
 
     mismatches = [d for d in dec.diffs if d.verdict == Verdict.MISMATCH]
     unknowns = [d for d in dec.diffs if d.verdict == Verdict.UNKNOWN and d.name not in _STORE_LOCAL_ATTRS]
     gtin_conflict = "gtin_collision_suspect" in dec.reasons
+    reasons = list(dec.reasons)
+    if same_barcode and not mismatches and not gtin_conflict and "pack_config_differs" not in dec.reasons:
+        # A refurbished unit keeps the barcode of the new one, so condition still has to be stated
+        unknowns = [d for d in unknowns if d.name == "condition"]
+        reasons.append("same_barcode")
+        if legacy_bucket == "unverified" and not legacy_badges and not unknowns:
+            legacy_bucket = "exact_match"
 
     if gtin_conflict:
         bucket = "unverified"
@@ -208,6 +257,9 @@ def gate_live_candidate(
         bucket = "variant_mismatch"
     elif unknowns:
         bucket = "unverified"
+    elif other_barcode:
+        bucket = "unverified"
+        reasons.append("gtin_differs")
     else:
         bucket = legacy_bucket
 
@@ -221,10 +273,19 @@ def gate_live_candidate(
             badges.append(b)
     if gtin_conflict and "Barcode conflicts with listed specs" not in badges:
         badges.append("Barcode conflicts with listed specs")
+    if other_barcode and bucket == "unverified":
+        badges.append("Barcode differs from your page")
     note = None
-    if bucket in ("variant_mismatch", "unverified") and not gtin_conflict and "pack_config_differs" not in dec.reasons:
+    difference, doubt = _title_doubts(source_payload, cand_payload)
+    if difference:
+        bucket = "variant_mismatch"
+        badges.append(difference)
+    elif doubt and not same_barcode and bucket in ("exact_match", "lesser_known_store"):
+        bucket = "unverified"
+        badges.append(doubt)
+    if bucket in ("variant_mismatch", "unverified") and not (gtin_conflict or difference or doubt or other_barcode) and "pack_config_differs" not in dec.reasons:
         note = _variant_note(mismatches + unknowns, legacy_badges, src)
-    return GateResult(bucket, badges, list(dec.reasons), note)
+    return GateResult(bucket, badges, reasons, note)
 
 
 def title_variant_alignment(source_payload: Any, url: str, title: str) -> int:

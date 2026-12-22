@@ -81,6 +81,9 @@ _INTERNAL_SPEC_KEYS = {
     "eta",
     "unit_price_inr",
     "unit_price_label",
+    # Barcodes are judged in matching/live_gate.py, which knows when a difference counts
+    "gtin",
+    "page_barcode",
 }
 
 # Known major multi-category marketplaces & national chains (non-niche)

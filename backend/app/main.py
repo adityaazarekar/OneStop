@@ -19,6 +19,7 @@ from app.api.v1.savings import require_admin
 from app.fetch.orchestrator import close_orchestrator, get_orchestrator
 from app.scrapers.base_scraper import close_scraper_sessions
 from app.services.llm_parser import get_llm_parser, get_llm_status
+from app.services.universal_scraper import start_parse_pool, stop_parse_pool
 
 logger = logging.getLogger(__name__)
 
@@ -45,7 +46,9 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
         await get_llm_parser()
     except Exception as exc:
         logger.warning("LLMParser startup preload skipped: %s", exc)
+    start_parse_pool()
     yield
+    stop_parse_pool()
     await close_scraper_sessions()
     await close_orchestrator()  # browser pool, pinned sessions
 

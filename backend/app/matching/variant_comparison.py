@@ -123,6 +123,13 @@ def _fmt_gb(gb: int | float | None) -> str | None:
     return f"{val}GB"
 
 
+def title_names_colour(title: str, colour: str) -> bool:
+    """A colour of two or more words ("Astral Trail") counts anywhere in a title. One word must stand alone
+    between separators, because "Black" is also part of "Black Titanium"."""
+    words = colour.split()
+    return len(words) > 1 and re.search(r"\b" + r"\s+".join(map(re.escape, words)) + r"\b", title, re.I) is not None
+
+
 def _extract_marketing_colour(title: str, specs: dict[str, Any] | None = None) -> str | None:
     s = specs or {}
     sel = s.get("selected_attrs") or {}
@@ -337,6 +344,8 @@ def compare_normalized_listings(source_payload: ClientPayload, cand_payload: Cli
             unconfirmed_attrs.append("storage")
             penalty += 10
 
+    if src.colour and not cand.colour and title_names_colour(cand_payload.title or "", src.colour):
+        cand.colour = src.colour
     if src.colour:
         if cand.colour:
             s_c = src.colour.lower()

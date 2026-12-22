@@ -258,16 +258,16 @@ async def _run_analysis_pipeline(
 
     parser = await get_llm_parser()
 
-    # Concurrently parse variant, bank offers, and review signals (bounded with 4s timeout & deterministic fallbacks)
+    # Nothing here waits for a model: rules answer now, the model's reading is cached for the next view
     t_llm0 = time.perf_counter()
-    variant_task = parser.parse_variant_attributes(
+    variant_task = parser.variant_attributes_now(
         payload.title or "",
         str(payload.variant_specs or {}),
     )
     offers_task = parser.parse_bank_offers(
         payload.raw_bank_offers or []
     )
-    reviews_task = parser.analyze_reviews(
+    reviews_task = parser.review_signals_now(
         payload.recent_reviews or []
     )
     variant_res, offers_res, reviews_res = await asyncio.gather(
@@ -1270,6 +1270,7 @@ async def get_product_details(
             current_seller=seller_report.recommended_seller or cheapest_listing.seller_name,
             current_peace_of_mind=cheapest_listing.trust_score,
             current_confirmed=_is_confirmed(cheapest_listing),
+            current_in_stock=cheapest_listing.in_stock is not False,
             competitors=[],
             existing_listings=listing_snaps,
             user_cards=wallet_cards,

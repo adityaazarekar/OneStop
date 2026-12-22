@@ -36,11 +36,19 @@ LLM_CALL_TIMEOUT_SECONDS = 4.0
 
 # Tracks runtime LLM availability: None (untested), "ok", or "degraded"
 _llm_health_state: str | None = None
+_BACKGROUND_TASKS: set[asyncio.Task] = set()
+
+
+def _llm_endpoint() -> tuple[str, str]:
+    """(base_url, api_key). "gemini-..." goes straight to Google; anything else goes through OpenRouter."""
+    if settings.openrouter_model.startswith("gemini-"):
+        return "https://generativelanguage.googleapis.com/v1beta/openai/", settings.gemini_api_key
+    return "https://openrouter.ai/api/v1", settings.openrouter_api_key
 
 
 def get_llm_status() -> str:
     """Return 'no_key', 'ok', or 'degraded' for /health reporting."""
-    if not settings.openrouter_api_key:
+    if not _llm_endpoint()[1]:
         return "no_key"
     if _llm_health_state == "degraded":
         return "degraded"
@@ -235,6 +243,7 @@ def _deterministic_bank_offers(raw_texts: list[str]) -> list[BankOfferRule]:
 
 def _deterministic_variant(title: str, specs_text: str = "") -> VariantAttributes:
     """Instant regex parser for product specs when LLM is offline/slow."""
+    from app.matching.variant_comparison import _extract_marketing_colour
     from app.services.product_matcher import extract_clean_brand
 
     combined = f"{title} {specs_text}"
@@ -253,7 +262,7 @@ def _deterministic_variant(title: str, specs_text: str = "") -> VariantAttribute
         model_name=title[:80].strip(),
         ram_gb=int(ram_m.group(1)) if ram_m else None,
         storage_gb=storage,
-        color=color_m.group(1) if color_m else None,
+        color=_extract_marketing_colour(title) or (color_m.group(1) if color_m else None),
         condition="new",
     )
 
@@ -340,15 +349,17 @@ class LLMParser:
 
     @staticmethod
     def _build_client():
-        if not settings.openrouter_api_key:
-            logger.warning("OPENROUTER_API_KEY not set — LLM parsing disabled")
+        base_url, api_key = _llm_endpoint()
+        if not api_key:
+            logger.warning("No API key for the configured LLM — LLM parsing disabled")
             return None
         from openai import AsyncOpenAI
 
         return AsyncOpenAI(
-            base_url="https://openrouter.ai/api/v1",
-            api_key=settings.openrouter_api_key,
-            timeout=LLM_CALL_TIMEOUT_SECONDS,  # 4-second hard limit on any OpenRouter HTTP call
+            base_url=base_url,
+            api_key=api_key,
+            max_retries=0,
+            timeout=LLM_CALL_TIMEOUT_SECONDS,  # 4-second hard limit on any LLM HTTP call
         )
 
     # ── Cache ────────────────────────────────
@@ -460,7 +471,7 @@ class LLMParser:
             return cached
 
         fallback = _deterministic_variant(title, specs_text)
-        if not settings.openrouter_api_key or self._client is None:
+        if not _llm_endpoint()[1] or self._client is None:
             logger.info("parse_variant_attributes: llm_mode=fallback reason=no_key")
             return fallback
 
@@ -473,6 +484,10 @@ class LLMParser:
         )
         try:
             result = await self._call(prompt, VariantAttributes, timeout=LLM_CALL_TIMEOUT_SECONDS)
+            # What the rules read stands; the model only adds what they could not read.
+            for field in ("ram_gb", "storage_gb", "color"):
+                if getattr(fallback, field) is not None:
+                    setattr(result, field, getattr(fallback, field))
             await self._set_cache(key, result)
             logger.info("parse_variant_attributes: llm_mode=llm cache_hit=false")
             return result
@@ -480,6 +495,34 @@ class LLMParser:
             logger.warning("parse_variant_attributes: llm_mode=fallback reason=%s", exc)
             await self._set_cache(key, fallback, ttl=300)
             return fallback
+
+    async def variant_attributes_now(self, title: str, specs_text: str = "") -> VariantAttributes:
+        """Never waits for the model: its cached reading, or the rules while the model reads in the background."""
+        input_text = f"Title: {title[:160]}\nSpecs: {specs_text[:300]}"
+        cached = await self._get_cached(self._hash(input_text, "variant_attr"), VariantAttributes)
+        if cached:
+            return cached
+        self._in_background(self.parse_variant_attributes(title, specs_text))
+        return _deterministic_variant(title, specs_text)
+
+    async def review_signals_now(self, reviews: list[str]) -> ReviewScamSignals:
+        """Same rule as `variant_attributes_now`, for reviews."""
+        bounded = [r.strip()[:150] for r in reviews[:3] if r.strip()]
+        if not bounded:
+            return ReviewScamSignals()
+        cached = await self._get_cached(self._hash("\n---\n".join(bounded), "review_scam"), ReviewScamSignals)
+        if cached:
+            return cached
+        self._in_background(self.analyze_reviews(reviews))
+        return _deterministic_reviews(bounded)
+
+    def _in_background(self, coro) -> None:
+        if self._client is None:
+            coro.close()
+            return
+        task = asyncio.create_task(coro)
+        _BACKGROUND_TASKS.add(task)  # the loop keeps only a weak reference
+        task.add_done_callback(_BACKGROUND_TASKS.discard)
 
     # ── 3. Review Scam Analysis ──────────────
 
@@ -497,7 +540,7 @@ class LLMParser:
             return cached
 
         fallback = _deterministic_reviews(bounded_reviews)
-        if not settings.openrouter_api_key or self._client is None:
+        if not _llm_endpoint()[1] or self._client is None:
             logger.info("analyze_reviews: llm_mode=fallback reason=no_key")
             return fallback
 
@@ -529,7 +572,7 @@ class LLMParser:
             return cached
 
         fallback = _deterministic_invoice(invoice_text)
-        if not settings.openrouter_api_key or self._client is None:
+        if not _llm_endpoint()[1] or self._client is None:
             logger.info("parse_invoice: llm_mode=fallback reason=no_key")
             return fallback
 

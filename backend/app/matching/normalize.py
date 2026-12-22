@@ -395,7 +395,7 @@ def parse_pack_and_quantity(
         found = {
             normalize_quantity(f"{m.group(1)} {m.group(2)}", "unit_size")
             for m in _EMBEDDED_QTY_RE.finditer(stripped)
-            if not re.fullmatch(r"[45]\s*G", m.group(0))  # cellular 4G/5G is not grams
+            if not re.fullmatch(r"[45]\s*G|[45]g", m.group(0))  # cellular 4G/5G/5g is not grams ("5 g" is)
         }
         found.discard((None, None, None))
         if len(found) == 1:

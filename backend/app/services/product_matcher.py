@@ -614,9 +614,13 @@ async def match_or_create(
     Match payload to a canonical product, creating one if needed.
     Returns (product, listing, match_confidence).
     """
-    raw_brand = (variant.brand if variant else None) or payload.brand
+    # The page wins. A model may only fill a gap, and only with words the listing itself contains.
+    page_text = f"{payload.title} {payload.variant_specs or ''}".lower()
+    raw_brand = payload.brand
+    if (raw_brand or "").strip().lower() in {"", "generic", "unknown"} and variant and (variant.brand or "").lower() in page_text:
+        raw_brand = variant.brand
     brand = (extract_clean_brand(raw_brand, payload.title, domain=payload.url) or "Unknown")[:100]
-    model_name = ((variant.model_name if variant and variant.model_name else payload.title) or payload.title).strip()
+    model_name = (payload.title or "")[:80].strip()
     # Guard against "Generic LG ..." prefix bug
     if model_name.lower().startswith("generic ") and brand.lower() != "unknown":
         model_name = model_name[8:].strip()
@@ -637,7 +641,10 @@ async def match_or_create(
             ("screen_size_inches", variant.screen_size_inches),
             ("condition", variant.condition),
         ):
-            if v is not None:
+            if v is None or specs.get(k) not in (None, ""):
+                continue
+            stated = re.search(rf"(?<![\w.]){re.escape(f'{v:g}' if isinstance(v, (int, float)) else str(v).lower())}(?![\d.])", page_text)
+            if stated or (k == "condition" and v == "new"):
                 specs[k] = v
 
     # Sanitize seller before persisting

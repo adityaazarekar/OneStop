@@ -227,7 +227,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
     const finish = (phase: ComparePhase) => {
       setElapsedMs(performance.now() - startedRef.current);
       setStorePhase(phase);
-      esRef.current?.close();
+      if (phase !== "late") esRef.current?.close();
     };
 
     const upsert = (next: StoreProgress) =>
@@ -273,6 +273,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
 
       on("progress", (d) => {
         if (d.stage === "searching") setSearchMessage(d.message);
+        if (d.stage === "results_ready") finish("late");
         if (d.stage === "stores_found") {
           setStoresListed(true);
           d.stores.forEach((s: { domain: string; label: string }) =>
@@ -335,7 +336,8 @@ export default function ProductDecisionPage({ params }: PageProps) {
           price_unconfirmed: Boolean(q.price_unconfirmed),
           raw_bank_offers: q.raw_bank_offers || [],
         };
-        setLiveStores((prev) => (prev.some((s) => s.url === row.url) ? prev : [...prev, row]));
+        // One row per store: a better page of the same store replaces the first one found
+        setLiveStores((prev) => [...prev.filter((s) => s.url !== row.url && s.retailer !== row.retailer), row]);
       });
 
       on("quick_commerce_quote", (d) => {
@@ -431,7 +433,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
             s.eta_label && !s.eta_label.toLowerCase().includes("not stated") ? s.eta_label : null,
         }))
       : product.listings
-          .filter((l) => (l.current_listed_price || l.listed_price || 0) > 0)
+          .filter((l) => l.in_stock !== false && (l.current_listed_price || l.listed_price || 0) > 0)
           .slice(0, 6)
           .map((l) => ({
             store: l.retailer,
@@ -442,7 +444,10 @@ export default function ProductDecisionPage({ params }: PageProps) {
             delivery_estimate: null,
           }));
 
-    if (!fallbackListings.length) return;
+    if (!fallbackListings.length) {
+      setUniversalRanking(null);
+      return;
+    }
 
     let cancelled = false;
     setUniversalLoading(true);
@@ -820,6 +825,27 @@ export default function ProductDecisionPage({ params }: PageProps) {
       {(() => {
         const bw = bestUniversalWinner;
         const br = bw?.best_route;
+        // Never recommend a store that cannot sell it
+        if (primaryListing.in_stock === false && (!bw || exactRows.length === 0)) {
+          const other = sortedExact[0];
+          return (
+            <Card className="p-5 sm:p-6 space-y-2 rounded-[18px]">
+              <StatusTag kind="oos" label="Out of stock" compact />
+              <p className="font-display text-[20px] sm:text-[23px] font-semibold text-text leading-snug">
+                {other
+                  ? `In stock at ${other.store_name} for ${formatINR(other.listed_price)}`
+                  : `Out of stock on ${retailerLabel(primaryListing.retailer)}`}
+              </p>
+              <p className="text-[13px] text-muted">
+                {other
+                  ? `${retailerLabel(primaryListing.retailer)} lists it at ${formatINR(todayPrice)} but cannot deliver it now.`
+                  : streamingStores
+                    ? "Looking for another store that has it…"
+                    : "No other store is confirmed to have this exact product in stock. The closest listings are below."}
+              </p>
+            </Card>
+          );
+        }
         const recStoreLabel = bw
           ? bw.store_display
           : retailerLabel(product.recommendation?.best_store || bestStoreName);
@@ -841,7 +867,12 @@ export default function ProductDecisionPage({ params }: PageProps) {
                 `Open ${recStoreLabel} and confirm the exact variant and pincode ${pinOk ? pincode : "delivery date"}.`,
                 `Pay ${formatINR(recPayNow)} at checkout${br!.guaranteed_cashback_inr > 0 ? ` — ${formatINR(br!.guaranteed_cashback_inr)} returns as statement credit` : ""}${br!.wallet_cashback_inr > 0 ? ` — ${formatINR(br!.wallet_cashback_inr)} returns as Amazon Pay balance` : ""}${br!.estimated_rewards_inr > 0 ? ` — earn ${br!.points_earned.toLocaleString("en-IN")} ${br!.unit_name} (≈ ${formatINR(br!.estimated_rewards_inr)})` : ""}.`,
               ]
-            : (product.recommendation?.steps || []).map((st) =>
+            : bw
+              ? [
+                  `Open ${recStoreLabel} and confirm the exact variant, seller and delivery date.`,
+                  "Check your checkout page for card or coupon offers before paying.",
+                ]
+              : (product.recommendation?.steps || []).map((st) =>
                 st.replace(/\bamazon_in\b/g, "Amazon.in").replace(/\bvijaysales\b/g, "Vijay Sales").replace(/\bjiomart\b/g, "JioMart")
               );
 

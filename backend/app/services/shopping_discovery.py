@@ -74,6 +74,9 @@ DISCOVERY_CACHE_TTL_SECONDS = 6 * 60 * 60  # 6 hours
 DISCOVERY_BUDGET_SECONDS = 40.0
 # One slow store must not hold its progress chip until the whole budget runs out
 PER_STORE_TIMEOUT_SECONDS = 25.0
+# The page stops waiting here and shows what it has; slower stores still join when they finish
+RESULTS_READY_SECONDS = 8.0
+MAX_BROWSER_STORES = 10
 LISTING_PATH_RE = re.compile(r"/(?:collections?/[^/]+/?$|collections?/?$|c/|brands?/)")
 
 NON_SHOPPING_HOSTS = BLOCKED_NON_RETAILER_DOMAINS
@@ -339,9 +342,10 @@ async def _query_searxng(
 
 
 async def _query_serper_organic(
-    payload: ClientPayload, query: str, qb: QueryBundle | None = None
+    payload: ClientPayload, query: str, qb: QueryBundle | None = None, on_hits=None
 ) -> list[dict[str, Any]]:
-    """Google organic results via Serper using concise multi-query bundles (never raw 20-word marketing titles)."""
+    """Google organic results via Serper using concise multi-query bundles (never raw 20-word marketing titles).
+    `on_hits(hits)` receives each query's results as they arrive."""
     if not settings.serper_api_key:
         return []
     bundle = qb or build_query_bundle(payload)
@@ -371,12 +375,13 @@ async def _query_serper_organic(
             if resp.status_code != 200:
                 logger.warning("Serper search returned %s", resp.status_code)
                 return
+            found: list[dict[str, Any]] = []
             for item in resp.json().get("organic") or []:
                 snippet = item.get("snippet", "") or ""
                 rich_price = parse_price_decimal(item.get("price")) or parse_price_decimal(
                     (re.search(r"(?:₹|Rs\.?|INR)\s*([0-9][0-9,]{2,7})", snippet) or [None, None])[1]
                 )
-                out.append(
+                found.append(
                     {
                         "url": item.get("link", ""),
                         "title": item.get("title", ""),
@@ -385,6 +390,9 @@ async def _query_serper_organic(
                         "source": "serper",
                     }
                 )
+            out.extend(found)
+            if on_hits:
+                on_hits(found)
         except Exception as exc:
             logger.warning("Serper search failed: %s", exc)
 
@@ -651,59 +659,12 @@ async def discover_stores(
     current_domain = extract_domain(payload.url)
     clean_brand = extract_clean_brand(payload.brand, payload.title, domain=payload.url)
     target_codes = extract_model_codes(payload.title)
-    searx_hits, serper_hits, legacy_store_hits, (_, adapter_hits, adapter_outcomes) = await asyncio.gather(
-        _query_searxng(query, max_results=20, brand=clean_brand, model_codes=target_codes),
-        _query_serper_organic(payload, query, qb=qb),
-        search_stores(query, payload.pincode),
-        run_direct_store_adapters(payload, pincode=payload.pincode, exclude_domain=current_domain),
-    )
-
-    combined = adapter_hits + legacy_store_hits + serper_hits + searx_hits
-    ranked_candidates = select_diverse_candidates(
-        combined,
-        current_domain,
-        brand=clean_brand,
-        max_stores=max_stores,
-        model_codes=target_codes,
-        source_payload=payload,
-        query=payload.title,
-    )
-
     quotes: list[CompetitorQuote] = []
+    quote_by_domain: dict[str, CompetitorQuote] = {}
     confirm_links: list[ConfirmLink] = []
-    status_by_domain: dict[str, StoreCheckStatus] = {
-        dom: out.to_check_status() for dom, out in adapter_outcomes.items()
-    }
+    status_by_domain: dict[str, StoreCheckStatus] = {}
     rejected_count = 0
     errors: list[str] = []
-    stores = [
-        {"domain": extract_root_domain(c["url"]), "label": store_label(c["url"])} for c in ranked_candidates
-    ]
-    # Include direct adapters that finished without candidates (e.g. BLOCKED / NOT_LISTED) in the progress roster
-    cand_domains = {s["domain"] for s in stores}
-    extra_progress_stores = [
-        {"domain": dom, "label": st.store_name}
-        for dom, st in status_by_domain.items()
-        if dom and dom not in cand_domains
-    ]
-    await _emit("stores_found", {"stores": stores + extra_progress_stores})
-    for dom, st in list(status_by_domain.items()):
-        if dom and dom not in cand_domains:
-            if st.status == "BLOCKED":
-                errors.append(f"{dom}: {st.reason}")
-            await _emit(
-                "store_done",
-                {
-                    "domain": dom,
-                    "label": st.store_name,
-                    "status": _ui_progress_status(st.status),
-                    "terminal_status": st.status,
-                    "reason": st.reason,
-                    "retryable": st.retryable,
-                    "search_url": st.search_url,
-                    "price": None,
-                },
-            )
 
     def _record_domain_status(
         domain: str,
@@ -733,6 +694,7 @@ async def discover_stores(
         nonlocal rejected_count
         url = cand["url"]
         dom = store["domain"]
+        earlier = quote_by_domain.get(dom)  # set when a better page of the same store is checked afterwards
         hit_title = cand.get("title") or ""
         url_codes = _codes_in(urlparse(url).path, hit_title)
 
@@ -744,6 +706,8 @@ async def discover_stores(
             *,
             retryable: bool = False,
         ) -> None:
+            if earlier is not None and quote_by_domain.get(dom) is earlier:
+                return  # the second page was no better, so the first result stands
             _record_domain_status(dom, store["label"], terminal, reason, url=url, price=price, retryable=retryable)
             await _emit(
                 "store_done",
@@ -758,11 +722,12 @@ async def discover_stores(
                 },
             )
 
-        await _emit("store_checking", store)
+        if earlier is None:
+            await _emit("store_checking", store)
         if cand.get("_payload") is not None:  # the store's own search already gave title, price and stock
             extracted, tier_info = cand["_payload"], "tier0_store_search"
         else:
-            extracted, tier_info = await _extract_store_page(url, allow_tier2=idx < 8, redis_client=r)
+            extracted, tier_info = await _extract_store_page(url, allow_tier2=idx < MAX_BROWSER_STORES, redis_client=r)
 
         unconfirmed_configurator = bool(
             extracted is not None and (extracted.variant_specs or {}).get("price_unconfirmed")
@@ -880,7 +845,12 @@ async def discover_stores(
         )
         quote = enrich_candidate_quote_comparison(payload, extracted, quote)
         # Appended here (not after gather) so a slow store cannot discard the finished ones
+        if earlier is not None:
+            if _quote_rank(quote) <= _quote_rank(earlier):
+                return
+            quotes.remove(earlier)
         quotes.append(quote)
+        quote_by_domain[dom] = quote
         await _emit_quote(quote)
         if not extracted.in_stock:
             await _done("out_of_stock", "OUT_OF_STOCK", "Exact/close listing found, currently out of stock", quote.listed_price)
@@ -899,18 +869,137 @@ async def discover_stores(
         try:
             await asyncio.wait_for(_evaluate_candidate(idx, cand, store), timeout=PER_STORE_TIMEOUT_SECONDS)
         except asyncio.TimeoutError:
+            if store["domain"] in quote_by_domain:
+                return  # only the second page timed out
             _record_domain_status(store["domain"], store["label"], "TIMEOUT", f"Timed out checking {store['label']}", url=cand.get("url"), retryable=True)
             await _emit("store_done", {**store, "status": "timeout", "terminal_status": "TIMEOUT", "reason": f"Timed out checking {store['label']}", "retryable": True, "price": None})
 
-    tasks = {
-        asyncio.create_task(_evaluate_with_timeout(i, c, s)): (c, s)
-        for i, (c, s) in enumerate(zip(ranked_candidates, stores))
+    # Check each store as soon as any search names it, instead of waiting for the slowest search
+    tasks: dict[asyncio.Task, tuple[dict[str, Any], dict[str, str]]] = {}
+    started: dict[str, tuple[asyncio.Task, str]] = {}
+    combined: list[dict[str, Any]] = []
+    adapter_outcomes: dict[str, Any] = {}
+    announced: list[dict[str, str]] = []
+
+    def _pick(limit: int) -> list[dict[str, Any]]:
+        return select_diverse_candidates(
+            combined,
+            current_domain,
+            brand=clean_brand,
+            max_stores=limit,
+            model_codes=target_codes,
+            source_payload=payload,
+            query=payload.title,
+        )
+
+    def _start(hits: list[dict[str, Any]]) -> None:
+        combined.extend(hits)
+        for cand in _pick(max_stores):
+            dom = extract_root_domain(cand["url"])
+            if dom in started or len(started) >= max_stores:
+                continue
+            store = {"domain": dom, "label": store_label(cand["url"])}
+            task = asyncio.create_task(_evaluate_with_timeout(len(started), cand, store))
+            started[dom] = (task, cand["url"])
+            tasks[task] = (cand, store)
+            announced.append(store)
+
+    async def _announce() -> None:
+        if announced:
+            batch, announced[:] = list(announced), []
+            await _emit("stores_found", {"stores": batch})
+
+    async def _second_look(first: asyncio.Task, idx: int, cand: dict[str, Any], store: dict[str, str]) -> None:
+        """A later search named a better page of a store already being checked: use it unless the first was exact."""
+        await asyncio.wait({first})
+        got = quote_by_domain.get(store["domain"])
+        if got is None or _quote_rank(got) < 3:
+            await _evaluate_with_timeout(idx, cand, store)
+
+    async def _results_ready() -> None:
+        await asyncio.sleep(RESULTS_READY_SECONDS)
+        while not quotes:
+            await asyncio.sleep(0.25)
+        await _emit("results_ready", {})
+
+    ready_task = asyncio.create_task(_results_ready())
+    arrived: asyncio.Queue[list[dict[str, Any]]] = asyncio.Queue()
+
+    async def _source(coro) -> None:
+        found = await coro
+        if isinstance(found, tuple):  # direct store adapters: (bundle, hits, outcome per store)
+            adapter_outcomes.update(found[2])
+            found = found[1]
+        arrived.put_nowait(found)
+
+    searches = {
+        asyncio.create_task(_source(c))
+        for c in (
+            _query_searxng(query, max_results=20, brand=clean_brand, model_codes=target_codes),
+            _query_serper_organic(payload, query, qb=qb, on_hits=arrived.put_nowait),
+            search_stores(query, payload.pincode),
+            run_direct_store_adapters(payload, pincode=payload.pincode, exclude_domain=current_domain),
+        )
     }
+    try:
+        while searches or not arrived.empty():
+            if arrived.empty():
+                getter = asyncio.create_task(arrived.get())
+                finished, _ = await asyncio.wait({getter, *searches}, return_when=asyncio.FIRST_COMPLETED)
+                if getter in finished:
+                    _start(getter.result())
+                else:
+                    getter.cancel()
+                for s in finished - {getter}:
+                    searches.discard(s)
+                    if s.exception() is not None:
+                        logger.warning("A store search failed: %s", s.exception())
+            else:
+                _start(arrived.get_nowait())
+            await _announce()
+    except BaseException:
+        for t in (*searches, *tasks, ready_task):
+            t.cancel()
+        raise
+
+    for i, cand in enumerate(_pick(max_stores)):
+        dom = extract_root_domain(cand["url"])
+        first, first_url = started.get(dom, (None, ""))
+        if first is not None and cand["url"] != first_url:
+            store = {"domain": dom, "label": store_label(cand["url"])}
+            tasks[asyncio.create_task(_second_look(first, i, cand, store))] = (cand, store)
+
+    # Direct adapters that finished without a page to check (e.g. BLOCKED / NOT_LISTED)
+    for dom, outcome in adapter_outcomes.items():
+        if not dom or dom in started:
+            continue
+        st = status_by_domain[dom] = outcome.to_check_status()
+        if st.status == "BLOCKED":
+            errors.append(f"{dom}: {st.reason}")
+        await _emit("stores_found", {"stores": [{"domain": dom, "label": st.store_name}]})
+        await _emit(
+            "store_done",
+            {
+                "domain": dom,
+                "label": st.store_name,
+                "status": _ui_progress_status(st.status),
+                "terminal_status": st.status,
+                "reason": st.reason,
+                "retryable": st.retryable,
+                "search_url": st.search_url,
+                "price": None,
+            },
+        )
+    if not started:
+        await _emit("stores_found", {"stores": []})
+
     if tasks:
         done, pending = await asyncio.wait(tasks, timeout=DISCOVERY_BUDGET_SECONDS)
         for task in pending:
             task.cancel()
             cand_p, st_p = tasks[task]
+            if st_p["domain"] in quote_by_domain:
+                continue
             _record_domain_status(st_p["domain"], st_p["label"], "TIMEOUT", f"Timed out within {DISCOVERY_BUDGET_SECONDS:.0f}s budget", url=cand_p.get("url"), retryable=True)
             await _emit("store_done", {**st_p, "status": "timeout", "terminal_status": "TIMEOUT", "reason": "Timed out", "retryable": True, "price": None})
         if pending:
@@ -921,6 +1010,8 @@ async def discover_stores(
                 logger.warning("Store lookup for %s failed: %s", st_d["domain"], task.exception())
                 _record_domain_status(st_d["domain"], st_d["label"], "PARSE_ERROR", f"Lookup error on {st_d['label']}", url=cand_d.get("url"), retryable=True)
                 await _emit("store_done", {**st_d, "status": "blocked", "terminal_status": "PARSE_ERROR", "reason": f"Couldn't check {st_d['label']}", "retryable": True, "price": None})
+
+    ready_task.cancel()
 
     # Ensure tracked regional/category stores that had zero search/web leads also record explicit NOT_LISTED
     cur_root = extract_root_domain(payload.url)
@@ -964,6 +1055,13 @@ async def discover_stores(
             pass
 
     return response
+
+
+def _quote_rank(quote: CompetitorQuote) -> int:
+    """How useful a store's result is: exact and buyable, exact, labelled variant, anything else."""
+    if quote.store_bucket in ("exact_match", "lesser_known_store") and not quote.price_unconfirmed:
+        return 3 if quote.in_stock else 2
+    return 1 if quote.variant_note else 0
 
 
 def _ui_progress_status(terminal: StoreTerminalStatus) -> str:
