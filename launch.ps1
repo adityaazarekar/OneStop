@@ -97,7 +97,7 @@ try {
 Write-Step "Checking FastAPI Backend (port 8000)..."
 $backendRunning = $false
 try {
-    $resp = Invoke-RestMethod -Uri "http://localhost:8000/health" -TimeoutSec 2 -ErrorAction SilentlyContinue
+    $resp = Invoke-RestMethod -Uri "http://127.0.0.1:8000/health" -TimeoutSec 5 -ErrorAction SilentlyContinue
     if ($resp.status -eq "ok") { $backendRunning = $true }
 } catch {}
 
@@ -116,7 +116,7 @@ if ($backendRunning) {
 Write-Step "Checking Next.js Dashboard (port 3000)..."
 $frontendRunning = $false
 try {
-    $resp = Invoke-WebRequest -Uri "http://localhost:3000" -TimeoutSec 2 -ErrorAction SilentlyContinue
+    $resp = Invoke-WebRequest -Uri "http://127.0.0.1:3000" -UseBasicParsing -TimeoutSec 20 -ErrorAction SilentlyContinue
     if ($resp.StatusCode -eq 200) { $frontendRunning = $true }
 } catch {}
 

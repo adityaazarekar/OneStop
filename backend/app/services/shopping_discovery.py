@@ -27,6 +27,7 @@ import redis.asyncio as aioredis
 
 from app.config import settings
 from app.discovery.domain_reputation import learned_status, refresh_snapshot
+from app.discovery.quick_stores import added_words
 from app.discovery.store_adapters import (
     AdapterOutcome,
     QueryBundle,
@@ -34,8 +35,11 @@ from app.discovery.store_adapters import (
     build_query_bundle,
     run_direct_store_adapters,
 )
+from app.discovery.availability import Availability, check_availability
 from app.discovery.store_search import search_stores
+from app.discovery.variant_switch import pick_variant
 from app.matching.live_gate import gate_live_candidate, title_variant_alignment
+from app.matching.variant_comparison import compare_normalized_listings
 from app.matching.shadow import log_shadow_decision
 from app.schemas.extraction import (
     ProductCard,
@@ -79,6 +83,7 @@ DISCOVERY_BUDGET_SECONDS = 40.0
 PER_STORE_TIMEOUT_SECONDS = 25.0
 # The page stops waiting here and shows what it has; slower stores still join when they finish
 CARD_WAIT_SECONDS = 3.0  # longest an exact match waits for the product's own name
+OWN_PAGE_WAIT_SECONDS = 4.0
 RESULTS_READY_SECONDS = 8.0
 MAX_BROWSER_STORES = 10
 LISTING_PATH_RE = re.compile(r"/(?:collections?/[^/]+/?$|collections?/?$|c/|brands?/)")
@@ -205,7 +210,7 @@ def _candidate_quality_score(
 
     # A sibling model (Pro, Neo...) is only worth a slot when the store offers nothing closer
     if query and sibling_model_tier(query, cand.get("title", "")):
-        score -= 30
+        score -= 100
     is_major_marketplace = 1 if dom in ("amazon.in", "flipkart.com") else 0
     return (-score, is_major_marketplace)
 
@@ -530,12 +535,13 @@ def select_diverse_candidates(
             wanted = source_payload
             if hit.get("_names_card"):
                 wanted = source_payload.model_copy(update={"title": hit["_names_card"]})
-            if (
-                title_conflicts(wanted, u, hit.get("title") or "")
-                or not names_target_model(wanted, u, hit.get("title") or "")
-                or not shares_product_words(wanted, u, hit.get("title") or "")
-            ):
+            title = hit.get("title") or ""
+            if not names_target_model(wanted, u, title) or not shares_product_words(wanted, u, title):
                 continue
+            if title_conflicts(wanted, u, title):
+                # Our model in another colour or size: its page usually links to ours (see pick_variant)
+                if not hit.get("_payload") or sibling_model_tier(wanted.title, title):
+                    continue
         if source_payload is not None and "_variant_align" not in hit:
             try:
                 hit["_variant_align"] = title_variant_alignment(source_payload, u, hit.get("title") or "")
@@ -601,8 +607,59 @@ def _codes_in(*texts: str | None) -> set[str]:
     return extract_model_codes(re.sub(r"[/_.\-\(\)\[\]]", " ", " ".join(t or "" for t in texts)))
 
 
+async def _nothing() -> tuple[None, str]:
+    return None, ""
+
+
+def _plausible(price: float | None, source: float | None, slack: float = 1.0) -> bool:
+    """False when a price is far from the shopper's own: another currency, a monthly instalment or an accessory."""
+    return not price or not source or 0.45 / slack <= price / source <= 2.25 * slack
+
+
+def _with_live_stock(
+    listed: ClientPayload, page: ClientPayload | None, avail: Availability | None, *, from_search: bool
+) -> tuple[ClientPayload, bool, str | None]:
+    """(payload, stock confirmed?, note). The product page beats the store's search index, and the store's own
+    pincode check beats both. The page's price is what the shopper will see, so it wins too."""
+    changes: dict[str, Any] = {}
+    if page is not None:
+        changes["in_stock"] = page.in_stock
+        if page.listed_price:
+            changes.update(listed_price=page.listed_price, mrp=page.mrp or listed.mrp)
+        changes.update(raw_bank_offers=page.raw_bank_offers or listed.raw_bank_offers,
+                       raw_live_offers=page.raw_live_offers or listed.raw_live_offers,
+                       image_url=listed.image_url or page.image_url)
+    note = None if page is None or page.in_stock else "The product page says it is out of stock"
+    if avail is not None:
+        changes["in_stock"] = avail.buyable and changes.get("in_stock", True)
+        note = avail.note if not avail.buyable else note or avail.note
+        changes["variant_specs"] = {**listed.variant_specs, "pincode_checked": True}
+        if avail.buyable and avail.delivery:
+            changes["delivery_estimate"] = avail.delivery
+    confirmed = not from_search or page is not None or avail is not None
+    return listed.model_copy(update=changes), confirmed, note or (None if confirmed else "Stock not confirmed on the product page")
+
+
 async def _extract_store_page(url: str, *, allow_tier2: bool, redis_client) -> tuple[ClientPayload | None, str]:
     return await extract_from_url(url, allow_tier2=allow_tier2, require_transactional=True, redis_client=redis_client)
+
+
+SPEC_KEYS = ("ram_gb", "storage_gb", "color", "size")
+
+
+async def _fill_missing_specs(payload: ClientPayload, redis_client) -> None:
+    """The opened page's title may leave out RAM or colour while its details state them. Fill only the gaps, in place."""
+    missing = [k for k in SPEC_KEYS if not payload.variant_specs.get(k)]
+    if not missing or not payload.url.startswith("http"):
+        return
+    page, _ = await _extract_store_page(payload.url, allow_tier2=False, redis_client=redis_client)
+    if page is None:
+        return
+    page_specs = {**extract_variant_specs_from_title(page.title), **(page.variant_specs or {})}
+    ours = {**extract_variant_specs_from_title(payload.title), **payload.variant_specs}
+    if any(ours.get(k) and page_specs.get(k) and str(ours[k]).lower() != str(page_specs[k]).lower() for k in SPEC_KEYS):
+        return  # the server was shown another version of the page
+    payload.variant_specs.update({k: page_specs[k] for k in missing if page_specs.get(k)})
 
 
 async def discover_stores(
@@ -644,7 +701,7 @@ async def discover_stores(
     # Pincode is in the key: store-search prices depend on where the order is delivered
     qb = build_query_bundle(payload)
     key_src = "|".join((query.lower(), payload.retailer, payload.title.lower(), payload.pincode or ""))
-    cache_key = f"discover:v12:{hashlib.sha256(key_src.encode()).hexdigest()}"
+    cache_key = f"discover:v20:{hashlib.sha256(key_src.encode()).hexdigest()}"
     r = redis_client or await _get_redis()
     if r is not None:
         try:
@@ -679,6 +736,8 @@ async def discover_stores(
         except Exception:
             pass
 
+    payload = payload.model_copy(update={"variant_specs": dict(payload.variant_specs or {})})
+    own_page_task: asyncio.Task | None = None  # started only when a store states something our page left out
     await refresh_snapshot()  # learned allow/deny list, at most every few minutes
     await _emit("searching", {"message": f"Searching stores for {qb.full_variant or query}"})
     current_domain = extract_domain(payload.url)
@@ -728,7 +787,7 @@ async def discover_stores(
         )
 
     async def _evaluate_candidate(idx: int, cand: dict[str, Any], store: dict[str, str]) -> None:
-        nonlocal rejected_count
+        nonlocal rejected_count, own_page_task
         url = cand["url"]
         dom = store["domain"]
         earlier = quote_by_domain.get(dom)  # set when a better page of the same store is checked afterwards
@@ -766,6 +825,9 @@ async def discover_stores(
         else:
             extracted, tier_info = await _extract_store_page(url, allow_tier2=idx < MAX_BROWSER_STORES, redis_client=r)
 
+        if extracted is not None and not _plausible(extracted.listed_price, payload.listed_price, slack=2.5):
+            extracted = extracted.model_copy(update={
+                "listed_price": None, "mrp": None, "variant_specs": {**(extracted.variant_specs or {}), "price_unconfirmed": True}})
         unconfirmed_configurator = bool(
             extracted is not None and (extracted.variant_specs or {}).get("price_unconfirmed")
         )
@@ -779,6 +841,8 @@ async def discover_stores(
         ):
             hint_dec = cand.get("price_hint")
             hint_val = float(hint_dec) if hint_dec and float(hint_dec) > 0 else None
+            if not _plausible(hint_val, payload.listed_price):
+                hint_val = None
             extracted = ClientPayload(
                 retailer=detect_retailer_key(url),
                 url=url,
@@ -865,10 +929,49 @@ async def discover_stores(
         gate = gate_live_candidate(
             payload, extracted, legacy_bucket=decision.bucket, legacy_badges=decision.variant_diff_badges
         )
+        if any("not stated on your page" in b for b in gate.badges):
+            if own_page_task is None:
+                own_page_task = asyncio.create_task(_fill_missing_specs(payload, r))
+            await asyncio.wait({own_page_task}, timeout=OWN_PAGE_WAIT_SECONDS)
+            gate = gate_live_candidate(
+                payload, extracted, legacy_bucket=decision.bucket, legacy_badges=decision.variant_diff_badges
+            )
         if gate.bucket == "rejected":
             rejected_count += 1
             await _done("not_same_model", "NOT_LISTED", "Different GTIN / product identity")
             return
+
+        no_price = not extracted.listed_price or (extracted.variant_specs or {}).get("price_unconfirmed")
+        if no_price and any(b.startswith("Different model") for b in compare_normalized_listings(payload, extracted).diff_chips):
+            rejected_count += 1  # another model without a price (often a news page) helps nobody
+            await _done("not_same_model", "NOT_LISTED", "Different model")
+            return
+
+        # This page opened on another variant: open the shopper's own one if the page lists it
+        all_sizes_read = extracted.variant_specs.get("read_from_page")
+        if gate.bucket not in ("exact_match", "lesser_known_store") and not cand.get("_switched") and not all_sizes_read:
+            options = (extracted.variant_specs or {}).get("variant_options") or []
+            if not options and cand.get("_payload") is not None:  # a search result does not list the other versions
+                page, _ = await _extract_store_page(url, allow_tier2=False, redis_client=r)
+                options = ((page.variant_specs or {}).get("variant_options") if page else None) or []
+            wanted_url = pick_variant(payload, extracted.url, extracted.title, options)
+            if wanted_url:
+                before = quote_by_domain.get(dom)
+                await _evaluate_candidate(
+                    idx, {"url": wanted_url, "title": "", "source": cand.get("source", "searxng"), "_switched": True}, store)
+                got = quote_by_domain.get(dom)
+                if got is not None and got is not before and _quote_rank(got) >= 2:
+                    return
+
+        stock_confirmed, stock_note = True, None
+        if extracted.in_stock:
+            listed, live = cand.get("_payload"), None
+            if listed is not None and listed.variant_specs.get("read_from_page"):
+                listed = None  # already the store's own page, opened for this pincode
+            page_check = _extract_store_page(url, allow_tier2=False, redis_client=r) if listed is not None else _nothing()
+            (live, _), avail = await asyncio.gather(
+                page_check, check_availability(extracted.url, extracted.sku, payload.pincode))
+            extracted, stock_confirmed, stock_note = _with_live_stock(extracted, live, avail, from_search=listed is not None)
 
         final_bucket = "unverified" if unconfirmed_configurator and gate.bucket in ("exact_match", "lesser_known_store") else gate.bucket
         badges = list(gate.badges)
@@ -883,10 +986,13 @@ async def discover_stores(
             elif names_card(card, extracted.title, urlparse(extracted.url).path, hit_title, extracted.sku) is False:
                 final_bucket = "unverified"
                 badges.append(f"Model name not confirmed ({card.model_name or card.model_number})")
-        if unconfirmed_configurator and not extracted.listed_price and "Check live price & variant on store" not in badges:
-            badges.append("Check live price & variant on store")
-        elif unconfirmed_configurator and extracted.listed_price and "Price from search snippet — verify on store" not in badges:
-            badges.append("Price from search snippet — verify on store")
+            elif all_sizes_read and (added := added_words(extracted.title, payload.title)):
+                final_bucket = "unverified"
+                badges.append(f"Name adds \"{' '.join(added)}\"")
+        if unconfirmed_configurator and not extracted.listed_price and "Open the store to see its price" not in badges:
+            badges.append("Open the store to see its price")
+        elif unconfirmed_configurator and extracted.listed_price and "Price seen in search results only" not in badges:
+            badges.append("Price seen in search results only")
 
         from app.matching.variant_comparison import enrich_candidate_quote_comparison
 
@@ -900,7 +1006,8 @@ async def discover_stores(
             variant_note=gate.variant_note,
             price_unconfirmed=unconfirmed_configurator,
         )
-        quote = enrich_candidate_quote_comparison(payload, extracted, quote)
+        quote = enrich_candidate_quote_comparison(payload, extracted, quote).model_copy(
+            update={"stock_confirmed": stock_confirmed, "stock_note": stock_note})
         # Appended here (not after gather) so a slow store cannot discard the finished ones
         if earlier is not None:
             if _quote_rank(quote) <= _quote_rank(earlier):
@@ -910,14 +1017,14 @@ async def discover_stores(
         quote_by_domain[dom] = quote
         await _emit_quote(quote)
         if not extracted.in_stock:
-            await _done("out_of_stock", "OUT_OF_STOCK", "Exact/close listing found, currently out of stock", quote.listed_price)
+            await _done("out_of_stock", "OUT_OF_STOCK", stock_note or "Listed, but out of stock right now", quote.listed_price)
         elif quote.store_bucket in ("variant_mismatch", "unverified") or quote.price_unconfirmed:
             reason_txt = ", ".join(quote.variant_diff_badges[:2]) or "Closest variant match"
             await _done(
                 "different_variant" if quote.store_bucket == "variant_mismatch" else "unconfirmed",
                 "FOUND_CLOSE",
                 reason_txt,
-                quote.listed_price,
+                None if quote.price_unconfirmed else quote.listed_price,
             )
         else:
             await _done("found", "FOUND_EXACT", "Exact variant verified in stock", quote.listed_price)
@@ -1038,7 +1145,7 @@ async def discover_stores(
                 _start(arrived.get_nowait())
             await _announce()
     except BaseException:
-        for t in (*searches, *tasks, ready_task, card_task):
+        for t in filter(None, (*searches, *tasks, ready_task, card_task, own_page_task)):
             t.cancel()
         raise
 

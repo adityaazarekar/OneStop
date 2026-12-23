@@ -24,6 +24,7 @@ from selectolax.lexbor import LexborHTMLParser as HTMLParser
 
 from app.fetch.guards import server_fetch_refusal
 from app.fetch.robots import RobotsDisallowedError, ensure_allowed
+from app.services.rate_guard import note_refusal
 from app.schemas.extraction import ClientPayload, StoreCheckStatus, StoreTerminalStatus
 from app.services.product_identity import extract_model_codes, induce_product_identity_sync
 from app.services.product_matcher import (
@@ -190,6 +191,7 @@ def build_query_bundle(payload: ClientPayload) -> QueryBundle:
         core = f"{brand} {core}".strip()
     # "Phone 3a 5G" finds nothing on Flipkart, "Phone 3a" does; the matcher still checks connectivity
     core = " ".join(re.sub(r"\b[45]G\b", " ", core, flags=re.I).split()) or core
+    core = re.sub(r"(?<=[A-Za-z0-9])\+(?=\s|$)", " Plus", core)  # store searches drop the "+" and answer with the plain S26
 
     ram = specs.get("ram_gb")
     storage = specs.get("storage_gb")
@@ -273,10 +275,12 @@ async def _http_get(
             )
             body = r.text or ""
             if r.status_code in (403, 429, 503):
+                await note_refusal(url, r.status_code, r.headers.get("retry-after"))
                 return r.status_code, body, f"http_{r.status_code}"
             if r.status_code == 200 and len(body) < 18000 and re.search(
                 r"access denied|verify you are human|cf-challenge|captcha|akamai", body, re.I
             ):
+                await note_refusal(url, 403)
                 return r.status_code, body, "challenge_detected"
             return r.status_code, body, ""
     except asyncio.TimeoutError:
@@ -1142,7 +1146,6 @@ REGIONAL_AND_CATEGORY_STORES: tuple[TrackedRegionalStore, ...] = (
     TrackedRegionalStore("digihaat", "Digihaat", "digihaat.in", ("all", "electronics")),
     TrackedRegionalStore("pai_international", "Pai International", "paiinternational.in", ("all", "electronics", "home")),
     TrackedRegionalStore("sangeetha", "Sangeetha Mobiles", "sangeetha.com", ("all", "electronics")),
-    TrackedRegionalStore("myntra", "Myntra", "myntra.com", ("fashion", "beauty")),
     TrackedRegionalStore("ajio", "Ajio", "ajio.com", ("fashion",)),
     TrackedRegionalStore("nykaa", "Nykaa", "nykaa.com", ("beauty",)),
 )
@@ -1150,6 +1153,8 @@ REGIONAL_AND_CATEGORY_STORES: tuple[TrackedRegionalStore, ...] = (
 
 def active_direct_adapters(qb: QueryBundle, exclude_domain: str = "") -> list[StoreAdapter]:
     """Build the active store adapter roster for this product category (excluding the current tab's domain)."""
+    from app.discovery.quick_stores import MyntraAdapter  # it builds on this module
+
     cat = qb.category or "general"
     roster: list[StoreAdapter] = [
         AmazonStoreAdapter(),
@@ -1163,6 +1168,7 @@ def active_direct_adapters(qb: QueryBundle, exclude_domain: str = "") -> list[St
         TataNeuAdapter(),
         ShopifyStoreAdapter("swiftronics", "Swiftronics", "swiftronicsinc.com", ("all", "electronics"), is_inr_confirmed=False),
         SnapdealAdapter(),
+        MyntraAdapter(),
     ]
     if qb.brand:
         brand_adapter = OfficialBrandStoreAdapter(qb.brand)

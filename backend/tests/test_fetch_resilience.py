@@ -45,9 +45,9 @@ def test_retry_after_parsing_and_breaker_ttl():
     assert parse_retry_after(format_datetime(now + timedelta(seconds=90)), now=now) == 90.0
     assert parse_retry_after("soon") is None and parse_retry_after(None) is None
     assert breaker_ttl_seconds(429, 5) == 60  # floor
-    assert breaker_ttl_seconds(429, 10_000) == 1800  # cap
-    assert breaker_ttl_seconds(429, None) == 300
-    assert breaker_ttl_seconds(403, None) == 1800
+    assert breaker_ttl_seconds(429, 10**6) == 24 * 3600  # cap
+    assert breaker_ttl_seconds(429, None) == 3600
+    assert breaker_ttl_seconds(403, None) == 2 * 3600
 
 
 def test_challenge_pages_are_blocks_but_normal_cloudflare_pages_are_not():

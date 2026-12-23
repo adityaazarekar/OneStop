@@ -17,30 +17,42 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     handleStageTwoCompare(message.payload, sender.tab?.id, message.requestUrl).then(sendResponse);
     return true;
   }
-  if (message.type === "ONESTOP_SAVINGS") {
-    fetchSavings(message.body).then(sendResponse);
-    return true;
-  }
   if (message.type === "ONESTOP_ANALYZE_TAB") {
     analyzeActiveTab().then(sendResponse);
     return true;
   }
 });
 
-// Savings from approved offer rules. The wallet holds bank and product names, never card numbers.
-async function fetchSavings(body) {
+// The same offer maths as the web app, so both show the same price for the same store and cards.
+async function rankStores(analysis, payload) {
+  const exact = (analysis?.ranked_store_choices || []).filter(
+    (s) => ["exact_match", "lesser_known_store"].includes(s.store_bucket) && s.in_stock !== false && s.listed_price > 0 &&
+      !s.price_unconfirmed && !s.is_grey_import && !s.title_spec_conflict
+  );
+  if (!exact.length) return null;
   try {
-    const resp = await fetch(`${API_BASE}/savings`, {
+    const w = await chrome.storage.local.get(["userCardIds", "isPrime"]);
+    const resp = await fetch(`${API_BASE}/compare-offers`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(15000),
+      body: JSON.stringify({
+        stores: exact.slice(0, 12).map((s) => ({
+          store: s.retailer,
+          url: s.url || "",
+          sticker_price_inr: s.listed_price,
+          raw_offer_texts: s.raw_bank_offers?.length ? s.raw_bank_offers : s.is_current_store ? payload.raw_bank_offers || [] : [],
+        })),
+        brand: payload.brand || null,
+        category: payload.category || null,
+        title: payload.title || null,
+        user_card_ids: w.userCardIds || [],
+        is_prime_member: w.isPrime ?? null,
+      }),
+      signal: AbortSignal.timeout(20000),
     });
-    const data = await resp.json().catch(() => ({}));
-    if (resp.ok) return { success: true, result: data };
-    return { success: false, error: typeof data.detail === "string" ? data.detail : `Backend returned ${resp.status}` };
-  } catch (err) {
-    return { success: false, error: "Savings unavailable: is the OneStop backend running?" };
+    return resp.ok ? await resp.json() : null;
+  } catch (_) {
+    return null; // store prices still show
   }
 }
 
@@ -72,14 +84,15 @@ async function handleStageOnePayload(payload, tabId, requestUrl) {
     }
 
     const analysis = await resp.json();
+    analysis.ranking = await rankStores(analysis, payload);
     const result = { success: true, analysis, payload, competitor_quotes: [] };
     if (tabId) chrome.tabs.sendMessage(tabId, { type: "ONESTOP_RESULT", data: result, requestUrl });
     return result;
   } catch (err) {
     const isTimeout = err.name === "TimeoutError" || err.name === "AbortError" || /timed out|abort/i.test(err.message || "");
     const errorMsg = isTimeout
-      ? "Backend took too long—try again or check uvicorn logs."
-      : err.message || "Network error — is OneStop backend running on localhost:8000?";
+      ? "OneStop took too long. Try again."
+      : err.message || "Could not reach OneStop. Is the app running on this computer?";
     const result = { success: false, error: errorMsg, payload };
     if (tabId) chrome.tabs.sendMessage(tabId, { type: "ONESTOP_RESULT", data: result, requestUrl });
     return result;
@@ -134,13 +147,14 @@ async function handleStageTwoCompare(payload, tabId, requestUrl) {
     });
 
     const updatedAnalysis = resp.ok ? await resp.json() : null;
+    if (updatedAnalysis) updatedAnalysis.ranking = await rankStores(updatedAnalysis, payload);
     const result = { success: true, quotes: mergedQuotes, confirm_links: confirmLinks, analysis: updatedAnalysis };
     if (tabId) chrome.tabs.sendMessage(tabId, { type: "ONESTOP_COMPETITOR_RESULTS", data: result, requestUrl });
     return result;
   } catch (err) {
     const isTimeout = err.name === "TimeoutError" || err.name === "AbortError" || /timed out|abort/i.test(err.message || "");
     const errorMsg = isTimeout
-      ? "Backend took too long—try again or check uvicorn logs."
+      ? "OneStop took too long. Try again."
       : err.message || "Could not compare across stores";
     const result = { success: false, error: errorMsg, quotes: [] };
     if (tabId) chrome.tabs.sendMessage(tabId, { type: "ONESTOP_COMPETITOR_RESULTS", data: result, requestUrl });

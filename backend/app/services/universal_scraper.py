@@ -17,6 +17,7 @@ import logging
 import multiprocessing
 import os
 import re
+from html import unescape
 import time
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
@@ -43,7 +44,7 @@ from app.services.product_matcher import (
 from app.services.rate_guard import extract_domain
 from app.fetch.adapters import extract_tier_b_adapter
 from app.fetch.orchestrator import Tier, get_orchestrator
-from app.fetch.robots import RobotsDisallowedError
+from app.fetch.robots import RobotsDisallowedError, SitePausedError
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +64,12 @@ BLOCKED_NON_RETAILER_DOMAINS = (
     "91mobiles.com",
     "smartprix.com",
     "gadgets360.com",
+    "indiamart.com",  # wholesale enquiries and classifieds: the price shown is not one you can pay
+    "tradeindia.com",
+    "exportersindia.com",
+    "justdial.com",
+    "olx.in",
+    "quikr.com",
     "cashkaro.com",
     "couponzguru.com",
     "grabon.in",
@@ -360,6 +367,15 @@ _BARCODE_RE = re.compile(
     r"""(?:\bgtin(?:8|12|13|14)?|\bean(?:[ _-]?code)?|\bupc|\bbarcode)(?:\\?["'])?\s*(?:<[^>]{0,120}>|[\s:=,\\"'\[]|value){1,14}(\d{8,14})\b""",
     re.I,
 )
+
+
+_OG_IMAGE_RE = re.compile(r"<meta\b(?=[^>]*[\"']og:image(?::secure_url)?[\"'])[^>]*\bcontent=[\"'](https://[^\"'\s]+)", re.I)
+
+
+def page_image(html: str) -> str | None:
+    """The product picture a page offers for link previews. A store's logo or placeholder is not one."""
+    urls = (unescape(m) for m in _OG_IMAGE_RE.findall(html))
+    return next((u for u in urls if not re.search(r"logo|placeholder|default|favicon|\.svg", u, re.I)), None)
 
 
 def page_barcode(html: str) -> str | None:
@@ -675,7 +691,8 @@ def parse_html_to_payload(
     # ── 3. Semantic DOM fallback via BeautifulSoup ──
     soup = BeautifulSoup(html, "lxml")
     if not title:
-        h1 = soup.select_one("#productTitle, h1.yhB1nd, h1.pdp-title, h1")
+        # One selector at a time: a joined selector returns the first in the page, often a popup heading
+        h1 = next(filter(None, map(soup.select_one, ("#productTitle", "h1.yhB1nd", "h1.pdp-title", "h1"))), None)
         if h1:
             title = " ".join(h1.get_text(" ", strip=True).split())
         elif soup.title:
@@ -764,6 +781,10 @@ def parse_html_to_payload(
         specs["gtin"] = str(barcode)
     elif found := page_barcode(html):
         specs["page_barcode"] = found  # weaker evidence: may confirm a match, never counts against one
+    from app.discovery.variant_switch import variant_options
+
+    if options := variant_options(html, final_url, products):
+        specs["variant_options"] = options
 
     return ClientPayload(
         retailer=retailer,
@@ -781,6 +802,7 @@ def parse_html_to_payload(
         raw_live_offers=live_offers,
         delivery_fee=delivery_fee,
         handling_fee=handling_fee,
+        image_url=page_image(html),
         variant_specs=specs,
         source="server",
     )
@@ -920,6 +942,10 @@ def parse_shopify_product_json(
             "extraction_tier": "tier0_shopify_json",
             "shopify_variant_id": chosen.get("id"),
             "selected_attrs": shopify_selected_attrs,
+            "variant_options": [
+                {"url": f"{original_url.split('?')[0]}?variant={v['id']}", "label": str(v.get("title") or "")[:200]}
+                for v in variants if len(variants) > 1 and isinstance(v, dict) and v.get("id") and v is not chosen
+            ][:60],
         },
         source="server",
     )
@@ -1068,6 +1094,8 @@ async def extract_from_url(
             continue
         try:
             jpage = await orch.fetch(json_url, kind="json", use_browser=False)
+        except SitePausedError:
+            return None, "circuit_open:paused"
         except RobotsDisallowedError:
             continue
         if (jpage.error or "").startswith("circuit_open"):
@@ -1086,6 +1114,8 @@ async def extract_from_url(
     # ── Tiers 1-4: fast request, pinned session, pooled browser, paid; each only when the one below fails ──
     try:
         page = await orch.fetch(url, use_browser=allow_tier2)
+    except SitePausedError:
+        return None, "circuit_open:paused"
     except RobotsDisallowedError:
         return None, "robots_disallowed"
     read_any = False

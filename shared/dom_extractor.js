@@ -41,6 +41,16 @@
     return el ? el.textContent.replace(/\s+/g, " ").trim() : null;
   }
 
+  // "12GB + 512GB" or "512 GB" in one control -> {ram_gb, storage_gb}; null when the text is anything else.
+  function parseMemoryText(text) {
+    var t = String(text || "");
+    if (t.replace(/\d+\s*(?:GB|TB)|RAM|ROM|SSD|STORAGE|[\s+\/,&|()-]/gi, "")) return null;
+    var v = (t.match(/\d+\s*(?:GB|TB)/gi) || []).map(function (x) { return parseInt(x, 10) * (/tb/i.test(x) ? 1024 : 1); });
+    if (!v.length || v.length > 2) return null;
+    if (v.length === 1) return /RAM/i.test(t) ? { ram_gb: v[0] } : { storage_gb: v[0] };
+    return { ram_gb: Math.min(v[0], v[1]), storage_gb: Math.max(v[0], v[1]) };
+  }
+
   function parsePrice(text) {
     if (text == null) return null;
     if (typeof text === "number") return isNaN(text) || text <= 0 ? null : text;
@@ -1147,7 +1157,11 @@
       if (mrp && listedPrice && mrp < listedPrice) mrp = null;
     }
 
-    if (/out\s+of\s+stock|sold\s+out|currently\s+unavailable/i.test((document.body.textContent || "").substring(0, 4500))) {
+    // Look at the text after the product's heading: menus alone can fill the first screens of the page
+    var pageText = document.body.innerText || document.body.textContent || "";
+    var h1Text = txt("h1");
+    var from = h1Text ? Math.max(0, pageText.indexOf(h1Text)) : 0;
+    if (/out\s+of\s+stock|sold\s+out|currently\s+unavailable/i.test(pageText.substring(from, from + 4500))) {
       var hasBuyBtn = !!qsa("button, a").find(function (b) {
         return /add\s+to\s+(bag|cart)|buy\s+now/i.test(b.textContent || "") && !b.disabled;
       });
@@ -1293,10 +1307,16 @@
         txt("tr.po-memory_storage_capacity td.a-span9 span") ||
         txt("tr.po-size td.a-span9 span");
       if (azSize && !isUnselectedPlaceholder(azSize)) {
-        var storM = azSize.match(/^(\d+)\s*(GB|TB)$/i);
-        if (storM) {
-          specs.storage_gb = parseInt(storM[1], 10) * (/tb/i.test(storM[2]) ? 1024 : 1);
-          selected.storage = { value: azSize, source: "dom_selected", span: azSize };
+        var azMem = parseMemoryText(azSize);
+        if (azMem) {
+          if (azMem.ram_gb) {
+            specs.ram_gb = azMem.ram_gb;
+            selected.ram = { value: azMem.ram_gb + "GB", source: "dom_selected", span: azSize };
+          }
+          if (azMem.storage_gb) {
+            specs.storage_gb = azMem.storage_gb;
+            selected.storage = { value: azMem.storage_gb + "GB", source: "dom_selected", span: azSize };
+          }
         } else {
           specs.size = azSize;
           selected.size = { value: azSize, source: "dom_selected", span: azSize };

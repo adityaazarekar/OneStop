@@ -4,23 +4,20 @@ price history context, and contextual follow-up prompts.
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
 
 from app.pricing.recommendation import build_actionable_recommendation
-from app.pricing.structured_offers import build_store_offers_bundle
+from app.pricing.terms_extractor import extract_universal_offer_from_clause
+from app.pricing.universal_calculator import evaluate_store_offers
 from app.schemas.extraction import BuyWaitVerdictResponse, StoreCheckStatus, StoreRankingChoice
 
 
 def test_recommendation_includes_steps_caveat_why_not_and_prompts():
-    offers = build_store_offers_bundle(
+    offers = evaluate_store_offers(
         store="amazon_in",
-        listed_price=Decimal("67997"),
-        raw_offer_texts=[
-            "Upto ₹2,039.00 cashback as Amazon Pay Balance when you pay with Amazon Pay ICICI Bank Credit Cards",
-            "Flat ₹1,190 off on Amazon Shopping Gift Card",
-        ],
-        source_url="https://www.amazon.in/dp/B0HHRM5FW8",
-        user_cards=["Amazon Pay ICICI Bank Credit Card"],
+        sticker_price=67997,
+        merchant_offers=[extract_universal_offer_from_clause(
+            "Upto ₹2,039.00 cashback as Amazon Pay Balance when you pay with Amazon Pay ICICI Bank Credit Cards", store="amazon_in")],
+        owned_card_names=["ICICI Amazon Pay"],
     )
     stores = [
         StoreRankingChoice(
@@ -94,11 +91,10 @@ def test_recommendation_includes_steps_caveat_why_not_and_prompts():
         next_sale_name="Republic Day Sale",
     )
     assert "Amazon India" in rec.headline
-    assert rec.savings_total_inr == 3399.0
-    assert rec.effective_price_inr == 64598.0
-    assert len(rec.steps) == 3
-    assert rec.caveat and "prime" in rec.caveat.lower()
-    assert rec.mutual_exclusion_note is not None
+    assert rec.savings_total_inr == 2039.0
+    assert rec.effective_price_inr == 65958.0
+    assert "comes back" in rec.steps[-1]
+    assert rec.caveat
 
     reasons_by_store = {w.store: w.category for w in rec.why_not_others}
     assert reasons_by_store["Reliance Digital"] == "different_variant"

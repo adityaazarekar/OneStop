@@ -39,6 +39,10 @@ async def _default_fetcher(robots_url: str) -> tuple[int, str]:
         return r.status_code, r.text
 
 
+class SitePausedError(RobotsDisallowedError):
+    """The site refused us lately, or had enough visits this hour. Same handling as robots.txt: do not ask."""
+
+
 class RobotsPolicy:
     def __init__(self, fetcher: RobotsFetcher | None = None, clock: Callable[[], float] = time.monotonic) -> None:
         self._fetch = fetcher or _default_fetcher
@@ -84,8 +88,13 @@ _policy = RobotsPolicy()
 
 
 async def ensure_allowed(url: str) -> None:
-    """Raise RobotsDisallowedError when robots.txt forbids `url`. No-op when the setting is off."""
+    """The gate before every store request. Raises SitePausedError while the site is left alone, and
+    RobotsDisallowedError when robots.txt forbids `url` (skipped when that setting is off)."""
     from app.config import settings
+    from app.services.rate_guard import may_visit
+
+    if not await may_visit(url):
+        raise SitePausedError(url)
 
     if settings.respect_robots_txt and not await _policy.allowed(url):
         raise RobotsDisallowedError(url)

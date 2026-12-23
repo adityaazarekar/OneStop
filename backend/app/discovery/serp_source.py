@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
+from app.matching.live_gate import USED_GOODS_SELLERS
 from app.fetch.guards import registrable_host
 from app.matching.comparator import decide
 from app.matching.contracts import Bucket, VariantSpec
@@ -24,7 +25,6 @@ from app.pricing.context import PriceContext, PriceObservation, SourceFamily
 from app.schemas.extraction import ClientPayload
 
 _PRICE_NUM_RE = re.compile(r"[^\d.]")
-_REFURB_MERCHANTS = ("cashify", "budli", "sahivalue", "2gud", "xtracover", "yaantra", "fonezone")
 
 _MERCHANT_NAME_TO_STORE: dict[str, str] = {
     "amazon.in": "amazon_in",
@@ -96,7 +96,7 @@ def extract_serp_observations(
         title = str(item.get("title") or "").strip()
         if not title or not src_name:
             continue
-        if ctx.condition.casefold() == "new" and any(m in src_name.casefold() or m in title.casefold() for m in _REFURB_MERCHANTS):
+        if ctx.condition.casefold() == "new" and any(m in src_name.casefold() or m in title.casefold() for m in USED_GOODS_SELLERS):
             continue
 
         price = parse_serp_price_inr(item.get("price"))

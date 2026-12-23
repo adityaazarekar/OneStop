@@ -379,56 +379,26 @@ class BaseScraper(ABC):
             raise ScraperBlockedError(url, 429)
         await ensure_allowed(url)  # robots.txt; raises RobotsDisallowedError
 
-        # 2. curl_cffi with up to 3 attempts rotating impersonation profiles on soft/hard blocks
+        # 2. One visit; a second only for a network fault. After a refusal the store is left alone: coming back
+        # with another fingerprint or a browser is how a connection gets banned.
         html: str | None = None
-        last_err: Exception | None = None
-        profiles = IMPERSONATION_PROFILES[:3]
-        for attempt_idx, profile in enumerate(profiles):
-            if attempt_idx > 0:
-                await _async_jitter(0.3, 0.8)
+        for attempt in range(2):
             try:
-                candidate = await self._fetch_curl_cffi(
-                    url,
-                    impersonate=profile,
-                    force_fresh_session=(attempt_idx > 0),
-                )
-                if is_block_page(candidate, self.retailer, url):
-                    logger.warning(
-                        "Soft-block detected for %s (profile=%s, bytes=%d) — rotating session",
-                        url,
-                        profile,
-                        len(candidate.encode("utf-8", errors="ignore")),
-                    )
-                    await self._discard_pooled_session()
-                    last_err = ScraperBlockedError(url, 200)
-                    continue
-                html = candidate
+                html = await self._fetch_curl_cffi(url, impersonate=IMPERSONATION_PROFILES[0], force_fresh_session=attempt > 0)
                 break
             except ScraperBlockedError as exc:
-                if exc.status in (429, 503):
-                    # Rate limited: rotating fingerprints or launching a browser only makes it worse.
-                    await trip_circuit_breaker(
-                        domain, f"HTTP {exc.status}", ttl_seconds=breaker_ttl_seconds(exc.status, exc.retry_after)
-                    )
-                    raise
-                logger.warning("curl_cffi blocked for %s (profile=%s, status=%s)", url, profile, exc.status)
                 await self._discard_pooled_session()
-                last_err = exc
+                await trip_circuit_breaker(domain, f"HTTP {exc.status}", ttl_seconds=breaker_ttl_seconds(exc.status, exc.retry_after))
+                raise
             except Exception as exc:
-                logger.warning("curl_cffi error for %s (profile=%s): %s", url, profile, exc)
-                last_err = exc
-
-        # 3. Playwright fallback
-        if html is None:
-            try:
-                candidate_pw = await self._fetch_playwright(url)
-                if is_block_page(candidate_pw, self.retailer, url):
-                    await trip_circuit_breaker(domain, "Repeated block (curl_cffi + Playwright)")
-                    raise ScraperBlockedError(url, 200)
-                html = candidate_pw
-            except Exception as exc:
-                await trip_circuit_breaker(domain, f"Fetch blocked: {exc}")
-                raise ScraperBlockedError(url) from (exc or last_err)
+                logger.warning("curl_cffi error for %s: %s", url, exc)
+                if attempt:
+                    raise ScraperBlockedError(url) from exc
+                await _async_jitter(0.3, 0.8)
+        if is_block_page(html, self.retailer, url):
+            await self._discard_pooled_session()
+            await trip_circuit_breaker(domain, "Bot check")
+            raise ScraperBlockedError(url, 200)
 
         if auto_cache:
             await self.cache_page(url, html)

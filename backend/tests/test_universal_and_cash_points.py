@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 
 import pytest
 
+from tests.db_cleanup import forget_product
 from app.schemas.extraction import (
     BankOfferRule,
     ClientPayload,
@@ -374,27 +375,30 @@ def test_analyze_client_payload_persists_retrievable_canonical_product_id():
         "user_card_ids": [],
     }
 
-    with TestClient(app) as client:
-        post_resp = client.post("/api/v1/analyze-client-payload", json=body)
-        assert post_resp.status_code == 200, post_resp.text
-        data = post_resp.json()
-        cid = data["canonical_product_id"]
-        uuid.UUID(cid)  # Must be valid UUID
+    try:
+        with TestClient(app) as client:
+            post_resp = client.post("/api/v1/analyze-client-payload", json=body)
+            assert post_resp.status_code == 200, post_resp.text
+            data = post_resp.json()
+            cid = data["canonical_product_id"]
+            uuid.UUID(cid)  # Must be valid UUID
 
-        # Immediately retrieve via GET /api/v1/products/{cid}
-        get_resp = client.get(f"/api/v1/products/{cid}")
-        assert get_resp.status_code == 200, get_resp.text
-        prod = get_resp.json()
-        assert prod["id"] == cid
-        assert prod["brand"] == "Apple"
-        assert len(prod["listings"]) >= 1
-        assert prod["cash_vs_points"] is not None
+            # Immediately retrieve via GET /api/v1/products/{cid}
+            get_resp = client.get(f"/api/v1/products/{cid}")
+            assert get_resp.status_code == 200, get_resp.text
+            prod = get_resp.json()
+            assert prod["id"] == cid
+            assert prod["brand"] == "Apple"
+            assert len(prod["listings"]) >= 1
+            assert prod["cash_vs_points"] is not None
 
-        # Invalid UUID returns clear 404 detail
-        bad_resp = client.get("/api/v1/products/not-a-valid-uuid")
-        assert bad_resp.status_code == 404
-        assert "not a valid canonical product UUID" in bad_resp.json()["detail"]
-    engine.sync_engine.pool.dispose()
+            # Invalid UUID returns clear 404 detail
+            bad_resp = client.get("/api/v1/products/not-a-valid-uuid")
+            assert bad_resp.status_code == 404
+            assert "not a valid canonical product UUID" in bad_resp.json()["detail"]
+    finally:
+        engine.sync_engine.pool.dispose()
+        forget_product(unique_sku)
 
 
 def test_become_a_seller_rejection_and_d2c_default():

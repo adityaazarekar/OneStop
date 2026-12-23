@@ -48,7 +48,7 @@ def _dec(raw: str | None) -> Decimal | None:
         return None
 
 
-def _make_id(store: str, text: str) -> str:
+def make_offer_id(store: str, text: str) -> str:
     return "uo_" + hashlib.sha1(f"{store}|{text.strip().lower()}".encode("utf-8")).hexdigest()[:12]
 
 
@@ -98,6 +98,8 @@ def _is_cross_sell_text(text: str) -> bool:
     if re.search(r"\bunlock\b.*\bcoupon\b", low) and not re.search(r"\b(?:instant\s+discount|bank\s+offer|cashback)\b", low):
         return True
     if re.search(r"\b(?:air\s+fryer|mixer|grinder|combo\s+coupon|buy\s+with\s+this)\b", low):
+        return True
+    if re.match(r"\s*₹\s*[\d,]+\s+with\s+(?:bank|no\s+cost)", low):  # another item's price on a "similar products" row
         return True
     if re.search(r"\bgst\s+invoice\b|\bbusiness\s+purchases?\b|\bamazon\s+business\b", low):
         return True
@@ -348,7 +350,7 @@ def extract_universal_offer_from_clause(
 
     return UniversalOffer(
         store=store,
-        offer_id=_make_id(store, cleaned),
+        offer_id=make_offer_id(store, cleaned),
         title=cleaned[:220],
         group=group,
         benefit_type=benefit_type,
@@ -632,7 +634,7 @@ def extract_terms_with_llm_fallback(
     combined_clause = " ".join(p for p in (verified_elig, verified_excl, verified_prod) if p) or raw_text[:220]
     return UniversalOffer(
         store=store,
-        offer_id=_make_id(store, raw_text),
+        offer_id=make_offer_id(store, raw_text),
         title=raw_text.strip()[:220],
         rate_pct=rate_pct,
         flat_amount=flat_amount,

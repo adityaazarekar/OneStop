@@ -36,6 +36,8 @@ _STATES_NON_NEW_DOMAINS = (
     "tatacliq.com", "jiomart.com", "myntra.com", "ajio.com", "nykaa.com",
     "poorvika.com", "sangeethamobiles.com", "paiinternational.in", "myg.in",
 )
+# These sellers deal in used and refurbished devices, and their titles often leave it out
+USED_GOODS_SELLERS = ("cashify", "budli", "sahivalue", "2gud", "xtracover", "yaantra", "fonezone")
 _NON_NEW_RE = re.compile(
     r"\b(?:refurb\w*|renewed|reconditioned|pre[\s\-_]?owned|second[\s\-_]?hand|used|open[\s\-_]?box|unboxed)\b", re.I
 )
@@ -84,6 +86,10 @@ def _label(name: str) -> str:
 
 
 def _badge(d: AttrDiff) -> str:
+    if d.name == "condition" and not d.cand_value:
+        return "The store does not say if it is new"
+    if d.name == "condition" and d.cand_value and d.cand_value != "new":
+        return {"used": "Pre-owned, not new", "refurbished": "Refurbished, not new"}.get(d.cand_value, "Opened or display unit, not new")
     if d.verdict == Verdict.MISMATCH:
         if d.cand_value and d.source_value:
             return f"{_label(d.name)}: {d.cand_value} (you picked {d.source_value})"
@@ -92,6 +98,8 @@ def _badge(d: AttrDiff) -> str:
         return f"{_label(d.name)}: {d.cand_value} (not stated on your page)"
     if d.source_value and not d.cand_value:
         return f"{_label(d.name)} not confirmed (you picked {d.source_value})"
+    if not d.cand_value:
+        return f"{_label(d.name)} not confirmed"
     return f"{_label(d.name)} not confirmed: {d.cand_value} vs {d.source_value}"
 
 
@@ -238,6 +246,11 @@ def gate_live_candidate(
     src = src.model_copy(update=neutral)
     cand = cand.model_copy(update=neutral)
     cand = _assume_new_at_established_retailer(src, cand, cand_payload)
+    if "condition" not in cand.attrs and any(m in (urlparse(getattr(cand_payload, "url", "") or "").hostname or "") for m in USED_GOODS_SELLERS):
+        cand = cand.model_copy(update={"attrs": {**cand.attrs, "condition": Attr(
+            name="condition", kind=AttrKind.ENUM, raw="used", norm="used",
+            evidence=Evidence(source=Source.TITLE_PARSE, span="", confidence=0.9),
+        )}})
     cand = _read_colour_named_like_source(src, cand, cand_payload)
     dec = decide(src, cand)
 

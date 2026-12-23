@@ -12,6 +12,7 @@ import logging
 import time
 import uuid
 from datetime import date, datetime, timedelta, timezone
+from urllib.parse import urlparse
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from fastapi.exceptions import RequestValidationError
@@ -26,6 +27,7 @@ from sqlalchemy.orm import selectinload
 
 logger = logging.getLogger(__name__)
 
+from app.config import settings
 from app.fetch.guards import check_server_fetch, server_fetch_refusal
 from app.db.session import get_db
 from app.models.bank_offer_rule import BankOfferRule as BankOfferRuleModel
@@ -88,6 +90,7 @@ from app.services.shopping_discovery import discover_stores
 from app.services.store_ranker import rank_stores_fairly
 from app.api.v1.savings import require_admin
 from app.matching.live_gate import gate_live_candidate
+from app.pricing.ways_to_pay import GiftCardRate
 from app.services.universal_scraper import extract_from_url, is_blocked_non_retailer_domain
 from app.services.vault_service import (
     days_remaining,
@@ -233,6 +236,24 @@ async def _process_competitor_quotes(
         ))
 
     return valid_snaps
+
+
+def _remember_page(specs: dict, payload: ClientPayload) -> dict:
+    """The product's saved details plus what this store page showed.
+
+    Offers belong to the store whose page showed them, so another store's page replaces them all."""
+    out = dict(specs)
+    if payload.delivery_estimate:
+        out["delivery_estimate"] = payload.delivery_estimate
+    if payload.page_pincode:
+        out["page_pincode"] = payload.page_pincode
+    if (payload.image_url or "").startswith("https://"):
+        out["image_url"] = payload.image_url
+    if payload.raw_bank_offers or payload.raw_coupons or out.get("page_offers_store") != payload.retailer:
+        out["raw_bank_offers"] = list(dict.fromkeys(payload.raw_bank_offers))[:20]
+        out["raw_coupons"] = list(dict.fromkeys(payload.raw_coupons))[:8]
+        out["page_offers_store"] = payload.retailer
+    return out
 
 
 async def _run_analysis_pipeline(
@@ -497,24 +518,10 @@ async def _run_analysis_pipeline(
         )
 
     from app.pricing.recommendation import build_actionable_recommendation
-    from app.pricing.structured_offers import build_store_offers_bundle
 
     # Persist real delivery estimate, page pincode & raw offer lines in variant_specs JSONB for GET /products/{id}
-    vs_update = dict(product.variant_specs or {})
-    vs_dirty = False
-    if payload.delivery_estimate and vs_update.get("delivery_estimate") != payload.delivery_estimate:
-        vs_update["delivery_estimate"] = payload.delivery_estimate
-        vs_dirty = True
-    if payload.page_pincode and vs_update.get("page_pincode") != payload.page_pincode:
-        vs_update["page_pincode"] = payload.page_pincode
-        vs_dirty = True
-    if payload.raw_bank_offers:
-        vs_update["raw_bank_offers"] = list(dict.fromkeys(payload.raw_bank_offers))[:20]
-        vs_dirty = True
-    if payload.raw_coupons:
-        vs_update["raw_coupons"] = list(dict.fromkeys(payload.raw_coupons))[:8]
-        vs_dirty = True
-    if vs_dirty:
+    vs_update = _remember_page(product.variant_specs or {}, payload)
+    if vs_update != (product.variant_specs or {}):
         product.variant_specs = vs_update
         from sqlalchemy.orm.attributes import flag_modified
         flag_modified(product, "variant_specs")
@@ -696,32 +703,26 @@ async def _run_analysis_pipeline(
             qc_quotes.append(qc_q)
 
     # Task 4 & 5: Deterministic structured offers & actionable recommendation
-    structured_offers_obj = None
-    structured_offers_dict = None
+    store_offers_dict = None
     recommendation_dict = None
     try:
-        user_card_names = [c.card_name for c in user_cards]
-        structured_offers_obj = build_store_offers_bundle(
-            store=payload.retailer or "store",
-            listed_price=listed,
-            raw_offer_texts=list(payload.raw_bank_offers or []),
-            raw_coupons=list(payload.raw_coupons or []),
-            source_url=payload.url or "",
-            user_cards=user_card_names,
-            include_issuer_baselines=True,
+        # Page text only: the panel asks /compare-offers for the live terms, so this reply is not held up.
+        store_offers = await _offers_from_page_text(
+            payload.retailer or "store", payload.url or "", listed, [*(payload.raw_bank_offers or []), *(payload.raw_coupons or [])],
+            [c.card_name for c in user_cards], brand=product.brand or payload.brand, category=product.category, title=prod_title,
         )
-        structured_offers_dict = structured_offers_obj.model_dump(mode="json")
+        store_offers_dict = store_offers.model_dump(mode="json")
         recommendation_dict = build_actionable_recommendation(
             product_title=prod_title,
             brand=product.brand or payload.brand,
             ranked_stores=ranked_store_choices,
-            store_offers=structured_offers_obj,
+            store_offers=store_offers,
             buy_wait=buy_wait,
             created_at=getattr(product, "created_at", None),
             next_sale_name=buy_wait.next_sale_name if buy_wait else None,
         ).model_dump(mode="json")
     except Exception as exc:
-        logger.warning("Structured offers / recommendation skipped: %s", exc)
+        logger.warning("Offers / recommendation skipped: %s", exc)
 
     return AnalysisResponse(
         canonical_product_id=str(product.id),
@@ -766,7 +767,7 @@ async def _run_analysis_pipeline(
         quick_commerce_quotes=qc_quotes,
         llm_summary=exec_summary,
         cash_vs_points=cash_vs_points,
-        structured_offers=structured_offers_dict,
+        store_offers=store_offers_dict,
         recommendation=recommendation_dict,
     )
 
@@ -776,32 +777,17 @@ async def _run_analysis_pipeline(
 # ═══════════════════════════════════════════
 
 
-class StoreOffersPreviewRequest(BaseModel):
-    store: str
-    listed_price: float = Field(gt=0)
-    raw_offer_texts: list[str] = Field(default_factory=list)
-    raw_coupons: list[str] = Field(default_factory=list)
-    source_url: str = ""
-    user_cards: list[str] = Field(default_factory=list)
-    is_prime_member: bool | None = None
+async def _offers_from_page_text(
+    store: str, url: str, price: float, texts: list[str], cards: list[str], *, brand: str | None, category: str | None, title: str,
+):
+    from app.discovery.offer_adapters import fetch_offers_for_store
+    from app.pricing.universal_calculator import evaluate_store_offers
 
-
-@router.post("/store-offers")
-async def preview_store_offers(req: StoreOffersPreviewRequest):
-    """Deterministic per-store structured offers + best valid stacking arithmetic."""
-    from app.pricing.structured_offers import build_store_offers_bundle
-
-    bundle = build_store_offers_bundle(
-        store=req.store,
-        listed_price=req.listed_price,
-        raw_offer_texts=req.raw_offer_texts,
-        raw_coupons=req.raw_coupons,
-        source_url=req.source_url,
-        user_cards=req.user_cards,
-        include_issuer_baselines=True,
-        is_prime_member=req.is_prime_member,
+    read = await fetch_offers_for_store(store, url, raw_offer_texts=texts or None, allow_live_fetch=False)
+    return evaluate_store_offers(
+        store=store, url=url, sticker_price=price, merchant_offers=read.offers, unverified_offers=read.unverified_offers,
+        offer_status=read.status, checked_at=read.checked_at, brand=brand, category=category, title=title, owned_card_names=cards,
     )
-    return bundle.model_dump(mode="json")
 
 
 @router.post("/discover-stores", response_model=DiscoverStoresResponse)
@@ -871,7 +857,7 @@ async def analyze_client_payload(
     """Primary ₹0 endpoint — Extension/App posts DOM-extracted payload."""
     from app.fetch.oracle import run_background_oracle_check
 
-    if req.payload.listed_price and req.payload.listed_price > 0 and not server_fetch_refusal(req.payload.url):
+    if settings.oracle_enabled and req.payload.listed_price and req.payload.listed_price > 0 and not server_fetch_refusal(req.payload.url):
         asyncio.create_task(run_background_oracle_check(req.payload.url, req.payload.listed_price))
     return await _run_analysis_pipeline(
         req.payload,
@@ -1326,32 +1312,27 @@ async def get_product_details(
             )
             llm_summary_data = exec_summary.model_dump()
 
-    structured_offers_data = None
+    store_offers_data = None
     recommendation_data = None
     if cheapest_listing and cheapest_listing.current_listed_price and cheapest_listing.current_listed_price > 0:
         try:
             from app.pricing.recommendation import build_actionable_recommendation
-            from app.pricing.structured_offers import build_store_offers_bundle
 
             p_specs = product.variant_specs or {}
-            raw_texts = list(p_specs.get("raw_bank_offers") or [])
+            own_page = p_specs.get("page_offers_store") == cheapest_listing.retailer
+            raw_texts = list(p_specs.get("raw_bank_offers") or []) if own_page else []
             if not raw_texts:
                 raw_texts = [
                     getattr(bo, "raw_terms", "") or ""
                     for bo in (cheapest_listing.bank_offer_rules or [])
                     if getattr(bo, "raw_terms", None)
                 ]
-            so_obj = build_store_offers_bundle(
-                store=cheapest_listing.retailer,
-                listed_price=cheapest_listing.current_listed_price,
-                raw_offer_texts=raw_texts,
-                raw_coupons=list(p_specs.get("raw_coupons") or []),
-                source_url=cheapest_listing.listing_url or "",
-                scraped_at=getattr(cheapest_listing, "last_checked_at", None),
-                user_cards=[c.card_name for c in wallet_cards],
-                include_issuer_baselines=True,
+            so_obj = await _offers_from_page_text(
+                cheapest_listing.retailer, cheapest_listing.listing_url or "", cheapest_listing.current_listed_price,
+                [*raw_texts, *((p_specs.get("raw_coupons") or []) if own_page else [])], [c.card_name for c in wallet_cards],
+                brand=product.brand, category=product.category, title=f"{product.brand or ''} {product.model_name or ''}".strip(),
             )
-            structured_offers_data = so_obj.model_dump(mode="json")
+            store_offers_data = so_obj.model_dump(mode="json")
             from app.schemas.extraction import StoreRankingChoice as _SRC
             rs_objs = [_SRC.model_validate(x) for x in ranked_store_choices_data]
             recommendation_data = build_actionable_recommendation(
@@ -1364,7 +1345,7 @@ async def get_product_details(
                 next_sale_name=(buy_wait_data or {}).get("next_sale_name"),
             ).model_dump(mode="json")
         except Exception as exc:
-            logger.warning("Failed to build structured_offers / recommendation in get_product_details: %s", exc)
+            logger.warning("Failed to build offers / recommendation in get_product_details: %s", exc)
 
     return {
         "id": str(product.id),
@@ -1408,7 +1389,7 @@ async def get_product_details(
         "ranked_store_choices": ranked_store_choices_data,
         "llm_summary": llm_summary_data,
         "cash_vs_points": cash_vs_points_data,
-        "structured_offers": structured_offers_data,
+        "store_offers": store_offers_data,
         "recommendation": recommendation_data,
     }
 
@@ -1416,7 +1397,7 @@ async def get_product_details(
 @router.get("/products/{canonical_id}/history")
 async def product_price_history(
     canonical_id: str,
-    days: int = Query(default=90, ge=1, le=365),
+    days: int = Query(default=90, ge=1, le=3650),
     session: AsyncSession = Depends(get_db),
 ):
     """TimescaleDB price history for a canonical product."""
@@ -1808,6 +1789,22 @@ class CompareOffersRequest(BaseModel):
     allow_live_fetch: bool = True
 
 
+async def _approved_gift_cards(session: AsyncSession, store: str) -> list[GiftCardRate]:
+    """Voucher rules a person approved in the offer-rules review."""
+    from app.models.offer_rule import OfferRuleRow
+    from app.pricing.savings import OfferRule
+
+    rows = (await session.execute(select(OfferRuleRow).where(OfferRuleRow.status == "approved"))).scalars().all()
+    rules = [OfferRule.model_validate({**r.data, "status": r.status}) for r in rows]
+    return [
+        GiftCardRate(store=store, site=(urlparse(r.source_url).hostname or "a gift card site").removeprefix("www."), percent_off=r.value,
+                     max_value=r.monthly_purchase_limit, denominations=r.denominations, fee=r.fee, valid_to=r.valid_to,
+                     terms=r.clause[:500], url=r.source_url if r.source_url.startswith("https://") else "")
+        for r in rules
+        if r.leg == "voucher" and r.kind == "instant_percent" and store in r.stores and r.value <= 50 and r.bank is None and r.membership is None
+    ]
+
+
 @router.get("/rewards/programs")
 async def get_rewards_programs():
     """Workstream 3: Versioned reward-program registry with official valuations and devaluation notes."""
@@ -1822,6 +1819,7 @@ async def compare_offers_universal(
     session: AsyncSession = Depends(get_db),
 ):
     """Workstream 1 & 4: Compute Layer A merchant offers + Layer B card rewards for EVERY store row."""
+    from app.discovery.gift_cards import live_gift_cards
     from app.discovery.offer_adapters import fetch_offers_for_store
     from app.pricing.rewards_registry import REWARD_PROGRAMS
     from app.pricing.universal_calculator import (
@@ -1867,6 +1865,10 @@ async def compare_offers_universal(
         if raw_id and len(raw_id) != 36 and raw_id.strip().lower() not in matched_low:
             owned_names.append(raw_id.strip())
 
+    approved = {i.store: await _approved_gift_cards(session, i.store) for i in req.stores}
+    live = await asyncio.gather(*(live_gift_cards(i.store) for i in req.stores)) if req.allow_live_fetch else [[] for _ in req.stores]
+    gift_cards = {i.store: [*approved[i.store], *found] for i, found in zip(req.stores, live)}
+
     async def _run_one(item: CompareOfferStoreInput):
         try:
             fetched = await asyncio.wait_for(
@@ -1897,6 +1899,7 @@ async def compare_offers_universal(
                 redemption_pref=req.redemption_pref,
                 inr_per_mile=req.inr_per_mile,
                 is_prime_member=req.is_prime_member,
+                gift_cards=gift_cards[item.store],
             )
 
         return evaluate_store_offers(
@@ -1911,6 +1914,8 @@ async def compare_offers_universal(
             delivery_estimate=fetched.delivery_estimate or item.delivery_estimate,
             pdp_notes=fetched.pdp_notes,
             error_reason=fetched.error_reason,
+            fee=fetched.fee,
+            fee_label=fetched.fee_label,
             brand=req.brand,
             category=req.category,
             sku=req.sku,
@@ -1920,6 +1925,7 @@ async def compare_offers_universal(
             redemption_pref=req.redemption_pref,
             inr_per_mile=req.inr_per_mile,
             is_prime_member=req.is_prime_member,
+            gift_cards=gift_cards[item.store],
         )
 
     summaries = list(await asyncio.gather(*(_run_one(s) for s in req.stores)))

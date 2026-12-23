@@ -13,6 +13,7 @@ Implements:
 """
 from __future__ import annotations
 
+import html as html_lib
 import json
 import re
 from dataclasses import dataclass
@@ -334,7 +335,7 @@ def extract_tier_b_adapter(html: str, url: str, fetched_at: datetime | None = No
 
     title_vf = (
         VerifiedField(value=title_val, source_url=url, fetched_at=now, method=method, verified=True)
-        if title_val and title_val in html
+        if title_val and (title_val in html or title_val in html_lib.unescape(html))  # the page writes 14" as 14&quot;
         else _unverified_field(url, now)
     )
     price_vf = (
@@ -351,7 +352,7 @@ def extract_tier_b_adapter(html: str, url: str, fetched_at: datetime | None = No
 
     seller_vf = (
         VerifiedField(value=seller_val, source_url=url, fetched_at=now, method=method, verified=True)
-        if seller_val and seller_val in html
+        if seller_val and (seller_val in html or seller_val in html_lib.unescape(html))
         else _unverified_field(url, now)
     )
     m_gst = _GSTIN_IN_TEXT.search(html)

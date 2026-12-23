@@ -18,7 +18,7 @@ Strict deterministic step pipeline (zero LLM math):
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_DOWN
 from typing import Any, Literal
 
@@ -40,9 +40,11 @@ from app.pricing.rewards_registry import (
     calculate_intrinsic_reward,
     find_program_for_card,
 )
-from app.pricing.structured_offers import _fmt_inr, format_freshness_label
+from app.pricing.fmt import fmt_inr as _fmt_inr, format_freshness_label
+from app.pricing.ways_to_pay import GiftCardRate, WaysToPay, build_ways_to_pay
 
 ZERO = Decimal("0")
+IST = timezone(timedelta(hours=5, minutes=30))
 RUPEE = Decimal("1")
 
 RETAILER_DISPLAY_NAMES: dict[str, str] = {
@@ -209,6 +211,7 @@ class UniversalStoreOfferSummary(BaseModel):
     delivery_estimate: str | None = None
     pdp_notes: list[str] = Field(default_factory=list)
     sticker_price_inr: int
+    ways_to_pay: WaysToPay
     has_owned_cards: bool = False
     best_route: CardPaymentRoute
     best_unowned_route: CardPaymentRoute | None = None
@@ -743,6 +746,24 @@ def _compute_card_route(
     )
 
 
+def _own_reward(
+    card: dict[str, Any], price: Decimal, store: str, pref: RedemptionPreference, is_prime_member: bool | None, inr_per_mile: Decimal | None,
+) -> tuple[Decimal, str, str]:
+    """What a saved card returns by itself: (money, its form, points note). Points stay a note."""
+    program = find_program_for_card(str(card.get("card_name", "")), str(card.get("bank_name", "")))
+    if program is None:
+        return ZERO, "", ""
+    # Unknown Prime status gets the lower rate: a promise the shopper may not qualify for is worse than a modest one.
+    r = calculate_intrinsic_reward(program, price, store, redemption_pref=pref, is_prime_member=bool(is_prime_member), inr_per_mile_override=inr_per_mile)
+    money = r.guaranteed_cash_inr + r.wallet_cashback_inr
+    if money > ZERO:
+        note = f"{_fmt_inr(r.alternate_amount_inr)} with Prime" if r.alternate_amount_inr and not is_prime_member else ""
+        return money, r.unit_name if r.wallet_cashback_inr else "cashback on your card bill", note
+    if r.units_earned:
+        return ZERO, "", f"Also earns {r.units_earned:,} {r.unit_name}, worth about {_fmt_inr(r.selected_estimated_inr)}. Not counted in the price."
+    return ZERO, "", ""
+
+
 def _default_catalog_cards() -> list[dict[str, Any]]:
     return [
         {
@@ -777,6 +798,9 @@ def evaluate_store_offers(
     redemption_pref: RedemptionPreference = "typical",
     inr_per_mile: Decimal | float | None = None,
     is_prime_member: bool | None = None,
+    gift_cards: list[GiftCardRate] | None = None,
+    fee: int = 0,
+    fee_label: str = "",
     now: datetime | None = None,
 ) -> UniversalStoreOfferSummary:
     """Compute full Layer A + Layer B offers, card routes, and grouped tiles for ONE store."""
@@ -856,13 +880,13 @@ def evaluate_store_offers(
     rewards_items.sort(key=lambda x: (not x.matches_user_card, not x.is_guaranteed, -(x.computed_amount_inr or 0)))
 
     # 3. Group into identical buckets across every store row
-    gift_cards = [x for x in eval_verified if x.group == "GIFT_CARD"]
+    gift_card_rows = [x for x in eval_verified if x.group == "GIFT_CARD"]
     bank_credit = [x for x in eval_verified if x.group == "BANK_CREDIT"]
     bank_debit = [x for x in eval_verified if x.group == "BANK_DEBIT"]
     emi = [x for x in eval_verified if x.group == "EMI"]
     wallet_upi = [x for x in eval_verified if x.group in ("UPI_WALLET", "COUPON")]
 
-    for grp in (gift_cards, bank_credit, bank_debit, emi, wallet_upi):
+    for grp in (gift_card_rows, bank_credit, bank_debit, emi, wallet_upi):
         grp.sort(key=lambda x: (not x.eligible_for_product, not x.matches_user_card, not x.eligible_for_price, -(x.computed_amount_inr or 0)))
 
     offers_for_my_cards = [
@@ -953,7 +977,25 @@ def evaluate_store_offers(
     else:
         status_note = f"{len(eval_verified)} merchant offers read, {freshness}."
 
+    owned_cards = [c for c in cards if str(c.get("card_name", "")).strip().lower() in canonical_owned]
+    ways = build_ways_to_pay(
+        store_name=display,
+        price=price_dec,
+        offers=[*m_offers, *u_offers],
+        owned_cards=owned_cards,
+        own_card_rewards={str(c["card_name"]): _own_reward(c, price_dec, store, redemption_pref, is_prime_member, mile_dec) for c in owned_cards},
+        card_pages={p.card_name: p.source_url for p in REWARD_PROGRAMS},
+        gift_cards=[g for g in gift_cards or [] if retailer_display_name(g.store) == display],
+        is_prime_member=bool(is_prime_member),
+        product={"brand": brand, "category": category, "sku": sku, "title": title},
+        offers_read=offer_status != "OFFERS_BLOCKED",
+        fee=fee,
+        fee_label=fee_label,
+        today=ref_now.astimezone(IST).date(),
+    )
+
     return UniversalStoreOfferSummary(
+        ways_to_pay=ways,
         store=store,
         store_display=display,
         url=url,
@@ -970,7 +1012,7 @@ def evaluate_store_offers(
         best_unowned_route=best_unowned,
         all_card_routes=all_routes,
         offers_for_my_cards=offers_for_my_cards,
-        gift_card_offers=gift_cards,
+        gift_card_offers=gift_card_rows,
         bank_credit_offers=bank_credit,
         bank_debit_offers=bank_debit,
         emi_offers=emi,
@@ -985,34 +1027,25 @@ def rank_stores_by_effective_price(
     *,
     sort_by: Literal["effective", "sticker"] = "effective",
 ) -> StoreRankingResult:
-    """Re-rank verified exact store summaries and build the honest comparison headline."""
+    """Order stores by what the shopper's best way to pay really costs. Points never decide it."""
     if not summaries:
         return StoreRankingResult()
 
     by_sticker = sorted(summaries, key=lambda s: s.sticker_price_inr)
-    by_effective = sorted(summaries, key=lambda s: (s.best_route.effective_estimated_inr, s.best_route.effective_guaranteed_inr, s.sticker_price_inr))
-
-    cheapest_s = by_sticker[0]
-    cheapest_e = by_effective[0]
-    if cheapest_s.store == cheapest_e.store:
-        if cheapest_e.has_owned_cards and cheapest_e.best_route.effective_estimated_inr < cheapest_e.sticker_price_inr:
-            headline = f"Cheapest sticker & after your cards: {cheapest_e.store_display} ({_fmt_inr(cheapest_e.best_route.effective_estimated_inr)})."
-        else:
-            headline = f"Cheapest sticker: {cheapest_s.store_display} ({_fmt_inr(cheapest_s.sticker_price_inr)})."
+    by_effective = sorted(summaries, key=lambda s: (s.ways_to_pay.best.final, s.ways_to_pay.best.pay_now))
+    cheapest_s, cheapest_e = by_sticker[0], by_effective[0]
+    best = cheapest_e.ways_to_pay.best
+    if best.saving:
+        headline = f"{cheapest_e.store_display} works out cheapest: {_fmt_inr(best.final)} with {best.label}."
     else:
-        headline = (
-            f"Cheapest sticker: {cheapest_s.store_display} ({_fmt_inr(cheapest_s.sticker_price_inr)}). "
-            f"Cheapest after your cards: {cheapest_e.store_display} ({_fmt_inr(cheapest_e.best_route.effective_estimated_inr)})."
-        )
-
-    ordered = by_sticker if sort_by == "sticker" else by_effective
+        headline = f"{cheapest_s.store_display} has the lowest price: {_fmt_inr(cheapest_s.sticker_price_inr)}."
     return StoreRankingResult(
         cheapest_sticker_store=cheapest_s.store,
         cheapest_sticker_display=cheapest_s.store_display,
         cheapest_sticker_price_inr=cheapest_s.sticker_price_inr,
         cheapest_effective_store=cheapest_e.store,
         cheapest_effective_display=cheapest_e.store_display,
-        cheapest_effective_price_inr=cheapest_e.best_route.effective_estimated_inr,
+        cheapest_effective_price_inr=best.final,
         comparison_headline=headline,
-        ranked_stores=ordered,
+        ranked_stores=by_sticker if sort_by == "sticker" else by_effective,
     )

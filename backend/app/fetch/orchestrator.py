@@ -131,6 +131,8 @@ class FetchOrchestrator:
         for tier in Tier:
             if tier < start or (tier is Tier.BROWSER and (not use_browser or kind == "json")):
                 continue
+            if tier is not Tier.PAID and last is not None and last.outcome in BLOCKED:
+                continue  # refused once: coming back as another browser is how a connection gets banned
             if tier is Tier.SESSION and last is not None and last.outcome is Outcome.PARSE_EMPTY:
                 continue  # an empty shell stays empty without a browser
             # paid only for a page a free tier could not get past, never for one that was read but not parsed
@@ -144,7 +146,7 @@ class FetchOrchestrator:
             for proxy in candidates:
                 page = await self._attempt(tier, url, domain, proxy, kind)
                 last = page
-                if page.ok or page.outcome in (Outcome.RATE_LIMITED, Outcome.PARSE_EMPTY) \
+                if page.ok or page.outcome in BLOCKED or page.outcome in (Outcome.RATE_LIMITED, Outcome.PARSE_EMPTY) \
                         or (page.error or "").startswith("refused"):
                     break
                 if tier is Tier.SESSION:

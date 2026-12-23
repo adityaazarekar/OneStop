@@ -1,14 +1,14 @@
 {
   "old_matcher": {
-    "exact_tp": 70,
-    "exact_fp": 44,
-    "exact_fn": 2,
-    "exact_precision": 0.614,
-    "exact_recall": 0.9722,
+    "exact_tp": 69,
+    "exact_fp": 43,
+    "exact_fn": 3,
+    "exact_precision": 0.6161,
+    "exact_recall": 0.9583,
     "slice_false_exacts": {
       "missing_attr_positive": 32,
       "gtin_collision": 8,
-      "hard_model_reject": 3,
+      "hard_model_reject": 2,
       "single_attr_flip": 1
     },
     "slice_totals": {
@@ -31,7 +31,7 @@
     "exact_recall": 1.0,
     "abstention_rate": 0.1942,
     "hallucinated_span_rate": 0.0,
-    "p95_stage1_latency_ms": 0.5938,
+    "p95_stage1_latency_ms": 0.4157,
     "slices": {
       "exact_positive": {
         "total": 64,

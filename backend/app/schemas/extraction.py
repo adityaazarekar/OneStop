@@ -128,6 +128,9 @@ class CompetitorQuote(BaseModel):
     url: str
     sku: str = ""
     in_stock: bool = True
+    # False: only the store's search index says "in stock"; its product page could not be read
+    stock_confirmed: bool = True
+    stock_note: str | None = None
     is_transactional_store: bool = True
     seller_name: str | None = None
     seller_rating: float | None = None
@@ -498,6 +501,8 @@ class StoreRankingChoice(BaseModel):
     variant_note: str | None = None  # same model in another finish: shown with this label, never wins
     eta_label: str = "Delivery not stated"
     pincode_confirmed: bool = False
+    stock_confirmed: bool = True  # False: only the store's search index says it is in stock
+    stock_note: str | None = None
     is_grey_import: bool = False
     grey_import_reason: str | None = None
     title_spec_conflict: bool = False
@@ -678,7 +683,7 @@ class AnalysisResponse(BaseModel):
     quick_commerce_quotes: list[QuickCommerceQuote] = Field(default_factory=list)
     llm_summary: ExecutiveSummary | None = None
     cash_vs_points: CashVsPointsReport | None = None
-    structured_offers: dict | None = None
+    store_offers: dict | None = None
     recommendation: dict | None = None
 
 

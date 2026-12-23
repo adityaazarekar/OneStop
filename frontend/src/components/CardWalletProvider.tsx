@@ -94,10 +94,22 @@ export function CardWalletProvider({ children }: { children: React.ReactNode }) 
     };
   }, []);
 
+  // The extension just copied a newer card list here
+  React.useEffect(() => {
+    const reload = () => {
+      try {
+        setSelectedIds(JSON.parse(localStorage.getItem(STORAGE_KEY) || "[]"));
+      } catch {}
+    };
+    window.addEventListener("onestop:cards", reload);
+    return () => window.removeEventListener("onestop:cards", reload);
+  }, []);
+
   const persist = (ids: string[]) => {
     setSelectedIds(ids);
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(ids));
+      localStorage.setItem("onestop_cards_at", String(Date.now())); // lets the extension tell which list is newer
     } catch {}
   };
 
@@ -159,63 +171,21 @@ export function CardWalletProvider({ children }: { children: React.ReactNode }) 
       <Sheet
         open={sheetOpen}
         onClose={() => setSheetOpen(false)}
-        title="My cards & rewards"
-        description="Pick the cards you own and how you usually redeem points so we rank stores by what you'll really pay."
+        title="My cards"
+        description="Pick the cards you have. We never ask for card numbers."
       >
         <div className="space-y-5">
-          {/* Redemption preference */}
-          <div className="space-y-2">
-            <div className="text-[13px] font-semibold text-text">How do you redeem points?</div>
-            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-              {PREF_OPTIONS.map((opt) => {
-                const active = redemptionPref === opt.value;
-                return (
-                  <button
-                    key={opt.value}
-                    type="button"
-                    onClick={() => setRedemptionPref(opt.value)}
-                    className={`min-h-[46px] px-3 py-2 rounded-[10px] text-left transition-colors ${
-                      active
-                        ? "bg-accent-subtle text-accent ring-1 ring-accent/40"
-                        : "bg-surface-2 text-text hover:bg-surface-3"
-                    }`}
-                  >
-                    <div className="text-[13px] font-semibold">{opt.label}</div>
-                    <div className="text-[11px] text-muted">{opt.desc}</div>
-                  </button>
-                );
-              })}
-            </div>
-            <div className="flex flex-wrap items-center gap-3 pt-1 text-[12px]">
-              <label className="flex items-center gap-2 text-muted">
-                <span>₹ per mile (optional):</span>
-                <input
-                  type="number"
-                  step="0.1"
-                  min="0.1"
-                  max="10"
-                  placeholder="Default"
-                  value={inrPerMile ?? ""}
-                  onChange={(e) => {
-                    const v = e.target.value;
-                    setInrPerMile(v ? Number(v) : null);
-                  }}
-                  className="w-20 min-h-[34px] px-2 rounded-[8px] border border-border bg-surface text-text money text-[12px]"
-                />
-              </label>
-              <label className="flex items-center gap-2 text-muted cursor-pointer">
+              <label className="flex items-center gap-2 text-[14px] text-text cursor-pointer min-h-[44px]">
                 <input
                   type="checkbox"
                   checked={isPrimeMember === true}
                   onChange={(e) => setIsPrimeMember(e.target.checked ? true : false)}
-                  className="rounded border-border accent-[#0D6A52]"
+                  className="rounded border-border accent-[var(--accent)]"
                 />
                 <span>I have Amazon Prime</span>
               </label>
-            </div>
-          </div>
 
-          <div className="border-t border-border/80 pt-4 space-y-3">
+          <div className="space-y-3">
             <div className="flex items-center justify-between text-[13px]">
               <span className="text-muted tabular-nums">
                 {selectedIds.length} of {cards.length} selected
@@ -293,6 +263,50 @@ export function CardWalletProvider({ children }: { children: React.ReactNode }) 
                 })}
               </div>
             )}
+          </div>
+
+          {/* Redemption preference */}
+          <div className="space-y-2 border-t border-border pt-4">
+            <div className="text-[13px] font-semibold text-text">How do you use card points?</div>
+            <p className="text-[12px] text-muted">Only changes what your points are worth in the notes. It never changes a price.</p>
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+              {PREF_OPTIONS.map((opt) => {
+                const active = redemptionPref === opt.value;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    onClick={() => setRedemptionPref(opt.value)}
+                    className={`min-h-[46px] px-3 py-2 rounded-[10px] text-left transition-colors ${
+                      active
+                        ? "bg-accent-subtle text-accent ring-1 ring-accent/40"
+                        : "bg-surface-2 text-text hover:bg-surface-3"
+                    }`}
+                  >
+                    <div className="text-[13px] font-semibold">{opt.label}</div>
+                    <div className="text-[11px] text-muted">{opt.desc}</div>
+                  </button>
+                );
+              })}
+            </div>
+            <div className="flex flex-wrap items-center gap-3 pt-1 text-[12px]">
+              <label className="flex items-center gap-2 text-muted">
+                <span>₹ per mile (optional):</span>
+                <input
+                  type="number"
+                  step="0.1"
+                  min="0.1"
+                  max="10"
+                  placeholder="Default"
+                  value={inrPerMile ?? ""}
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    setInrPerMile(v ? Number(v) : null);
+                  }}
+                  className="w-20 min-h-[34px] px-2 rounded-[8px] border border-border bg-surface text-text money text-[12px]"
+                />
+              </label>
+            </div>
           </div>
 
           <div className="pt-1">

@@ -1,5 +1,8 @@
 import type { Config } from "tailwindcss";
 
+/** Lets `bg-accent/40` work: Tailwind cannot fade a plain var() colour. */
+const c = (name: string) => `color-mix(in srgb, var(--${name}) calc(<alpha-value> * 100%), transparent)`;
+
 const config: Config = {
   content: [
     "./src/pages/**/*.{js,ts,jsx,tsx,mdx}",
@@ -10,36 +13,45 @@ const config: Config = {
   theme: {
     extend: {
       colors: {
-        bg: "var(--bg)",
-        surface: "var(--surface)",
-        "surface-2": "var(--surface-2)",
-        "surface-3": "var(--surface-3)",
-        border: "var(--border)",
-        text: "var(--text)",
-        muted: "var(--muted)",
+        bg: c("bg"),
+        surface: c("surface"),
+        "surface-2": c("surface-2"),
+        "surface-3": c("surface-3"),
+        border: c("border"),
+        text: c("text"),
+        muted: c("muted"),
         accent: {
-          DEFAULT: "var(--accent)",
-          hover: "var(--accent-hover)",
-          fg: "var(--accent-fg)",
-          subtle: "var(--accent-subtle)",
+          DEFAULT: c("accent"),
+          hover: c("accent-hover"),
+          fg: c("accent-fg"),
+          subtle: c("accent-subtle"),
         },
         warn: {
-          DEFAULT: "var(--warn)",
-          subtle: "var(--warn-subtle)",
+          DEFAULT: c("warn"),
+          subtle: c("warn-subtle"),
         },
         danger: {
-          DEFAULT: "var(--danger)",
-          subtle: "var(--danger-subtle)",
+          DEFAULT: c("danger"),
+          subtle: c("danger-subtle"),
+        },
+        save: c("save"),
+        "chart-label": "var(--chart-label)",
+        "chart-tooltip-background": "var(--chart-tooltip-background)",
+        "chart-tooltip-foreground": "var(--chart-tooltip-foreground)",
+        "chart-tooltip-muted": "var(--chart-tooltip-muted)",
+        mark: {
+          DEFAULT: c("mark"),
+          fg: c("mark-fg"),
         },
         info: {
-          DEFAULT: "var(--info)",
-          subtle: "var(--info-subtle)",
+          DEFAULT: c("info"),
+          subtle: c("info-subtle"),
         },
       },
       fontFamily: {
-        display: ["var(--font-display)", "Georgia", "serif"],
+        display: ["var(--font-sans)", "system-ui", "sans-serif"],
         sans: ["var(--font-sans)", "system-ui", "sans-serif"],
-        mono: ["var(--font-mono)", "monospace"],
+        mono: ["var(--font-sans)", "system-ui", "sans-serif"],
       },
       borderRadius: {
         DEFAULT: "10px",
@@ -50,26 +62,6 @@ const config: Config = {
       boxShadow: {
         card: "var(--shadow-card)",
         popover: "var(--shadow-popover)",
-      },
-      keyframes: {
-        "fade-in-up": {
-          from: { opacity: "0", transform: "translateY(8px)" },
-          to: { opacity: "1", transform: "translateY(0)" },
-        },
-        "deal-settle": {
-          "0%": { boxShadow: "0 0 0 0 rgba(88, 193, 155, 0.35)" },
-          "60%": { boxShadow: "0 0 0 6px rgba(88, 193, 155, 0)" },
-          "100%": { boxShadow: "0 0 0 0 rgba(88, 193, 155, 0)" },
-        },
-        "expand-in": {
-          from: { opacity: "0", transform: "translateY(-4px)" },
-          to: { opacity: "1", transform: "translateY(0)" },
-        },
-      },
-      animation: {
-        "fade-in-up": "fade-in-up 0.35s cubic-bezier(0.22, 1, 0.36, 1) both",
-        "deal-settle": "deal-settle 1.1s ease-out 1",
-        "expand-in": "expand-in 0.22s ease-out both",
       },
     },
   },

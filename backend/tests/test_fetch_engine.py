@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from app.fetch.robots import SitePausedError
 from app.fetch.orchestrator import Tier
 from app.fetch.proxies import ProxyPoolManager
 from app.fetch.validator import Outcome, validate
@@ -46,7 +47,7 @@ def test_json_endpoints_are_checked_as_json():
 @pytest.mark.asyncio
 async def test_escalates_only_past_failing_tiers_then_remembers_the_winner(fetch_engine):
     calls = {t: [] for t in Tier}
-    fetch_engine._fetchers.update({Tier.HTTP: answer(403, calls=calls[Tier.HTTP]),
+    fetch_engine._fetchers.update({Tier.HTTP: answer(500, calls=calls[Tier.HTTP]),
                                    Tier.SESSION: answer(200, REAL, calls=calls[Tier.SESSION]),
                                    Tier.BROWSER: answer(200, REAL, calls=calls[Tier.BROWSER])})
     page = await fetch_engine.fetch(URL)
@@ -56,7 +57,7 @@ async def test_escalates_only_past_failing_tiers_then_remembers_the_winner(fetch
     page2 = await fetch_engine.fetch(URL.replace("x1", "x2"))
     assert page2.tier is Tier.SESSION and len(calls[Tier.HTTP]) == 1  # the store now starts at its winning tier
     stats = await fetch_engine.memory.snapshot()
-    assert stats["shop.example.in"]["http"]["soft_ban"] == 1 and stats["shop.example.in"]["http"]["escalated"] == 1
+    assert stats["shop.example.in"]["http"]["network_error"] == 1 and stats["shop.example.in"]["http"]["escalated"] == 1
 
 
 @pytest.mark.asyncio
@@ -84,22 +85,25 @@ async def test_rate_limit_trips_the_breaker_and_stops(fetch_engine):
                                    Tier.SESSION: answer(200, REAL, calls=calls)})
     page = await fetch_engine.fetch(URL)
     assert page.outcome is Outcome.RATE_LIMITED and len(calls) == 1
-    again = await fetch_engine.fetch(URL)
-    assert again.error.startswith("circuit_open") and len(calls) == 1
+    with pytest.raises(SitePausedError):
+        await fetch_engine.fetch(URL)
+    assert len(calls) == 1
 
 
 @pytest.mark.asyncio
-async def test_store_blocked_on_every_tier_is_left_alone(fetch_engine):
+async def test_one_refusal_and_the_store_is_left_alone(fetch_engine):
     calls = []
     for t in (Tier.HTTP, Tier.SESSION, Tier.BROWSER):
         fetch_engine._fetchers[t] = answer(403, calls=calls)
     page = await fetch_engine.fetch(URL)
-    assert page.failure == "blocked:403" and len(calls) == 3
-    assert (await fetch_engine.fetch(URL)).error.startswith("circuit_open") and len(calls) == 3
+    assert page.failure == "blocked:403" and len(calls) == 1  # no second try as another browser
+    with pytest.raises(SitePausedError):
+        await fetch_engine.fetch(URL)
+    assert len(calls) == 1
 
 
 @pytest.mark.asyncio
-async def test_blocked_proxy_cools_down_and_the_next_one_is_tried(fetch_engine):
+async def test_a_refusal_is_not_retried_through_a_proxy(fetch_engine):
     fetch_engine.proxies = ProxyPoolManager({"datacenter": ["http://u:p@10.9.9.9:8000"]})
     seen = []
 
@@ -109,7 +113,7 @@ async def test_blocked_proxy_cools_down_and_the_next_one_is_tried(fetch_engine):
 
     fetch_engine._fetchers[Tier.HTTP] = http
     page = await fetch_engine.fetch(URL)
-    assert page.ok and seen == [None, "http://u:p@10.9.9.9:8000"]
+    assert not page.ok and seen == [None]
     assert fetch_engine.proxies.candidates("shop.example.in", "http") == ["http://u:p@10.9.9.9:8000"]
     snap = fetch_engine.proxies.snapshot()
     assert "u:p" not in json.dumps(snap) and snap["direct"]["cooling_down_for"] == ["shop.example.in/http"]

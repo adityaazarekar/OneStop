@@ -224,7 +224,6 @@ export default function WarrantyVaultPage() {
       <Sheet
         open={dialogOpen}
         onClose={() => !uploading && setDialogOpen(false)}
-        variant="dialog"
         title="Add PDF invoice"
         description="Drop a tax invoice PDF from Amazon, Flipkart, or Croma."
       >

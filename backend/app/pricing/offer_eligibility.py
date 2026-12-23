@@ -102,6 +102,11 @@ class UniversalOffer(BaseModel):
     valid_to: date | None = None
     payout_timing: str | None = None
     payout_form: str | None = None
+    terms_url: str | None = None
+    emi_monthly: Decimal | None = None
+    emi_total: Decimal | None = None
+    cannot_combine: bool = False
+    scope_note: str | None = None
     source_url: str = ""
     scraped_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     raw_terms_text: str = ""
@@ -131,6 +136,14 @@ _ISSUER_PATTERNS: tuple[tuple[str, str], ...] = (
     (r"\bbank\s+of\s+baroda\b|\bbob(?:\s+card)?\b", "BOB"),
     (r"\bfederal(?:\s+bank)?\b", "Federal"),
     (r"\bonecard\b|\bone\s+card\b", "OneCard"),
+    (r"\bpnb\b|\bpunjab\s+national(?:\s+bank)?\b", "Punjab National"),
+    (r"\bdbs(?:\s+bank)?\b", "DBS"),
+    (r"\bcanara(?:\s+bank)?\b", "Canara"),
+    (r"\bunion\s+bank\b", "Union"),
+    (r"\bbank\s+of\s+india\b(?<!state bank of india)", "Bank of India"),
+    (r"\bidbi(?:\s+bank)?\b", "IDBI"),
+    (r"\bcitibank\b|\bciti\s+bank\b", "Citi"),
+    (r"\bbandhan(?:\s+bank)?\b", "Bandhan"),
 )
 
 _VARIANT_PATTERNS: tuple[tuple[str, str, str], ...] = (
@@ -319,9 +332,10 @@ def classify_eligible_instruments(raw_terms_text: str, *, title: str = "") -> El
     )
 
     card_types: list[Literal["credit_card", "debit_card"]] = []
-    if re.search(r"\bcredit\s+card|\bcc\s+emi|\bcards?\s+emi\b", incl_text, flags=re.I):
+    both = re.search(r"\bcredit\s*(?:/|&|,|and|or)\s*debit\b|\bdebit\s*(?:/|&|,|and|or)\s*credit\b", incl_text, flags=re.I)
+    if both or re.search(r"\bcredit\s+card|\bcc\s+emi|\bcards?\s+emi\b", incl_text, flags=re.I):
         card_types.append("credit_card")
-    if re.search(r"\bdebit\s+card|\bdc\s+emi\b", incl_text, flags=re.I):
+    if both or re.search(r"\bdebit\s+card|\bdc\s+emi\b", incl_text, flags=re.I):
         card_types.append("debit_card")
 
     is_ambiguous_select = False
@@ -651,6 +665,9 @@ def match_offer_to_db_cards(
     return out
 
 
+_NOT_BANKS = ("Amex", "OneCard", "Bank of India", "HSBC", "Standard Chartered")
+
+
 def format_who_gets_it(ei: EligibleInstruments) -> str:
     """Plain-English summary for offer detail rows ('All ICICI credit cards except Amazon Pay ICICI')."""
     if ei.is_ambiguous_select:
@@ -670,7 +687,7 @@ def format_who_gets_it(ei: EligibleInstruments) -> str:
     elif ei.scope == "NETWORK_SPECIFIC" and ei.networks:
         base = f"{', '.join(n.upper() for n in ei.networks)} {ctype} only"
     elif ei.scope == "ISSUER_ALL_CARDS" and ei.issuers:
-        base = f"All {', '.join(ei.issuers)} Bank {ctype}"
+        base = f"{', '.join(i if i in _NOT_BANKS or i.endswith('Bank') else f'{i} Bank' for i in ei.issuers)} {ctype}"
     else:
         base = f"All bank {ctype}"
 

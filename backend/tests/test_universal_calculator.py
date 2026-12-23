@@ -323,8 +323,9 @@ def test_23_axis_atlas_mile_override():
 
 # 24. Store re-ranking flips winner when Vijay Sales HDFC slab + Infinia beats JioMart sticker!
 def test_24_reranking_flips_winner_from_sticker_to_effective():
+    # A full-payment offer: an EMI-only discount or points must not move a store up the list
     vs_slab = _make_offer(
-        "₹ 3,500 Instant Discount on HDFC Bank EMI Transactions Made on ₹ 1,00,000 to ₹ 1,49,999.",
+        "₹ 3,500 Instant Discount on HDFC Bank Credit Card Transactions Made on ₹ 1,00,000 to ₹ 1,49,999.",
         store="vijaysales",
     )
     jm = evaluate_store_offers(
@@ -342,8 +343,7 @@ def test_24_reranking_flips_winner_from_sticker_to_effective():
     ranked = rank_stores_by_effective_price([jm, vs, am], sort_by="effective")
     assert ranked.cheapest_sticker_store == "jiomart"
     assert ranked.cheapest_effective_store == "vijaysales"
-    assert "Cheapest sticker: JioMart" in ranked.comparison_headline
-    assert "Cheapest after your cards: Vijay Sales" in ranked.comparison_headline
+    assert "Vijay Sales works out cheapest: ₹1,23,490" in ranked.comparison_headline
     assert ranked.ranked_stores[0].store == "vijaysales"
 
 

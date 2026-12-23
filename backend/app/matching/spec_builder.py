@@ -101,6 +101,12 @@ def _make_unknown_attr(name: str, kind: AttrKind, source: Source = Source.DOM_SE
     )
 
 
+def is_memory_text(value: Any) -> bool:
+    """A "size" control holding only memory ("12GB + 512GB", "512 GB"), as phone and laptop pages have."""
+    left = re.sub(r"\d+\s*(?:GB|TB)|RAM|ROM|SSD|STORAGE|[\s+/,&|()-]", "", str(value or ""), flags=re.I)
+    return not left and bool(re.search(r"\d\s*(?:GB|TB)", str(value or ""), re.I))
+
+
 def _build_typed_attr(
     name: str,
     raw_val: str | None,
@@ -333,6 +339,9 @@ def extract_selected_variant_from_html(
 
     return candidates, unselected_dimensions
 
+# "used" only as a label of its own ("- Used", "(Used)"), never inside a sentence ("can be used with")
+_USED_RE = re.compile(r"\bpre[\s-]?(?:owned|loved)\b|\bsecond[\s-]?hand\b|(?:^|[-|(\[,])\s*used\s*(?:$|[-|)\],])", re.I)
+
 
 def _extract_title_attributes_and_core_model(
     title: str,
@@ -350,9 +359,11 @@ def _extract_title_attributes_and_core_model(
 
     # 1. Condition
     t_low = title.lower()
-    if any(k in t_low for k in ("refurbished", "renewed", "reconditioned")):
+    if _USED_RE.search(title):
+        attrs["condition"] = Attr(name="condition", kind=AttrKind.ENUM, raw="Pre-owned", norm="used", evidence=ev)
+    elif any(k in t_low for k in ("refurbished", "renewed", "reconditioned")):
         attrs["condition"] = Attr(name="condition", kind=AttrKind.ENUM, raw="Refurbished", norm="refurbished", evidence=ev)
-    elif any(k in t_low for k in ("open box", "open-box", "unboxed")):
+    elif any(k in t_low for k in ("open box", "open-box", "unboxed", "store display unit", "demo unit")):
         attrs["condition"] = Attr(name="condition", kind=AttrKind.ENUM, raw="Open Box", norm="open_box", evidence=ev)
 
     # 2. RAM + Storage
@@ -474,6 +485,11 @@ def build_variant_spec(
                 return
         candidates.setdefault(attr.name, []).append(attr)
 
+    def _push_memory(val: Any, src: Source) -> None:
+        ev = Evidence(source=src, span=str(val), confidence=_SOURCE_CONFIDENCE.get(src, 0.85))
+        for a in parse_ram_and_storage(str(val), evidence=ev).values():
+            _push(a)
+
     # 1. Extract from raw HTML if available
     if html:
         html_cands, html_unselected = extract_selected_variant_from_html(html, payload.url, payload.retailer)
@@ -496,12 +512,18 @@ def build_variant_spec(
                 unselected_dims.add(k.lower())
             else:
                 src_enum = _SOURCE_MAP.get(src_str, Source.DOM_SELECTED)
+                if k == "size" and is_memory_text(val):
+                    _push_memory(val, src_enum)
+                    continue
                 _push(_build_typed_attr(k, str(val), src_enum, span=str(span or val)))
 
     for k, v in vspecs.items():
         if k in ("selected_attrs", "extraction_tier", "shopify_variant_id", "is_quick_commerce", "eta", "unit_price_inr", "unit_price_label"):
             continue
         if v is None or isinstance(v, (dict, list)):
+            continue
+        if k == "size" and is_memory_text(v):
+            _push_memory(v, Source.DOM_SELECTED)
             continue
         # Attributes in `variant_specs` come from DOM/spec table when extracted by scraper/extension
         _push(_build_typed_attr(k, str(v), Source.DOM_SELECTED))

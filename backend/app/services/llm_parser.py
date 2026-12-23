@@ -37,6 +37,7 @@ LLM_CALL_TIMEOUT_SECONDS = 4.0
 
 # Tracks runtime LLM availability: None (untested), "ok", or "degraded"
 _llm_health_state: str | None = None
+_replacement_model: str | None = None  # set when the configured model no longer exists
 _BACKGROUND_TASKS: set[asyncio.Task] = set()
 _CARD_TASKS: dict[str, asyncio.Task] = {}  # one request per title, shared by everyone waiting for it
 
@@ -400,10 +401,12 @@ class LLMParser:
             raise LLMParserError(
                 "OPENROUTER_API_KEY not configured. Set it in .env"
             )
+        global _replacement_model
+        model = _replacement_model or settings.openrouter_model
         try:
             resp = await asyncio.wait_for(
                 self._client.chat.completions.create(
-                    model=settings.openrouter_model,
+                    model=model,
                     messages=[
                         {
                             "role": "system",
@@ -420,6 +423,12 @@ class LLMParser:
             _llm_health_state = "degraded"
             raise LLMParserError(f"OpenRouter LLM call timed out after {timeout}s") from exc
         except Exception as exc:
+            default = type(settings).model_fields["openrouter_model"].default
+            # Providers retire models: fall back to the one this release was tested with, once
+            if getattr(exc, "status_code", None) == 404 and "/" in model and model != default:
+                logger.error("LLM model %s is gone (404); using %s. Update OPENROUTER_MODEL in .env", model, default)
+                _replacement_model = default
+                return await self._call(prompt, schema, timeout)
             _llm_health_state = "degraded"
             raise LLMParserError(f"OpenRouter LLM call failed: {exc}") from exc
 

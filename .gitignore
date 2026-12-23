@@ -64,3 +64,4 @@ Thumbs.db
 .toolchain/
 
 data/oracle_disagreements/
+data/cache/

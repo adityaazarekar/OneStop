@@ -1,3 +1,8 @@
+import { type ClassValue, clsx } from "clsx";
+import { twMerge } from "tailwind-merge";
+
+export const cn = (...inputs: ClassValue[]) => twMerge(clsx(inputs));
+
 export function formatINR(amount: number | null | undefined): string {
   if (amount == null || isNaN(amount)) return "₹0";
   const num = Number(amount);
@@ -26,6 +31,9 @@ export function retailerLabel(retailer: string): string {
     bigcmobiles: "BigC Mobiles",
     indiaistore: "India iStore",
     aptronixindia: "Aptronix",
+    bankofelectronics: "Bank of Electronics",
+    bajajfinserv: "Bajaj Finserv",
+    myg: "myG",
     redingtononline: "Redington Online",
   };
   return (
@@ -48,24 +56,4 @@ export function trustTone(score: number | null | undefined): {
   if (score >= 75) return { tone: "accent", label: "Good" };
   if (score >= 45) return { tone: "warn", label: "Moderate" };
   return { tone: "danger", label: "Caution" };
-}
-
-export function verdictInfo(verdict: string): {
-  tone: SemanticTone;
-  label: string;
-} {
-  switch (verdict) {
-    case "BUY_NOW":
-      return { tone: "accent", label: "Buy now" };
-    case "WAIT":
-      return { tone: "warn", label: "Wait" };
-    case "OVERPRICED":
-      return { tone: "danger", label: "Overpriced" };
-    case "FAIR_PRICE":
-      return { tone: "neutral", label: "Fair price" };
-    case "INSUFFICIENT_HISTORY":
-      return { tone: "neutral", label: "Fair price" };
-    default:
-      return { tone: "neutral", label: verdict.replace(/_/g, " ") };
-  }
 }

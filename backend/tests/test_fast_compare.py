@@ -33,6 +33,8 @@ def discover(monkeypatch):
         return None
 
     rep.set_store(rep.InMemoryDomainReputationStore())
+    asyncio.run(llm_parser.get_llm_parser())  # loaded once at start-up in the real app, so not part of what is timed
+    sd.extract_root_domain("https://example.com")
     monkeypatch.setattr(sd, "_get_redis", no_redis)
 
     def run(fast_hits, slow_hits, pages, slow_by=0.3, page_delay=0.0):

@@ -53,7 +53,7 @@
   function onCardChange() {
     const checked = cardList.querySelectorAll('input[type="checkbox"]:checked');
     const ids = Array.from(checked).map((el) => el.value);
-    chrome.storage.local.set({ userCardIds: ids });
+    chrome.storage.local.set({ userCardIds: ids, userCardIdsAt: Date.now() });
     updateSavedCount();
   }
 

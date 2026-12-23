@@ -14,6 +14,7 @@ from urllib.parse import quote, urljoin
 
 from app.fetch.guards import server_fetch_refusal
 from app.fetch.robots import RobotsDisallowedError, ensure_allowed
+from app.services.rate_guard import note_refusal
 from app.schemas.extraction import ClientPayload
 from app.services.product_matcher import extract_variant_specs_from_title
 from app.services.quick_commerce_engine import sanitize_pincode
@@ -41,6 +42,8 @@ async def _get(url: str, headers: dict[str, str] | None = None) -> str | None:
     except Exception as exc:  # network: this store adds nothing this time
         logger.debug("store search %s failed: %s", url, exc)
         return None
+    if r.status_code in (403, 429, 503):
+        await note_refusal(url, r.status_code, r.headers.get("retry-after"))
     return r.text if r.status_code == 200 else None
 
 

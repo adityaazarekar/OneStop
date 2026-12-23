@@ -323,7 +323,7 @@ def _induce_open_vocab_attributes(title: str, specs: dict[str, Any] | None = Non
         attrs["size"] = re.sub(r"\s+", " ", full_sz)
 
     # 5. Sub-model tier modifiers (Pro Max, Pro, Ultra, Plus, Mini, Lite, FE, SE, Max)
-    t_before_parens = re.split(r"[\(\[]", t)[0].lower()
+    t_before_parens = _PLUS_SIGN_RE.sub(r"\1 plus", re.split(r"[\(\[]", t)[0]).lower()
     tier_tokens: list[str] = []
     for mod in ("pro max", "pro", "ultra", "plus", "mini", "lite", "max", "fe"):
         if re.search(rf"\b{re.escape(mod)}\b", t_before_parens):
@@ -671,6 +671,10 @@ def _same_object_priced_alike(
         return False
     if target.product_type.startswith("accessory_or_part:") or candidate.product_type.startswith("accessory_or_part:"):
         return False
+    # "MacBook Air" against "2022 MacBook Air Laptop with M2 chip": one title names the other's whole object
+    for name, title in ((target.product_type, c_title), (candidate.product_type, t_title)):
+        if " " in name and f" {name.lower()} " in f" {' '.join(re.findall(r'[a-z0-9]+', title.lower()))} ":
+            return True
     t_words = [w.rstrip("s") for w in target.product_type.lower().split() if len(w) >= 2]
     c_words = {w.lower().rstrip("s") for w in re.split(r"[^a-zA-Z0-9]+", c_title) if len(w) >= 2}
     t_codes = _extract_core_alphanumeric_model_codes(t_title)
@@ -780,6 +784,17 @@ def _is_se_model(title: str) -> bool:
     return bool(re.search(r"\b[a-z]?\d{1,4}\s+(?:[45]g\s+)?se\b", (title or "").lower()))
 
 
+# Attributes with a meaning of their own; every other key is just the last word of a phrase in the title
+_NAMED_ATTRS = {
+    "variant_option", "pack_count", "size", "capacity", "ram", "net_weight_or_volume", "dimension", "dimension_cm",
+    "capacity_ton", "concentration", "model_tier", "color", "colour", "condition", "storage",
+}
+
+
+def _has_phrase(title: str, phrase: str) -> bool:
+    return bool(re.search(rf"\b{re.escape(phrase)}s?\b", title or "", re.I))
+
+
 def _format_diff_badge(attr_key: str, cand_val: str) -> str:
     """Format an auto-generated human-readable variant diff badge from `(attr_key, cand_val)`."""
     v_clean = cand_val.strip()
@@ -799,6 +814,10 @@ def _format_diff_badge(attr_key: str, cand_val: str) -> str:
 _TIER_AFTER_NUMBER = r"(?:\.0)?\b[\s\-)]*((?:(?:pro|max|xl|plus|mini|lite|ultra|neo|wiz|fe|fold)\b[\s\-]*)*)"
 
 
+# "S26+" is the S26 Plus. A spaced "+" ("S26 + Charger") or one joining two values ("12GB+512GB") is not.
+_PLUS_SIGN_RE = re.compile(r"\b((?!\d+(?:gb|tb|w|mp|hz|mah)\+)[a-z]*\d{1,4}[a-z]?)\+(?![\w+])", re.I)
+
+
 def sibling_model_tier(target_title: str, candidate_title: str) -> str | None:
     """
     For the same model number, return how the candidate's tier differs ("Pro XL", "Neo", "Standard"),
@@ -806,6 +825,7 @@ def sibling_model_tier(target_title: str, candidate_title: str) -> str | None:
     Also detects single-letter series suffixes on >=2-digit model numbers (e.g. "OnePlus 13s" vs "OnePlus 13" or "13R").
     """
     # "3a" too, but not the network in "5G": "Phone (3a) Lite" is not the Phone 3a
+    target_title, candidate_title = (_PLUS_SIGN_RE.sub(r"\1 plus", t or "") for t in (target_title, candidate_title))
     anchor = re.search(r"\b(?![45]g\b|[48]k\b)([a-z]?\d{1,4}[a-z]?)\b(?!\s*(?:gb|tb|w|watts?|ml|l|kg|g|mm|cm|inch)\b)", target_title.lower())
     if anchor:
         pattern = rf"\b{anchor.group(1)}{_TIER_AFTER_NUMBER}"
@@ -953,6 +973,10 @@ def compare_product_identities(
             if tv_norm == cv_norm:
                 continue
             if tv_norm in cv_norm.split() or cv_norm in tv_norm.split():
+                continue
+            # A title can hold two phrases ending in one noun ("AI Phone, ..., Mobile Phone"); one that also
+            # carries the other page's phrase agrees with it
+            if k not in _NAMED_ATTRS and (_has_phrase(c_title, f"{tv_norm} {k}") or _has_phrase(t_title, f"{cv_norm} {k}")):
                 continue
             badge = _format_diff_badge(k, cv)
             if badge not in diff_badges:

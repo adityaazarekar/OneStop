@@ -27,6 +27,7 @@ import httpx
 import redis.asyncio as aioredis
 
 from app.config import settings
+from app.fetch.guards import SHOPPER_ONLY_SITES
 from app.schemas.extraction import ClientPayload, QuickCommerceQuote
 from app.services.product_matcher import score_candidate_match
 from app.services.rate_guard import extract_domain
@@ -44,7 +45,7 @@ QUICK_COMMERCE_PLATFORMS: dict[str, dict[str, Any]] = {
     },
     "zepto": {
         "display_name": "Zepto",
-        "domain": "zeptonow.com",
+        "domain": "zepto.com",
     },
     "instamart": {
         "display_name": "Swiggy Instamart",
@@ -107,6 +108,23 @@ def sanitize_pincode(pincode: str | None) -> str | None:
     return raw if re.fullmatch(r"[1-9]\d{5}", raw) else None
 
 
+_pincode_memory: dict[str, dict[str, Any]] = {}
+
+
+async def _look_up_pincode(pin: str) -> dict[str, Any] | None:
+    """The centre of a pincode from OpenStreetMap. Only the pincode is sent."""
+    try:
+        async with httpx.AsyncClient(timeout=4.0, headers={"User-Agent": "OneStopPriceBot/1.0"}) as client:
+            r = await client.get("https://nominatim.openstreetmap.org/search",
+                                 params={"postalcode": pin, "country": "India", "format": "json", "limit": 1})
+        hit = r.json()[0]
+        return {"pincode": pin, "lat": float(hit["lat"]), "lon": float(hit["lon"]),
+                "city": hit["display_name"].split(", ")[-3], "area": f"Pincode {pin}"}
+    except Exception as exc:
+        logger.info("pincode %s not located: %s", pin, type(exc).__name__)
+        return None
+
+
 async def resolve_pincode_location(
     pincode: str | None = None,
     *,
@@ -125,6 +143,8 @@ async def resolve_pincode_location(
         plat, plon, city, area = INDIAN_PINCODE_CENTROIDS[pin]
         return {"pincode": pin, "lat": plat, "lon": plon, "city": city, "area": area}
 
+    if pin in _pincode_memory:
+        return _pincode_memory[pin]
     cache_key = f"qc_pin:{pin}"
     if redis_client is not None:
         try:
@@ -136,9 +156,11 @@ async def resolve_pincode_location(
         except Exception:
             pass
 
-    prefix = pin[:2]
-    plat, plon, city = PINCODE_PREFIX_REGIONS.get(prefix, (None, None, None))
-    loc = {"pincode": pin, "lat": plat, "lon": plon, "city": city, "area": f"Pincode {pin}"}
+    loc = await _look_up_pincode(pin)
+    if loc is None:  # the region's main city: right for prices in most cases, so it is not remembered
+        plat, plon, city = PINCODE_PREFIX_REGIONS.get(pin[:2], (None, None, None))
+        return {"pincode": pin, "lat": plat, "lon": plon, "city": city, "area": f"Pincode {pin}"}
+    _pincode_memory[pin] = loc
 
     if redis_client is not None:
         try:
@@ -358,8 +380,12 @@ async def discover_quick_commerce_quotes(
         except Exception:
             pass
 
+    # JioMart is asked by its store adapter. The rest allow only shoppers (see SHOPPER_ONLY_SITES).
+    sites = [s for s in ("zepto.com", "swiggy.com", "bigbasket.com") if s not in SHOPPER_ONLY_SITES]
+    if not sites:
+        return []
     base = (settings.searxng_url or "http://localhost:8080").rstrip("/")
-    qc_query = f'"{query}" (site:blinkit.com OR site:zeptonow.com OR site:swiggy.com/instamart OR site:bigbasket.com OR site:jiomart.com)'
+    qc_query = f"{query} ({' OR '.join(f'site:{s}' for s in sites)})"
     hits: list[dict[str, Any]] = []
     try:
         async with httpx.AsyncClient(timeout=8.0) as client:

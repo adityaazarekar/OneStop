@@ -5,7 +5,7 @@ Enforces:
 1. Global asyncio.Semaphore(2) shared across Scrapling StealthySession & Crawl4AI
    so headless Chromium instances never overload RAM or cause timeouts.
 2. Per-domain aiolimiter.AsyncLimiter (max 1 request / 2.5 seconds per domain).
-3. Redis 30-minute per-domain circuit breaker (`cb:{domain}`) with automatic
+3. Redis per-domain circuit breaker (hours, not minutes: a refused visitor who keeps knocking gets banned) (`cb:{domain}`) with automatic
    in-memory fallback when Redis is unreachable (e.g. unit tests).
 4. Tenacity retry wrapper that retries transient network/5xx errors while
    explicitly EXCLUDING HTTP 403 / 429 (which instead trip the circuit breaker).
@@ -44,8 +44,12 @@ BROWSER_SEMAPHORE = asyncio.Semaphore(2)
 # Per-domain rate limiters: max 1 request per 2.5 seconds per domain
 _DOMAIN_LIMITERS: dict[str, AsyncLimiter] = {}
 
-# 30-minute per-domain circuit breaker TTL
-CIRCUIT_BREAKER_TTL_SECONDS = 30 * 60
+# How long a site that refused us is left alone
+CIRCUIT_BREAKER_TTL_SECONDS = 2 * 60 * 60
+MAX_BREAKER_TTL_SECONDS = 24 * 60 * 60
+MAX_VISITS_PER_HOUR = 40  # per site; a comparison needs one to six
+MIN_GAP_SECONDS = 1.0       # between two visits to one site
+_visits: dict[str, list[float]] = {}  # planned times, so waiting visits queue up
 
 # In-memory fallback circuit breaker when Redis is unavailable
 _MEMORY_CB: dict[str, tuple[float, str]] = {}
@@ -85,11 +89,11 @@ def parse_retry_after(value: str | None, now: datetime | None = None) -> float |
 
 def breaker_ttl_seconds(status_code: int | None, retry_after: float | None) -> int:
     """How long to leave a domain alone after a block: the server's Retry-After when it gives one
-    (bounded to [60 s, 30 min]); 5 min for 429/503 without it; 30 min for 403 / captcha."""
+    (bounded to [60 s, 24 h]); 1 h for 429/503 without it; 2 h for 403 / captcha."""
     if retry_after is not None:
-        return int(min(CIRCUIT_BREAKER_TTL_SECONDS, max(MIN_BREAKER_TTL_SECONDS, retry_after)))
+        return int(min(MAX_BREAKER_TTL_SECONDS, max(MIN_BREAKER_TTL_SECONDS, retry_after)))
     if status_code in (429, 503):
-        return 5 * 60
+        return 60 * 60
     return CIRCUIT_BREAKER_TTL_SECONDS
 
 
@@ -211,6 +215,29 @@ async def trip_circuit_breaker(
             await r.set(key, reason, ex=ttl_seconds)
         except Exception:
             pass
+
+
+async def may_visit(url: str) -> bool:
+    """Waits for this site's turn. False while the site is paused or has had its visits for this hour."""
+    domain = extract_domain(url)
+    if (await is_circuit_open(domain))[0]:
+        return False
+    now = time.monotonic()
+    recent = [t for t in _visits.get(domain, []) if now - t < 3600]
+    if len(recent) >= MAX_VISITS_PER_HOUR:
+        logger.warning("%s had %d visits this hour; waiting", domain, len(recent))
+        return False
+    turn = max(now, recent[-1] + MIN_GAP_SECONDS * random.uniform(1, 1.5)) if recent else now
+    _visits[domain] = [*recent, turn]
+    if turn > now:
+        await asyncio.sleep(turn - now)
+    return True
+
+
+async def note_refusal(url: str, status_code: int | None, retry_after: str | None = None) -> None:
+    """Call when a site answers 403, 429, 503 or a bot check: nothing asks it again until the pause ends."""
+    await trip_circuit_breaker(extract_domain(url), f"refused ({status_code})",
+                               ttl_seconds=breaker_ttl_seconds(status_code, parse_retry_after(retry_after)))
 
 
 def _is_retryable_exception(exc: BaseException) -> bool:

@@ -6,7 +6,7 @@ import {
   ProductDetails,
   RecentProduct,
   RedemptionPreference,
-  UniversalStoreRankingResult,
+  StoreRankingResult,
   VaultItem,
 } from "./types";
 
@@ -30,24 +30,7 @@ export async function startCompareAllStores(
   return res.json();
 }
 
-export async function previewStoreOffers(params: {
-  store: string;
-  listed_price: number;
-  raw_offer_texts?: string[];
-  raw_coupons?: string[];
-  source_url?: string;
-  user_cards?: string[];
-}) {
-  const res = await fetch(`${API_BASE}/store-offers`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(params),
-  });
-  if (!res.ok) throw new Error("Failed to compute store offers");
-  return res.json();
-}
-
-export async function compareOffersUniversal(params: {
+export async function compareOffers(params: {
   stores: Array<{
     store: string;
     url: string;
@@ -66,7 +49,7 @@ export async function compareOffersUniversal(params: {
   is_prime_member?: boolean | null;
   sort_by?: "effective" | "sticker";
   allow_live_fetch?: boolean;
-}): Promise<UniversalStoreRankingResult> {
+}): Promise<StoreRankingResult> {
   const res = await fetch(`${API_BASE}/compare-offers`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -156,30 +139,6 @@ export async function analyzeUrl(
         "Live fetch failed. The retailer may block server IPs. Please use the OneStop Chrome Extension."
     );
   }
-  return res.json();
-}
-
-export async function recalculateEffectivePrice(
-  listedPrice: number,
-  cardIds: string[],
-  retailer = "amazon_in",
-  couponDiscount = 0,
-  platformFee = 0,
-  bankOffers: any[] = []
-) {
-  const res = await fetch(`${API_BASE}/calculate-effective-price`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      listed_price: listedPrice,
-      card_ids: cardIds,
-      retailer,
-      coupon_discount: couponDiscount,
-      platform_fee: platformFee,
-      bank_offers: bankOffers,
-    }),
-  });
-  if (!res.ok) throw new Error("Failed to calculate effective price");
   return res.json();
 }
 

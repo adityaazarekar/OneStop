@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { AlertCircle, ArrowRight, Link2, Loader2 } from "lucide-react";
+import { BrandMark } from "@/components/BrandMark";
 import { useCardWallet } from "@/components/CardWalletProvider";
 import { Button } from "@/components/ui/Button";
 import { Card } from "@/components/ui/Card";
@@ -29,7 +30,6 @@ export default function HomePage() {
   const [url, setUrl] = useState("");
   const [loading, setLoading] = useState(false);
   const [checkingStore, setCheckingStore] = useState("");
-  const [elapsedMs, setElapsedMs] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [recentProducts, setRecentProducts] = useState<RecentProduct[]>([]);
   const [loadingRecent, setLoadingRecent] = useState(true);
@@ -52,14 +52,6 @@ export default function HomePage() {
     loadRecent();
   }, []);
 
-  useEffect(() => {
-    if (!loading) return;
-    const started = performance.now();
-    setElapsedMs(0);
-    const t = setInterval(() => setElapsedMs(performance.now() - started), 100);
-    return () => clearInterval(t);
-  }, [loading]);
-
   const handleAnalyze = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!url.trim() || loading) return;
@@ -70,12 +62,7 @@ export default function HomePage() {
     try {
       const store = storeFromUrl(url.trim());
       setCheckingStore(store);
-      const started = performance.now();
       const result = await analyzeUrl(url.trim(), selectedIds);
-      sessionStorage.setItem(
-        `onestop:load:${result.canonical_product_id}`,
-        JSON.stringify({ elapsedMs: performance.now() - started })
-      );
       router.push(`/product/${result.canonical_product_id}`);
     } catch (err: any) {
       setError(
@@ -87,161 +74,72 @@ export default function HomePage() {
   };
 
   return (
-    <div className="max-w-[760px] mx-auto space-y-12 pt-4 sm:pt-10">
-      {/* ── Focal Input Section ── */}
-      <section className="space-y-5">
-        <div className="space-y-2.5">
-          <h1 className="font-serif text-[40px] sm:text-[48px] leading-[1.08] tracking-tight text-text font-normal">
-            Know the real price before you buy.
-          </h1>
-          <p className="text-[16px] text-muted leading-relaxed">
-            Paste any Indian store link to compare verified prices, card savings, and whether to buy now or wait.
-          </p>
-        </div>
+    <div className="space-y-14">
+      <section className="ember rise -mx-4 -mt-6 rounded-b-[44px] px-5 pb-14 pt-16 text-center sm:mx-0 sm:mt-0 sm:rounded-[44px] sm:px-10 sm:pb-20 sm:pt-24">
+        <h1 className="mx-auto max-w-[12ch] text-balance text-[46px] font-semibold leading-[1.02] tracking-[-0.045em] sm:text-[76px]">
+          The best price, found.
+        </h1>
+        <p className="mx-auto mt-5 text-balance text-[17px] text-white/85">Paste a link. We check every store and every offer.</p>
 
-        <form onSubmit={handleAnalyze} className="space-y-3">
-          <div className="flex flex-col sm:flex-row gap-2.5">
-            <div className="relative flex-1">
-              <Link2
-                strokeWidth={1.5}
-                className="w-4 h-4 text-muted absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
-              />
-              <input
-                type="url"
-                required
-                aria-label="Product URL"
-                value={url}
-                onChange={(e) => setUrl(e.target.value)}
-                placeholder="https://www.amazon.in/dp/... or flipkart.com/..."
-                className="w-full min-h-[48px] pl-10 pr-4 rounded-[8px] border border-border bg-surface text-[14px] text-text placeholder:text-muted focus:border-accent focus:outline-none transition-colors duration-150"
-              />
-            </div>
-
-            <Button type="submit" disabled={loading} className="min-h-[48px] px-5">
-              <span>{loading ? "Checking..." : "Check price"}</span>
-              {!loading && <ArrowRight strokeWidth={1.5} className="w-4 h-4" />}
-            </Button>
+        <form onSubmit={handleAnalyze} className="mx-auto mt-9 max-w-[580px]">
+          <div className="flex items-center gap-2 rounded-full bg-white p-1.5 pl-5 text-[#111] shadow-popover transition-shadow focus-within:ring-4 focus-within:ring-white/30">
+            <Link2 strokeWidth={1.75} className="h-5 w-5 shrink-0 text-[#6E6E73]" />
+            <input
+              type="url"
+              required
+              aria-label="Product link"
+              value={url}
+              onChange={(e) => setUrl(e.target.value)}
+              placeholder="Paste a product link"
+              className="min-h-[48px] min-w-0 flex-1 bg-transparent text-[16px] outline-none placeholder:text-[#6E6E73]"
+            />
+            <button type="submit" disabled={loading} aria-label="Find the best price" className="press flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-[#111] text-white">
+              {loading ? <Loader2 className="h-5 w-5 animate-spin" /> : <ArrowRight className="h-5 w-5" />}
+            </button>
           </div>
-
-          {loading && (
-            <div
-              role="status"
-              className="rounded-[12px] border border-border bg-surface overflow-hidden animate-fade-in-up"
-            >
-              <div className="flex items-center justify-between gap-3 px-4 py-3">
-                <div className="flex items-center gap-2.5">
-                  <Loader2 strokeWidth={2} className="h-4 w-4 animate-spin text-accent" />
-                  <div>
-                    <p className="text-[14px] font-medium text-text">
-                      Fetching the product from {checkingStore || "the store"}…
-                    </p>
-                    <p className="text-[12px] text-muted">
-                      Price, seller and offers. Other stores are checked right after.
-                    </p>
-                  </div>
-                </div>
-                <span className="font-mono text-[12px] tabular-nums text-muted">
-                  {(elapsedMs / 1000).toFixed(1)}s
-                </span>
-              </div>
-              <div className="px-4 pb-4 space-y-2">
-                <Skeleton className="h-4 w-2/3" />
-                <Skeleton className="h-3 w-1/3" />
-              </div>
-            </div>
-          )}
-
-          {error && (
-            <div
-              role="alert"
-              className="rounded-[8px] border border-danger/30 bg-danger-subtle px-4 py-3 text-[13px] text-danger flex items-start justify-between gap-3"
-            >
-              <div className="flex items-start gap-2.5">
-                <AlertCircle strokeWidth={1.5} className="w-4 h-4 flex-shrink-0 mt-0.5" />
-                <span>{error}</span>
-              </div>
-              <button
-                type="button"
-                onClick={() => setError(null)}
-                className="text-[12px] font-medium underline flex-shrink-0"
-              >
-                Dismiss
-              </button>
-            </div>
-          )}
+          <p role="status" className="mt-4 min-h-[20px] text-[14px] text-white/85">{loading && `Opening ${checkingStore || "the store"}`}</p>
         </form>
       </section>
 
-      {/* ── Recent Products Compact List ── */}
-      <section className="space-y-3">
-        <div className="flex items-center justify-between">
-          <h2 className="text-[14px] font-semibold text-text">Recently checked</h2>
-          {recentProducts.length > 0 && (
-            <span className="text-[12px] text-muted tabular-nums">
-              {recentProducts.length} items
-            </span>
-          )}
+      {error && (
+        <div role="alert" className="rise mx-auto flex max-w-[580px] items-start gap-2.5 rounded-[20px] bg-danger-subtle px-5 py-4 text-[14px] text-danger">
+          <AlertCircle strokeWidth={1.75} className="mt-0.5 h-4 w-4 shrink-0" />
+          <span>{error}</span>
         </div>
+      )}
 
+      <section className="space-y-3">
+        <h2 className="text-[22px] font-semibold tracking-[-0.02em]">Recent</h2>
         <Card className="overflow-hidden">
           {loadingRecent ? (
-            <div className="divide-y divide-border">
-              {[1, 2, 3, 4, 5].map((n) => (
-                <div key={n} className="px-4 py-3.5 flex items-center justify-between gap-4">
-                  <div className="space-y-1.5 flex-1">
-                    <Skeleton className="h-4 w-3/4" />
-                    <Skeleton className="h-3 w-1/3" />
-                  </div>
-                  <Skeleton className="h-4 w-20" />
-                </div>
-              ))}
-            </div>
+            <div className="space-y-5 p-5">{[1, 2, 3, 4].map((n) => <Skeleton key={n} className="h-9 w-full" />)}</div>
           ) : recentError ? (
-            <div className="p-6 text-center space-y-3">
-              <p className="text-[13px] text-muted">Couldn&apos;t load recent products.</p>
-              <Button variant="outline" size="sm" onClick={loadRecent}>
-                Retry
-              </Button>
+            <div className="flex items-center justify-between gap-3 p-5 text-[14px] text-muted">
+              Couldn&apos;t load recent products.
+              <Button variant="outline" size="sm" onClick={loadRecent}>Try again</Button>
             </div>
           ) : recentProducts.length === 0 ? (
-            <div className="p-8 text-center">
-              <p className="text-[13px] text-muted">
-                No products checked yet. Paste a product URL above to run your first check.
-              </p>
-            </div>
+            <p className="p-8 text-center text-[14px] text-muted">Products you check appear here.</p>
           ) : (
-            <ul className="divide-y divide-border">
-              {recentProducts.map((item) => {
-                const stores =
-                  item.retailers && item.retailers.length > 0
-                    ? item.retailers.map(retailerLabel).join(", ")
-                    : "Store";
-                return (
-                  <li key={item.id}>
-                    <Link
-                      href={`/product/${item.id}`}
-                      className="min-h-[56px] px-4 py-3 flex items-center justify-between gap-4 hover:bg-surface-2/60 transition-colors duration-150"
-                    >
-                      <div className="min-w-0 flex-1">
-                        <div className="text-[14px] font-medium text-text truncate">
-                          {item.model_name}
-                        </div>
-                        <div className="text-[12px] text-muted truncate mt-0.5">
-                          {item.brand} · {stores}
-                          {!item.in_stock && " · Out of stock"}
-                        </div>
-                      </div>
-
-                      <div className="flex items-center gap-3 flex-shrink-0">
-                        <span className="font-mono text-[14px] font-medium tabular-nums text-text">
-                          {item.lowest_price ? formatINR(item.lowest_price) : "—"}
-                        </span>
-                        <ArrowRight strokeWidth={1.5} className="w-4 h-4 text-muted" />
-                      </div>
-                    </Link>
-                  </li>
-                );
-              })}
+            <ul>
+              {recentProducts.map((item, i) => (
+                <li key={item.id} className="rise border-t border-border first:border-t-0" style={{ "--i": i } as React.CSSProperties}>
+                  <Link href={`/product/${item.id}`} className="flex min-h-[68px] items-center gap-3.5 px-4 py-3 transition-colors duration-300 hover:bg-surface-2/60 sm:px-5">
+                    {typeof item.variant_specs?.image_url === "string" ? (
+                      <img src={item.variant_specs.image_url} alt="" loading="lazy" className="h-11 w-11 shrink-0 rounded-[13px] bg-white object-contain p-1 ring-1 ring-border/70" />
+                    ) : (
+                      <BrandMark name={retailerLabel(item.retailers?.[0] || "Store")} size="lg" />
+                    )}
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate text-[15px] font-medium tracking-[-0.01em]">{item.model_name}</span>
+                      <span className="block text-[13px] text-muted">
+                        {item.in_stock ? (item.retailers?.length > 1 ? `${item.retailers.length} stores` : retailerLabel(item.retailers?.[0] || "Store")) : "Out of stock"}
+                      </span>
+                    </span>
+                    <span className="money shrink-0 text-[16px] font-semibold tracking-[-0.01em]">{item.lowest_price ? formatINR(item.lowest_price) : ""}</span>
+                  </Link>
+                </li>
+              ))}
             </ul>
           )}
         </Card>

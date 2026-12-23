@@ -161,6 +161,8 @@ export interface StoreRankingChoice {
   best_user_card_net_price?: number;
   effective_price: number;
   in_stock?: boolean;
+  stock_confirmed?: boolean;
+  stock_note?: string | null;
   is_current_store?: boolean;
   seller_name: string;
   seller_type?: string;
@@ -186,95 +188,9 @@ export interface StoreRankingChoice {
   price_sanity_warning?: string | null;
   is_long_tail?: boolean;
   raw_bank_offers?: string[];
+  image_url?: string | null;
 }
 
-export interface ConditionalOfferVariant {
-  label: string;
-  condition: string;
-  rate_pct?: string | number | null;
-  amount_inr: string | number;
-  requires_membership?: string | null;
-}
-
-export interface StoreOffer {
-  id: string;
-  store: string;
-  group: "GIFT_CARD" | "BANK_CREDIT" | "BANK_DEBIT" | "EMI" | "UPI_WALLET" | "COUPON";
-  offer_type: string;
-  instrument: string;
-  card_network?: string | null;
-  benefit_type: "INSTANT_DISCOUNT" | "CASHBACK" | "REWARD_POINTS" | "COINS" | "GIFT_CARD_DISCOUNT";
-  rate_pct?: string | number | null;
-  flat_amount?: string | number | null;
-  cap?: string | number | null;
-  min_purchase?: string | number | null;
-  emi_only?: boolean;
-  non_emi_only?: boolean;
-  tenure?: string | null;
-  min_tenure_months?: number | null;
-  payment_mode: string;
-  requires_membership?: string | null;
-  validity?: string | null;
-  valid_until?: string | null;
-  is_expired?: boolean;
-  exclusions: string[];
-  mutually_exclusive_with: string[];
-  source_url: string;
-  raw_terms_text: string;
-  scraped_at: string;
-  confidence: "high" | "medium" | "low";
-  terms_available: boolean;
-  eligible: boolean;
-  ineligible_reason?: string | null;
-  computed_amount_inr?: string | number | null;
-  points_count?: number | null;
-  point_value_assumption?: string | null;
-  estimated_value_inr?: string | number | null;
-  conditional_variants?: ConditionalOfferVariant[];
-  matches_user_card?: boolean;
-  conflict_note?: string | null;
-  display_headline: string;
-  display_subtitle: string;
-  arithmetic_line: string;
-}
-
-export interface OfferStackSelection {
-  store: string;
-  listed_price_inr: string | number;
-  max_justified_saving_inr: string | number;
-  winning_offer_ids: string[];
-  winning_instrument?: string | null;
-  winning_benefit_type?: string | null;
-  requires_user_card?: boolean;
-  required_card_name?: string | null;
-  pay_now_inr: string | number;
-  instant_discount_inr: string | number;
-  cashback_later_inr: string | number;
-  gift_card_discount_inr: string | number;
-  effective_price_inr: string | number;
-  arithmetic_explanation: string;
-  steps: string[];
-  caveat?: string | null;
-  mutual_exclusion_note?: string | null;
-  freshness_label: string;
-}
-
-export interface StoreOffersBundle {
-  store: string;
-  listed_price_inr: string | number;
-  freshness_label: string;
-  scraped_at: string;
-  offers_for_my_cards: StoreOffer[];
-  gift_card_offers: StoreOffer[];
-  bank_credit_offers: StoreOffer[];
-  bank_debit_offers: StoreOffer[];
-  emi_offers: StoreOffer[];
-  upi_wallet_offers: StoreOffer[];
-  coupon_offers: StoreOffer[];
-  expired_offers: StoreOffer[];
-  unparsed_offers: StoreOffer[];
-  best_stack: OfferStackSelection;
-}
 
 export interface WhyNotStore {
   store: string;
@@ -298,7 +214,6 @@ export interface ActionableRecommendation {
   arithmetic_line: string;
   steps: string[];
   caveat: string;
-  mutual_exclusion_note?: string | null;
   why_not_others: WhyNotStore[];
   price_history_note: string;
   follow_up_prompts: FollowUpPrompt[];
@@ -411,7 +326,7 @@ export interface AnalysisResponse {
   quick_commerce_quotes?: QuickCommerceQuote[];
   llm_summary?: ExecutiveSummary | null;
   cash_vs_points?: CashVsPointsReport | null;
-  structured_offers?: StoreOffersBundle | null;
+  store_offers?: StoreOfferSummary | null;
   recommendation?: ActionableRecommendation | null;
 }
 
@@ -448,7 +363,7 @@ export interface ProductDetails {
   quick_commerce_quotes?: QuickCommerceQuote[];
   llm_summary?: ExecutiveSummary | null;
   cash_vs_points?: CashVsPointsReport | null;
-  structured_offers?: StoreOffersBundle | null;
+  store_offers?: StoreOfferSummary | null;
   recommendation?: ActionableRecommendation | null;
 }
 
@@ -467,170 +382,72 @@ export type OfferStatus =
   | "NO_OFFERS_FOUND"
   | "OFFERS_BLOCKED";
 
-export interface CalculationStep {
+export interface WayToPay {
+  kind: "plain" | "card" | "upi" | "wallet" | "coupon" | "gift_card" | "net_banking";
   label: string;
-  formula: string;
-  amount_inr: number;
-  cap_applied?: boolean;
-  kind:
-    | "sticker"
-    | "instant"
-    | "guaranteed_cashback"
-    | "wallet_cashback"
-    | "estimated_reward"
-    | "total";
-  source_url?: string;
-  checked_at?: string;
-}
-
-export interface CalculationTrace {
-  store: string;
-  store_display: string;
-  card_name: string;
-  sticker_price_inr: number;
-  pay_now_inr: number;
-  effective_guaranteed_inr: number;
-  effective_after_wallet_inr: number;
-  effective_estimated_inr: number;
-  redemption_preference: string;
-  assumption_note: string;
-  steps: CalculationStep[];
-}
-
-export interface CardEligibilityMatch {
-  card_name: string;
-  bank_name: string;
-  card_network: string;
-  eligible: boolean;
-  reason: string;
-  supporting_clause: string;
-}
-
-export interface RedemptionBreakdownOption {
-  option_id: string;
-  label: string;
-  value_inr: number;
-  inr_per_unit: string;
-  tier?: string;
-  condition: string;
-  transfer_ratio?: string | null;
-  redemption_fee_inr?: number;
-  is_estimate?: boolean;
-}
-
-export interface EvaluatedOfferItem {
-  offer_id: string;
-  store: string;
-  title: string;
-  group: string;
-  benefit_type: string;
-  headline: string;
-  who_gets_it: string;
-  how_much: string;
-  minimum_text: string;
-  payment_mode_label: string;
-  what_you_receive: string;
-  valid_till?: string | null;
-  limits?: string | null;
-  source_url: string;
+  usable: boolean;
+  needs?: string | null;
+  pay_now: number;
+  back_later: number;
+  final: number;
+  saving: number;
+  fee: number;
+  fee_label: string;
+  back_form?: string | null;
+  back_when?: string | null;
+  points_note?: string | null;
+  steps: string[];
+  conditions: string[];
+  offer_text: string;
+  terms_url: string;
+  /** The bank's own page for this card */
+  card_url: string;
   checked_at: string;
-  freshness_label: string;
-  supporting_clause: string;
-  conflict_note?: string | null;
-  is_guaranteed: boolean;
-  is_estimated: boolean;
-  merchant_locked?: string | null;
-  liquidity_note?: string | null;
-  eligible_for_product: boolean;
-  product_ineligible_reason?: string | null;
-  eligible_for_price: boolean;
-  price_ineligible_reason?: string | null;
-  computed_amount_inr?: number | null;
-  cap_applied?: boolean;
-  terms_complete: boolean;
-  missing_terms_reason?: string | null;
-  matches_user_card: boolean;
-  matching_user_cards: string[];
-  db_card_matches?: CardEligibilityMatch[];
-  condition_assumed?: string | null;
-  alternate_condition?: string | null;
-  is_expired?: boolean;
-  layer: "merchant_offer" | "card_reward";
-  units_earned: number;
-  unit_name: string;
-  redemption_breakdown: RedemptionBreakdownOption[];
-  conservative_inr?: number | null;
-  typical_inr?: number | null;
-  best_case_inr?: number | null;
-  best_use_reason: string;
-  devaluation_note?: string | null;
-  last_verified?: string | null;
+  card_types: string[];
+  site: string;
+  percent_off?: number | null;
+  in_store: boolean;
 }
 
-export interface CardPaymentRoute {
-  card_name: string;
-  bank_name: string;
-  card_network: string;
-  is_owned: boolean;
-  pay_now_inr: number;
-  instant_discount_inr: number;
-  guaranteed_cashback_inr: number;
-  wallet_cashback_inr: number;
-  wallet_merchant_lock?: string | null;
-  estimated_rewards_inr: number;
-  effective_guaranteed_inr: number;
-  effective_after_wallet_inr: number;
-  effective_estimated_inr: number;
-  total_benefit_vs_sticker_inr: number;
-  points_earned: number;
-  unit_name: string;
-  applied_merchant_offer_id?: string | null;
-  applied_merchant_offer_title?: string | null;
-  applied_payment_mode: string;
-  condition_assumed?: string | null;
-  alternate_condition?: string | null;
-  redemption_breakdown: RedemptionBreakdownOption[];
-  best_use_reason: string;
-  arithmetic_line: string;
-  summary_line: string;
-  calculation_trace: CalculationTrace;
+export interface EmiPlan {
+  label: string;
+  months?: number | null;
+  monthly?: number | null;
+  total?: number | null;
+  extra_cost?: number | null;
+  discount: number;
+  conditions: string[];
+  terms_url: string;
 }
 
-export interface UniversalStoreOfferSummary {
+export interface WaysToPayResult {
+  price: number;
+  best: WayToPay;
+  better_with?: WayToPay | null;
+  ways: WayToPay[];
+  emi: EmiPlan[];
+  not_counted: Array<{ title: string; reason: string; up_to?: number | null; if_full?: number | null; terms_url: string }>;
+  upi_note?: string | null;
+  gift_card_note?: string | null;
+}
+
+/** `ways_to_pay` is the one source for prices after offers. The API also returns older per-card routes. */
+export interface StoreOfferSummary {
   store: string;
   store_display: string;
   url: string;
   offer_status: OfferStatus;
   status_note: string;
-  checked_at: string;
   freshness_label: string;
   seller_name?: string | null;
   delivery_estimate?: string | null;
-  pdp_notes: string[];
   sticker_price_inr: number;
-  has_owned_cards: boolean;
-  best_route: CardPaymentRoute;
-  best_unowned_route?: CardPaymentRoute | null;
-  all_card_routes: CardPaymentRoute[];
-  offers_for_my_cards: EvaluatedOfferItem[];
-  gift_card_offers: EvaluatedOfferItem[];
-  bank_credit_offers: EvaluatedOfferItem[];
-  bank_debit_offers: EvaluatedOfferItem[];
-  emi_offers: EvaluatedOfferItem[];
-  wallet_upi_coupons: EvaluatedOfferItem[];
-  rewards_you_earn: EvaluatedOfferItem[];
-  couldn_t_verify: EvaluatedOfferItem[];
+  ways_to_pay: WaysToPayResult;
 }
 
-export interface UniversalStoreRankingResult {
-  cheapest_sticker_store?: string | null;
-  cheapest_sticker_display?: string | null;
-  cheapest_sticker_price_inr?: number | null;
-  cheapest_effective_store?: string | null;
-  cheapest_effective_display?: string | null;
-  cheapest_effective_price_inr?: number | null;
+export interface StoreRankingResult {
   comparison_headline: string;
-  ranked_stores: UniversalStoreOfferSummary[];
+  ranked_stores: StoreOfferSummary[];
 }
 
 export interface PriceObservationPoint {

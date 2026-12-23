@@ -19,8 +19,8 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from app.pricing.structured_offers import StoreOffersBundle, _fmt_inr
-from app.pricing.universal_calculator import retailer_display_name
+from app.pricing.fmt import fmt_inr as _fmt_inr
+from app.pricing.universal_calculator import UniversalStoreOfferSummary, retailer_display_name
 from app.schemas.extraction import BuyWaitVerdictResponse, StoreCheckStatus, StoreRankingChoice
 
 
@@ -46,7 +46,6 @@ class ActionableRecommendation(BaseModel):
     arithmetic_line: str = ""
     steps: list[str] = Field(default_factory=list)
     caveat: str
-    mutual_exclusion_note: str | None = None
     why_not_others: list[WhyNotStore] = Field(default_factory=list)
     price_history_note: str
     follow_up_prompts: list[FollowUpPrompt] = Field(default_factory=list)
@@ -104,75 +103,15 @@ def _build_price_history_note(
     return f"Typical price: close to the {_fmt_inr(median_90d)} median over {days_tracked} days ({obs_count} checks)."
 
 
-def build_actionable_recommendation(
-    *,
-    product_title: str,
-    brand: str | None,
+def _why_not_others(
     ranked_stores: list[StoreRankingChoice],
-    store_offers: StoreOffersBundle | None = None,
-    store_statuses: list[StoreCheckStatus] | None = None,
-    buy_wait: BuyWaitVerdictResponse | dict[str, Any] | None = None,
-    created_at: datetime | str | None = None,
-    next_sale_name: str | None = None,
-) -> ActionableRecommendation:
-    """Produce a grounded, transparent buying recommendation + 'Why not the others?' list."""
-    winner = next((s for s in ranked_stores if s.is_overall_winner), None) or (
-        next((s for s in ranked_stores if s.in_stock and s.listed_price > 0 and not s.is_grey_import), None)
-    ) or (ranked_stores[0] if ranked_stores else None)
-
-    raw_best_store = winner.store_name if winner else "current store"
-    best_store = retailer_display_name(raw_best_store) if ("_" in raw_best_store or raw_best_store == raw_best_store.lower()) else raw_best_store
-    base_price = float(winner.listed_price) if (winner and winner.listed_price > 0) else 0.0
-
-    best_method: str | None = None
-    pay_now = base_price
-    effective = base_price
-    savings_total = 0.0
-    arith = f"{_fmt_inr(base_price)}" if base_price > 0 else "Price not confirmed"
-    steps: list[str] = []
-    caveat = "Verify stock, seller rating, and final checkout price before paying."
-    mut_note: str | None = None
-
-    if store_offers and store_offers.best_stack and store_offers.best_stack.max_justified_saving_inr > 0:
-        bs = store_offers.best_stack
-        best_method = bs.winning_instrument
-        pay_now = float(bs.pay_now_inr)
-        effective = float(bs.effective_price_inr)
-        savings_total = float(bs.max_justified_saving_inr)
-        arith = bs.arithmetic_explanation
-        steps = list(bs.steps[:3])
-        mut_note = bs.mutual_exclusion_note
-        if bs.caveat:
-            caveat = bs.caveat
-        elif not winner or not winner.pincode_confirmed:
-            caveat = "Confirm delivery date for your pincode at checkout, and verify the offer hasn't expired."
-        headline = (
-            f"Save {_fmt_inr(savings_total)} in total. Buy from {best_store} with {best_method}: "
-            f"pay {_fmt_inr(pay_now)} now"
-            + (f" and get {_fmt_inr(float(bs.cashback_later_inr))} back later." if bs.cashback_later_inr > 0 else ".")
-        )
-    else:
-        if base_price > 0:
-            headline = f"Buy from {best_store} at {_fmt_inr(base_price)} — no other in-stock exact variant is cheaper right now."
-            steps = [
-                f"Open {best_store} and double-check the exact variant and seller name.",
-                "Enter your delivery pincode to confirm the arrival date.",
-                "Check your checkout page for account-specific card or coupon offers before paying.",
-            ]
-        else:
-            headline = f"Open {best_store} to confirm the live price and exact variant before buying."
-            steps = [
-                f"Open {best_store} and select your exact storage/colour/size.",
-                "Confirm stock and delivery date for your pincode.",
-            ]
-        if winner and not winner.in_stock:
-            caveat = f"{best_store} is currently out of stock — set an alert or check the closest in-stock variants below."
-        else:
-            caveat = "No verified card offer was applied — confirm any bank/EMI discount on checkout, and watch for stock changes."
-
-    # Build "Why not the others?" covering every ranked store + blocked/error/unlisted statuses
+    store_statuses: list[StoreCheckStatus] | None,
+    winner: StoreRankingChoice | None,
+    effective: float,
+) -> list[WhyNotStore]:
+    """Every ranked, blocked or unlisted store, with the one reason it is not the pick."""
     why_not: list[WhyNotStore] = []
-    seen_names: set[str] = {best_store.lower()}
+    seen_names: set[str] = {winner.store_name.lower()} if winner else set()
 
     for s in ranked_stores:
         if winner and s.url == winner.url and s.store_name == winner.store_name:
@@ -183,7 +122,7 @@ def build_actionable_recommendation(
         seen_names.add(key)
 
         if not s.in_stock:
-            why_not.append(WhyNotStore(store=s.store_name, reason="Out of stock right now.", category="out_of_stock"))
+            why_not.append(WhyNotStore(store=s.store_name, reason=f"{s.stock_note or 'Out of stock right now'}.", category="out_of_stock"))
         elif s.is_grey_import:
             why_not.append(WhyNotStore(store=s.store_name, reason="International / grey-import unit — check India warranty & 5G bands.", category="grey_import"))
         elif s.title_spec_conflict:
@@ -191,6 +130,8 @@ def build_actionable_recommendation(
         elif s.store_bucket in ("variant_mismatch", "unverified") or s.price_unconfirmed:
             diff_txt = ", ".join((s.variant_diff_badges or [])[:2]) or "different or unconfirmed variant"
             why_not.append(WhyNotStore(store=s.store_name, reason=f"Not the exact item: {diff_txt}.", category="different_variant"))
+        elif not s.stock_confirmed:
+            why_not.append(WhyNotStore(store=s.store_name, reason=f"{s.stock_note or 'Stock not confirmed'}.", category="other"))
         elif s.listed_price > effective and effective > 0:
             delta = s.listed_price - effective
             why_not.append(WhyNotStore(store=s.store_name, reason=f"Costs {_fmt_inr(delta)} more after offers ({_fmt_inr(s.listed_price)} listed).", category="higher_price"))
@@ -210,7 +151,96 @@ def build_actionable_recommendation(
         elif st.status == "NOT_LISTED":
             seen_names.add(key)
             why_not.append(WhyNotStore(store=st.store_name, reason="Exact product not listed on this store.", category="not_listed"))
+    return why_not
 
+
+def _no_confirmed_store(
+    ranked_stores: list[StoreRankingChoice],
+    store_statuses: list[StoreCheckStatus] | None,
+    buy_wait: BuyWaitVerdictResponse | dict[str, Any] | None,
+    created_at: datetime | str | None,
+) -> ActionableRecommendation:
+    exact = [s for s in ranked_stores if s.store_bucket in ("exact_match", "lesser_known_store")]
+    maybe = next((s for s in exact if s.in_stock and s.listed_price > 0), None)
+    if maybe:
+        headline = f"{maybe.store_name} lists it at {_fmt_inr(maybe.listed_price)}, but we could not confirm stock."
+        steps = [f"Open {maybe.store_name} and check stock for your pincode before you decide."]
+    elif exact:
+        headline = "Every store we matched is out of stock for this exact item."
+        steps = ["Check again later, or look at the other versions below."]
+    else:
+        headline = "No store confirmed this exact item yet."
+        steps = ["Open a store below and check the version, stock and price there."]
+    return ActionableRecommendation(
+        headline=headline,
+        best_store="",
+        pay_now_inr=0.0,
+        effective_price_inr=0.0,
+        arithmetic_line="",
+        steps=steps,
+        caveat="We only recommend a store when the exact item, its price and its stock are all confirmed.",
+        why_not_others=_why_not_others(ranked_stores, store_statuses, None, 0.0),
+        price_history_note=_build_price_history_note(buy_wait, 0.0, created_at=created_at),
+    )
+
+
+def build_actionable_recommendation(
+    *,
+    product_title: str,
+    brand: str | None,
+    ranked_stores: list[StoreRankingChoice],
+    store_offers: UniversalStoreOfferSummary | None = None,
+    store_statuses: list[StoreCheckStatus] | None = None,
+    buy_wait: BuyWaitVerdictResponse | dict[str, Any] | None = None,
+    created_at: datetime | str | None = None,
+    next_sale_name: str | None = None,
+) -> ActionableRecommendation:
+    """Produce a grounded, transparent buying recommendation + 'Why not the others?' list."""
+    # Only a store holding this exact item, in stock, can be recommended. Never fall back to another variant.
+    winner = next((s for s in ranked_stores if s.is_overall_winner), None)
+    if winner is None:
+        return _no_confirmed_store(ranked_stores, store_statuses, buy_wait, created_at)
+    if store_offers and store_offers.store_display != retailer_display_name(winner.retailer or winner.store_name):
+        store_offers = None  # these offers belong to another store's price
+
+    raw_best_store = winner.store_name if winner else "current store"
+    best_store = retailer_display_name(raw_best_store) if ("_" in raw_best_store or raw_best_store == raw_best_store.lower()) else raw_best_store
+    base_price = float(winner.listed_price) if (winner and winner.listed_price > 0) else 0.0
+
+    best_method: str | None = None
+    pay_now = base_price
+    effective = base_price
+    savings_total = 0.0
+    arith = f"{_fmt_inr(base_price)}" if base_price > 0 else "Price not confirmed"
+    steps: list[str] = []
+    caveat = "Verify stock, seller rating, and final checkout price before paying."
+
+    best = store_offers.ways_to_pay.best if store_offers else None
+    if best and best.saving > 0 and store_offers and store_offers.sticker_price_inr == int(base_price):
+        best_method = best.label
+        pay_now, effective, savings_total = float(best.pay_now), float(best.final), float(best.saving)
+        arith = f"{_fmt_inr(base_price)} - {_fmt_inr(best.saving)} = {_fmt_inr(best.final)}"
+        steps = best.steps[:4]
+        caveat = f"{'. '.join(best.conditions[:3])}." if best.conditions else "Check the total before you pay."
+        headline = f"Buy from {best_store} with {best.label}: pay {_fmt_inr(best.pay_now)} now" + (
+            f", get {_fmt_inr(best.back_later)} back later." if best.back_later else ".")
+    else:
+        if base_price > 0:
+            headline = f"Buy from {best_store} at {_fmt_inr(base_price)}: the lowest confirmed price for this exact item."
+            steps = [
+                f"Open {best_store} and double-check the exact variant and seller name.",
+                "Enter your delivery pincode to confirm the arrival date.",
+                "Check your checkout page for account-specific card or coupon offers before paying.",
+            ]
+        else:
+            headline = f"Open {best_store} to confirm the live price and exact variant before buying."
+            steps = [
+                f"Open {best_store} and select your exact storage/colour/size.",
+                "Confirm stock and delivery date for your pincode.",
+            ]
+        caveat = "No verified card offer was applied — confirm any bank/EMI discount on checkout, and watch for stock changes."
+
+    why_not = _why_not_others(ranked_stores, store_statuses, winner, effective)
     price_note = _build_price_history_note(buy_wait, base_price, created_at=created_at)
 
     prev_model = _derive_previous_model_label(product_title, brand)
@@ -241,7 +271,6 @@ def build_actionable_recommendation(
         arithmetic_line=arith,
         steps=steps,
         caveat=caveat,
-        mutual_exclusion_note=mut_note,
         why_not_others=why_not,
         price_history_note=price_note,
         follow_up_prompts=prompts,

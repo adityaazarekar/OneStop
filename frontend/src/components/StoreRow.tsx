@@ -1,0 +1,124 @@
+"use client";
+
+import { ArrowUpRight, ChevronDown, Zap } from "lucide-react";
+import { BrandMark } from "@/components/BrandMark";
+import { mostSaved, WaysToPay } from "@/components/WaysToPay";
+import { StoreOfferSummary, StoreRankingChoice } from "@/lib/types";
+import { formatINR, retailerLabel } from "@/lib/utils";
+
+export const storeName = (s: StoreRankingChoice) => retailerLabel(s.store_name || s.retailer);
+
+/** The exact product, from a page whose price we trust. Stock is a separate question. */
+export const isExact = (s: StoreRankingChoice) =>
+  (s.store_bucket === "exact_match" || s.store_bucket === "lesser_known_store") &&
+  !s.is_grey_import && !s.title_spec_conflict && !s.price_unconfirmed;
+
+const known = (text?: string | null) => (text && !/not (stated|confirmed)|out of stock/i.test(text) ? text : null);
+
+/** Minutes until delivery, to sort by. A store that does not say comes last. */
+export function deliveryMinutes(s: StoreRankingChoice): number {
+  const t = (known(s.eta_label) || "").toLowerCase();
+  const n = Number(t.match(/\d+/)?.[0] || 0);
+  if (/min/.test(t)) return n || 30;
+  if (/hour|hr/.test(t)) return (n || 4) * 60;
+  if (/today/.test(t)) return 600;
+  if (/tomorrow/.test(t)) return 1440;
+  if (/\d\s*day/.test(t)) return n * 1440;
+  const date = t.match(/(\d{1,2})(?:st|nd|rd|th)?\s+([a-z]{3})|([a-z]{3})[a-z]*\s+(\d{1,2})/);
+  if (!date) return Infinity;
+  const now = new Date();
+  const when = new Date(`${date[1] || date[4]} ${date[2] || date[3]} ${now.getFullYear()}`);
+  if (isNaN(when.getTime())) return Infinity;
+  if (when.getTime() < now.getTime() - 86_400_000) when.setFullYear(now.getFullYear() + 1);
+  return (when.getTime() - now.getTime()) / 60_000;
+}
+
+/** "Quantity not confirmed (you picked 500 g)" -> "Check quantity"; "Pack: 2 (you picked 1)" -> "Pack 2, not 1". */
+export function shortDifference(badge: string): string {
+  return badge
+    .replace(/^(.+?) not confirmed(?: on this page)?(?: \(.*\))?$/i, (_, what) => `Check ${what.toLowerCase().replace(/\bram\b/, "RAM")}`)
+    .replace(/^(.+?): (.+?) \(you picked (.+)\)$/i, "$1 $2, not $3")
+    .replace(/^(.+?): (.+?) \(not stated on your page\)$/i, "$1 $2")
+    .replace(/^Different model:.*/i, "Different model")
+    .replace(/^Imported version.*/i, "Imported version")
+    .replace(/^Price seen in search results only$/i, "Price not confirmed")
+    .replace(/^The store does not say if it is new$/i, "Check if new")
+    .replace(/^Outlier price$/i, "Unusual price");
+}
+
+export function PriceLink({ url, name, price, strong, muted }: { url: string; name: string; price: number | null; strong?: boolean; muted?: boolean }) {
+  return (
+    <a href={url} target="_blank" rel="noreferrer" aria-label={`Open ${name}${price ? `, ${formatINR(price)}` : ""}`}
+      className={`press money inline-flex min-h-[44px] shrink-0 items-center gap-1 rounded-full px-4 text-[16px] font-semibold tracking-[-0.01em] ${strong ? "bg-accent text-accent-fg" : muted ? "bg-surface-2 text-muted" : "bg-surface-2 text-text hover:bg-surface-3"}`}>
+      {price ? formatINR(price) : "See price"} <ArrowUpRight className="h-4 w-4 opacity-60" />
+    </a>
+  );
+}
+
+export function StoreRow({ store: s, offers, badges, isPick, pincode, i }: {
+  store: StoreRankingChoice; offers?: StoreOfferSummary; badges: string[]; isPick: boolean; pincode: string; i: number;
+}) {
+  const name = storeName(s);
+  const gone = s.in_stock === false;
+  const unsure = s.stock_confirmed === false;
+  const saved = mostSaved(offers);
+  const fee = offers?.ways_to_pay.best.fee;
+  const has = offers && (saved > 0 || offers.ways_to_pay.emi.length > 0);
+  const where = gone ? s.stock_note || "Out of stock" : unsure ? "Check stock" : known(s.eta_label) || (s.pincode_confirmed && pincode ? `Delivers to ${pincode}` : "In stock");
+  return (
+    <div className="rise border-t border-border first:border-t-0" style={{ "--i": i } as React.CSSProperties}>
+      <div className="flex items-center gap-3.5 px-4 pt-4 sm:px-5">
+        <BrandMark name={name} url={s.url} size="lg" />
+        <div className="min-w-0 flex-1">
+          <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[16px] font-semibold tracking-[-0.01em]">
+            {name}
+            {badges.map((b) => (
+              <span key={b} className="inline-flex items-center gap-0.5 rounded-full bg-mark px-2 py-0.5 text-[11px] font-semibold tracking-normal text-mark-fg">
+                {b === "Fastest" && <Zap className="h-3 w-3" />}{b}
+              </span>
+            ))}
+          </p>
+          <p className="mt-0.5 truncate text-[13px] text-muted">
+            <span className={gone ? "text-danger" : unsure ? "text-warn" : ""}>{where}</span>
+            {fee ? `, +${formatINR(fee)} fee` : ""}
+          </p>
+        </div>
+        <PriceLink url={s.url} name={name} price={s.listed_price} strong={isPick} muted={gone} />
+      </div>
+      {has ? (
+        <details className="group">
+          <summary className="flex min-h-[44px] cursor-pointer items-center gap-1 pb-1 pl-[74px] pr-4 text-[14px] font-semibold text-save sm:pl-[78px]">
+            {saved > 0 ? `Save up to ${formatINR(saved)} with offers` : "EMI plans"}
+            <ChevronDown className="h-4 w-4 transition-transform duration-300 group-open:rotate-180" />
+          </summary>
+          <div className="bg-bg/70 px-4 py-5 sm:px-5"><WaysToPay summary={offers} /></div>
+        </details>
+      ) : (
+        <div className="h-4" />
+      )}
+    </div>
+  );
+}
+
+/** A listing that is not confirmed as the same product. What differs comes first, in a few words. */
+export function OtherRow({ store: s }: { store: StoreRankingChoice }) {
+  const name = storeName(s);
+  const priced = s.listed_price > 0 && !s.price_unconfirmed;
+  const differs = [
+    ...(s.variant_diff_badges || []).filter((b) => !/^open the store/i.test(b)).map(shortDifference),
+    s.title_spec_conflict && "Page contradicts itself",
+    s.in_stock === false && "Out of stock",
+  ].filter(Boolean).slice(0, 2) as string[];
+  return (
+    <div className="flex items-center gap-3.5 border-t border-border px-4 py-3.5 first:border-t-0 sm:px-5">
+      <BrandMark name={name} url={s.url} size="lg" />
+      <div className="min-w-0 flex-1">
+        <p className="text-[15px] font-semibold tracking-[-0.01em]">{name}</p>
+        <p className="mt-1 flex flex-wrap gap-1.5">
+          {(differs.length ? differs : ["Check version"]).map((d) => <span key={d} className="rounded-[10px] bg-warn-subtle px-2 py-0.5 text-[12px] font-medium text-warn">{d}</span>)}
+        </p>
+      </div>
+      <PriceLink url={s.url} name={name} price={priced ? s.listed_price : null} muted />
+    </div>
+  );
+}

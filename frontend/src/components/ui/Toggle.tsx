@@ -24,7 +24,7 @@ export function Toggle<T extends string | number>({
     <div
       role="tablist"
       aria-label={ariaLabel}
-      className="inline-flex items-center rounded-[8px] border border-border bg-surface-2 p-0.5"
+      className="inline-flex items-center rounded-full bg-surface-3/60 p-1"
     >
       {options.map((opt) => {
         const active = opt.value === value;
@@ -35,10 +35,10 @@ export function Toggle<T extends string | number>({
             role="tab"
             aria-selected={active}
             onClick={() => onChange(opt.value)}
-            className={`min-h-[36px] px-3 rounded-[6px] text-[13px] font-medium transition-colors duration-150 ${
+            className={`min-h-[36px] rounded-full px-4 text-[13px] font-semibold transition-all duration-300 ${
               active
-                ? "bg-surface text-text border border-border"
-                : "text-muted hover:text-text border border-transparent"
+                ? "bg-surface text-text shadow-card"
+                : "text-muted hover:text-text"
             }`}
           >
             {opt.label}

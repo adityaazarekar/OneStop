@@ -145,14 +145,14 @@ def _answer(status, body=""):
 
 
 @pytest.mark.asyncio
-async def test_blocked_fast_tier_falls_through_to_browser(fetch_engine):
+async def test_blocked_fast_tier_does_not_come_back_with_a_browser(fetch_engine):
     from app.fetch.orchestrator import Tier
     from app.services.universal_scraper import extract_from_url
 
     fetch_engine._fetchers.update({Tier.HTTP: _answer(403), Tier.SESSION: _answer(403),
                                    Tier.BROWSER: _answer(200, PRODUCT_HTML)})
     p, tier = await extract_from_url("https://shop-a.example.in/p/x1")
-    assert tier == "tier2_stealth" and p.listed_price == 19999.0
+    assert p is None and tier == "blocked:403"
 
 
 @pytest.mark.asyncio

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Literal
 
@@ -16,6 +17,8 @@ class Settings(BaseSettings):
     redis_url: str = "redis://127.0.0.1:6379/0"
     env: Literal["development", "production", "test"] = "development"
     scraper_mode: Literal["live", "mock"] = "live"
+    # Re-opens each page the shopper visits to compare readings. Off: it doubles the traffic from their connection.
+    oracle_enabled: bool = False
     scraper_proxy_url: str = ""
     # {"datacenter": ["http://user:pass@host:port"], "isp": [...], "residential": [...]}; empty means direct only
     proxy_pools_json: str = ""
@@ -62,12 +65,12 @@ class Settings(BaseSettings):
     # Chrome extension ids allowed to call the API. Empty means any installed extension.
     extension_ids: list[str] = Field(default=[])
 
-    @field_validator("redis_url")
+    @field_validator("redis_url", "database_url", "database_url_sync", "searxng_url")
     @classmethod
-    def _redis_ipv4(cls, v: str) -> str:
-        # On Windows "localhost" tries IPv6 first; Docker's Redis never answers there, so every call
-        # waited the full 1.5 s connect timeout and then failed.
-        return v.replace("//localhost:", "//127.0.0.1:", 1)
+    def _local_ipv4(cls, v: str) -> str:
+        # On Windows "localhost" tries IPv6 first; Docker never answers there, so every new connection
+        # waited 2 s (and Redis, with its 1.5 s connect timeout, failed).
+        return re.sub(r"(//|@)localhost(?=[:/]|$)", r"\g<1>127.0.0.1", v, count=1)
 
     model_config = {
         "env_file": [

@@ -13,7 +13,7 @@ const toneClasses: Record<NonNullable<CardProps["tone"]>, string> = {
 export function Card({ tone = "default", className = "", children, ...props }: CardProps) {
   return (
     <div
-      className={`rounded-[12px] border ${toneClasses[tone]} ${className}`}
+      className={`rounded-[24px] border shadow-card ${toneClasses[tone]} ${className}`}
       {...props}
     >
       {children}

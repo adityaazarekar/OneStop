@@ -82,7 +82,7 @@ def test_amazon_block_page_detection_and_large_flipkart_not_flagged():
 
 
 @pytest.mark.asyncio
-async def test_never_cache_block_page_and_rotate_profiles():
+async def test_a_bot_check_ends_the_visit_and_is_never_cached():
     class DummyScraper(BaseScraper):
         retailer = "amazon_in"
 
@@ -116,8 +116,7 @@ async def test_never_cache_block_page_and_rotate_profiles():
         with pytest.raises(ScraperBlockedError):
             await scraper.fetch_page("https://store.example.com/dp/B0FQF5DG3P", auto_cache=True)
 
-    assert len(seen_profiles) == 3
-    assert len(set(seen_profiles)) == 3  # rotated 3 distinct profiles
+    assert len(seen_profiles) == 1  # no second disguise
     fake_redis.set.assert_not_called()  # block page never cached
 
 

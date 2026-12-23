@@ -270,6 +270,9 @@ def parse_ram_and_storage(
         return out
 
     combo_m = _RAM_STORAGE_COMBO_RE.search(raw)
+    # "8/256GB" is a pair; "iPhone 15 | 128GB" and "iPhone 15, 128GB" are a model number and one size
+    if combo_m and not re.match(r"\s*(?:GB|RAM|[+/])", raw[combo_m.end(1):], re.I):
+        combo_m = None
     # "256 GB, 12 GB RAM" lists storage first: leave it to the labelled patterns below
     if combo_m and combo_m.group(3).upper() == "GB" and Decimal(combo_m.group(1)) > Decimal(combo_m.group(2)):
         combo_m = None

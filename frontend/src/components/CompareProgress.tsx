@@ -1,7 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import { Check, ChevronDown, Loader2, Minus, Search } from "lucide-react";
+import { ChevronDown, RotateCw } from "lucide-react";
 import { BrandMark } from "@/components/BrandMark";
 import { formatINR } from "@/lib/utils";
 
@@ -35,221 +34,65 @@ export type ComparePhase = "idle" | "running" | "late" | "done" | "error"; // la
 
 interface Props {
   phase: ComparePhase;
-  loaded: { store: string; elapsedMs: number | null };
-  searchMessage: string;
-  storesListed: boolean;
   stores: StoreProgress[];
   elapsedMs: number;
-  cheapest: { store: string; price: number } | null;
-  onRetry?: () => void;
+  onRetry: () => void;
 }
 
 const STATUS_TEXT: Record<StoreStatus, string> = {
-  queued: "queued",
-  checking: "checking price",
-  found: "exact match",
-  out_of_stock: "out of stock",
-  not_same_model: "not listed / different product",
-  different_variant: "close variant",
-  unconfirmed: "needs check",
-  not_a_store: "price-comparison site, skipped",
-  no_price: "couldn't check",
-  not_available: "not sold there",
-  blocked: "couldn't check (blocked)",
-  open_to_confirm: "open to confirm",
-  timeout: "couldn't check (timeout)",
+  queued: "Waiting",
+  checking: "Checking",
+  found: "Exact match",
+  out_of_stock: "Out of stock",
+  not_same_model: "Not sold here",
+  different_variant: "Other version",
+  unconfirmed: "Not confirmed",
+  not_a_store: "Not a store",
+  no_price: "No price shown",
+  not_available: "Not sold here",
+  blocked: "Refused our check",
+  open_to_confirm: "Open to confirm",
+  timeout: "Too slow",
 };
 
-const seconds = (ms: number) => `${(ms / 1000).toFixed(1)}s`;
-
-function Step({ done, children }: { done: boolean; children: React.ReactNode }) {
-  return (
-    <li className="flex items-start gap-2.5 text-[13px] animate-fade-in-up">
-      <span className="mt-0.5 flex h-4 w-4 flex-shrink-0 items-center justify-center">
-        {done ? (
-          <Check key="done" strokeWidth={2} className="h-4 w-4 text-accent animate-scale-in" />
-        ) : (
-          <Loader2 strokeWidth={2} className="h-3.5 w-3.5 animate-spin text-muted" />
-        )}
-      </span>
-      <span className="min-w-0 text-text">{children}</span>
-    </li>
-  );
-}
-
-function StoreChip({ store }: { store: StoreProgress }) {
-  const found = store.status === "found";
-  const active = store.status === "checking";
-  const waiting = store.status === "queued";
-
-  return (
-    <li
-      title={`${store.label}: ${STATUS_TEXT[store.status]}`}
-      className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-[12px] animate-scale-in transition-all duration-300 ${
-        found
-          ? "border-accent bg-accent-subtle text-text"
-          : active
-            ? "border-accent/50 bg-surface text-text"
-            : "border-border bg-surface-2 text-muted"
-      }`}
-    >
-      {active ? (
-        <Loader2 strokeWidth={2} className="h-3 w-3 animate-spin text-accent" />
-      ) : found ? (
-        <Check strokeWidth={2.5} className="h-3 w-3 text-accent" />
-      ) : waiting ? (
-        <Search strokeWidth={2} className="h-3 w-3" />
-      ) : (
-        <Minus strokeWidth={2} className="h-3 w-3" />
-      )}
-      <BrandMark name={store.label} size="sm" className="w-4 h-4 text-[8px] rounded-[4px]" />
-      <span className="font-medium">{store.quick ? `${store.label} (quick)` : store.label}</span>
-      {found && store.price ? (
-        <span className="money font-semibold">{formatINR(store.price)}</span>
-      ) : !active && !waiting ? (
-        <span>
-          {(store.status === "different_variant" || store.status === "unconfirmed") && store.price ? ` ${formatINR(store.price)}` : ""} · {STATUS_TEXT[store.status]}
-        </span>
-      ) : null}
-    </li>
-  );
-}
-
-export function CompareProgress({
-  phase,
-  loaded,
-  searchMessage,
-  storesListed,
-  stores,
-  elapsedMs,
-  cheapest,
-  onRetry,
-}: Props) {
-  const [open, setOpen] = useState(true);
-  const running = phase === "running";
-
-  // Expanded while working, folds into a one-line summary shortly after finishing
-  useEffect(() => {
-    if (running) {
-      setOpen(true);
-      return;
-    }
-    if (phase !== "done") return;
-    const t = setTimeout(() => setOpen(false), 2500);
-    return () => clearTimeout(t);
-  }, [running, phase]);
-
+/** One quiet line while stores are read. Every store and its result is one tap away. */
+export function CompareProgress({ phase, stores, elapsedMs, onRetry }: Props) {
   if (phase === "idle") return null;
-
-  const checking = stores.filter((s) => s.status === "checking");
+  const running = phase === "running";
   const settled = stores.filter((s) => s.status !== "queued" && s.status !== "checking");
-  const priced = stores.filter((s) => s.status === "found");
-  const closeCount = stores.filter((s) => s.status === "different_variant" || s.status === "unconfirmed" || s.status === "out_of_stock").length;
-  const failedCount = stores.filter((s) => s.status === "blocked" || s.status === "timeout" || s.status === "no_price").length;
-  const stillChecking = phase === "late" ? stores.length - settled.length : 0;
-  const percent = stores.length ? Math.round((settled.length / stores.length) * 100) : 0;
-
-  const headline =
-    phase === "error"
-      ? "Live comparison was interrupted"
-      : running
-        ? checking.length
-          ? `Checking prices on ${checking
-              .slice(0, 3)
-              .map((s) => s.label)
-              .join(", ")}${checking.length > 3 ? ` +${checking.length - 3} more` : ""}…`
-          : storesListed
-            ? "Finishing up…"
-            : "Searching for stores that sell this…"
-        : priced.length
-          ? `Checked ${stores.length - stillChecking} stores in ${seconds(elapsedMs)}${
-              cheapest ? ` · cheapest exact: ${cheapest.store} ${formatINR(cheapest.price)}` : ""
-            }`
-          : closeCount > 0
-            ? `Checked ${stores.length - stillChecking} stores in ${seconds(elapsedMs)} · ${closeCount} close/OOS match${closeCount === 1 ? "" : "es"}${failedCount ? ` · ${failedCount} couldn't check` : ""}`
-            : `Checked ${stores.length - stillChecking} stores in ${seconds(elapsedMs)} · ${failedCount ? `${failedCount} couldn't check` : "no other listings found"}`;
-
+  const live = phase === "late" && settled.length < stores.length;
+  const percent = running ? Math.max(6, (settled.length / (stores.length || 1)) * 100) : 100;
   return (
-    <div className="rounded-[12px] border border-border bg-surface overflow-hidden animate-fade-in-up">
-      <button
-        type="button"
-        onClick={() => setOpen((o) => !o)}
-        aria-expanded={open}
-        className="flex w-full items-center justify-between gap-3 px-4 py-3 text-left min-h-[44px]"
-      >
-        <span aria-live="polite" className="flex min-w-0 items-center gap-2.5">
-          {running ? (
-            <Loader2 strokeWidth={2} className="h-4 w-4 flex-shrink-0 animate-spin text-accent" />
-          ) : (
-            <Check strokeWidth={2} className="h-4 w-4 flex-shrink-0 text-accent animate-scale-in" />
-          )}
-          <span className="text-[14px] font-medium text-text">
-            {headline}
-            {stillChecking > 0 && (
-              <span className="text-muted"> · {stillChecking} slower store{stillChecking === 1 ? "" : "s"} still loading</span>
-            )}
-          </span>
+    <details className="group rounded-[24px] bg-surface shadow-card ring-1 ring-border/70">
+      <summary className="flex min-h-[56px] cursor-pointer items-center gap-3 px-5">
+        <span className="flex -space-x-2" aria-hidden="true">
+          {(running ? stores : settled.filter((s) => s.status === "found")).slice(-5).map((s) => (
+            <BrandMark key={`${s.quick}-${s.domain}`} name={s.label} url={`https://${s.domain}`} size="sm" className="rise ring-2 ring-surface" />
+          ))}
         </span>
-        <span className="flex flex-shrink-0 items-center gap-2 text-[12px] text-muted">
-          {running && <span className="money">{seconds(elapsedMs)}</span>}
-          <ChevronDown
-            strokeWidth={1.5}
-            className={`h-4 w-4 transition-transform duration-300 ${open ? "rotate-180" : ""}`}
-          />
+        <span aria-live="polite" className="money min-w-0 flex-1 truncate text-[14px] font-medium">
+          {phase === "error" ? "The check was interrupted"
+            : running ? (stores.length ? `Checking ${settled.length} of ${stores.length} stores` : "Finding stores")
+            : `${settled.length} stores checked${live ? `, ${stores.length - settled.length} to go` : ` in ${(elapsedMs / 1000).toFixed(0)} s`}`}
         </span>
-      </button>
-
-      <div className="h-[2px] bg-surface-2">
-        <div
-          className="h-full bg-accent transition-[width] duration-500 ease-out"
-          style={{ width: `${running ? Math.max(percent, 6) : 100}%` }}
-        />
+        <ChevronDown className="h-4 w-4 text-muted transition-transform duration-300 group-open:rotate-180" />
+      </summary>
+      <div className="px-5 pb-5">
+        <ul className="grid gap-x-8 sm:grid-cols-2">
+          {stores.map((s) => (
+            <li key={`${s.quick}-${s.domain}`} className="flex min-h-[40px] items-center gap-2.5 border-b border-border text-[13px]">
+              <BrandMark name={s.label} url={`https://${s.domain}`} size="sm" />
+              <span className="min-w-0 flex-1 truncate font-medium">{s.label}</span>
+              <span className={`money ${s.status === "found" ? "font-semibold text-save" : "text-muted"}`}>{s.status === "found" && s.price ? formatINR(s.price) : STATUS_TEXT[s.status]}</span>
+            </li>
+          ))}
+        </ul>
+        {!running && (
+          <button type="button" onClick={(e) => { e.preventDefault(); onRetry(); }} className="press mt-4 inline-flex min-h-[40px] items-center gap-2 rounded-full bg-surface-2 px-4 text-[14px] font-semibold">
+            <RotateCw className="h-3.5 w-3.5" /> Check again
+          </button>
+        )}
       </div>
-
-      <div
-        className={`grid transition-[grid-template-rows,opacity] duration-500 ease-in-out ${
-          open ? "grid-rows-[1fr] opacity-100" : "grid-rows-[0fr] opacity-0"
-        }`}
-      >
-        <div className="overflow-hidden">
-          <div className="space-y-3 px-4 py-3">
-            <ul className="space-y-1.5">
-              <Step done>
-                Product loaded from {loaded.store}
-                {loaded.elapsedMs ? ` in ${seconds(loaded.elapsedMs)}` : ""}
-              </Step>
-              <Step done={storesListed || !running}>
-                {storesListed ? `Found ${stores.length} stores to check` : searchMessage || "Searching the web…"}
-              </Step>
-              {storesListed && (
-                <Step done={!running}>
-                  {settled.length} of {stores.length} checked · {priced.length} with a price
-                </Step>
-              )}
-            </ul>
-
-            {stores.length > 0 && (
-              <ul className="flex flex-wrap gap-2">
-                {stores.map((s) => (
-                  <StoreChip key={`${s.quick ? "qc" : "web"}-${s.domain}`} store={s} />
-                ))}
-              </ul>
-            )}
-            {!running && failedCount > 0 && onRetry && (
-              <div className="pt-1 flex items-center gap-2 text-[12px] text-muted">
-                <span>{failedCount} store{failedCount === 1 ? "" : "s"} couldn&apos;t be checked due to timeouts or anti-bot blocks.</span>
-                <button
-                  type="button"
-                  onClick={onRetry}
-                  className="font-medium text-accent hover:underline"
-                >
-                  Retry
-                </button>
-              </div>
-            )}
-          </div>
-        </div>
-      </div>
-    </div>
+    </details>
   );
 }

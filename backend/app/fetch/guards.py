@@ -39,6 +39,11 @@ def registrable_host(url: str) -> str:
     return host[4:] if host.startswith("www.") else host
 
 
+# Blinkit blocked this connection for reading its pages (2026-12-23); the others answer servers with a bot check.
+# The server never contacts them. The extension reads the page the shopper has open, which is an ordinary visit.
+SHOPPER_ONLY_SITES = ("blinkit.com", "grofers.com", "zepto.com", "zeptonow.com", "swiggy.com", "bigbasket.com")
+
+
 class ServerFetchRefused(ValueError):
     """The server must not request this URL."""
 
@@ -62,6 +67,8 @@ def check_server_fetch(url: str) -> None:
     host = (parsed.hostname or "").lower().rstrip(".")
     if parsed.scheme not in ("http", "https") or not host:
         raise ServerFetchRefused("only public http(s) URLs can be fetched")
+    if any(host == site or host.endswith("." + site) for site in SHOPPER_ONLY_SITES):
+        raise ServerFetchRefused("This store only allows shoppers. Open the product there and OneStop reads it from the page you see.")
     if host == "localhost" or host.endswith((".localhost", ".local", ".internal")):
         raise ServerFetchRefused("private host")
     try:

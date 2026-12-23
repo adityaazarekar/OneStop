@@ -9,79 +9,37 @@ export interface SheetProps {
   title: string;
   description?: string;
   children: React.ReactNode;
-  variant?: "drawer" | "dialog";
 }
 
-export function Sheet({
-  open,
-  onClose,
-  title,
-  description,
-  children,
-  variant = "drawer",
-}: SheetProps) {
+/** A panel over the page: from the bottom on a phone, in the middle on a computer. */
+export function Sheet({ open, onClose, title, description, children }: SheetProps) {
+  const ref = React.useRef<HTMLDialogElement>(null);
   React.useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
-
-  if (!open) return null;
+    const d = ref.current;
+    if (open && !d?.open) d?.showModal();
+    if (!open && d?.open) d.close();
+  }, [open]);
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-stretch justify-end bg-black/35"
-      role="dialog"
-      aria-modal="true"
+    <dialog
+      ref={ref}
       aria-label={title}
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
+      onClose={onClose}
+      onClick={(e) => e.target === e.currentTarget && onClose()}
+      className="sheet m-0 !mx-auto !mt-auto max-h-[88dvh] w-full max-w-[460px] overflow-hidden rounded-t-[28px] bg-surface p-0 text-text shadow-popover sm:!my-auto sm:rounded-[28px]"
     >
-      {variant === "dialog" ? (
-        <div className="m-auto w-full max-w-md mx-4 rounded-[12px] border border-border bg-surface shadow-popover overflow-hidden">
-          <div className="flex items-start justify-between gap-3 px-5 py-4 border-b border-border">
-            <div>
-              <h2 className="text-[16px] font-semibold text-text">{title}</h2>
-              {description && (
-                <p className="text-[13px] text-muted mt-0.5">{description}</p>
-              )}
-            </div>
-            <button
-              type="button"
-              onClick={onClose}
-              aria-label="Close"
-              className="min-w-[44px] min-h-[44px] -mr-2 -mt-2 flex items-center justify-center rounded-[8px] text-muted hover:text-text hover:bg-surface-2 transition-colors duration-150"
-            >
-              <X strokeWidth={1.5} className="w-4 h-4" />
-            </button>
+      <div className="flex max-h-[88dvh] flex-col">
+        <div className="flex items-start justify-between gap-3 px-6 pb-3 pt-6">
+          <div>
+            <h2 className="text-[22px] font-semibold leading-tight tracking-[-0.02em]">{title}</h2>
+            {description && <p className="mt-1 text-[14px] text-muted">{description}</p>}
           </div>
-          <div className="p-5">{children}</div>
+          <button type="button" onClick={onClose} aria-label="Close" className="press -mr-2 -mt-2 flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-surface-2 text-muted hover:text-text">
+            <X className="h-4 w-4" />
+          </button>
         </div>
-      ) : (
-        <div className="w-full max-w-md h-full bg-surface border-l border-border shadow-popover flex flex-col">
-          <div className="flex items-start justify-between gap-3 px-5 py-4 border-b border-border">
-            <div>
-              <h2 className="text-[16px] font-semibold text-text">{title}</h2>
-              {description && (
-                <p className="text-[13px] text-muted mt-0.5">{description}</p>
-              )}
-            </div>
-            <button
-              type="button"
-              onClick={onClose}
-              aria-label="Close"
-              className="min-w-[44px] min-h-[44px] -mr-2 -mt-2 flex items-center justify-center rounded-[8px] text-muted hover:text-text hover:bg-surface-2 transition-colors duration-150"
-            >
-              <X strokeWidth={1.5} className="w-4 h-4" />
-            </button>
-          </div>
-          <div className="flex-1 overflow-y-auto p-5">{children}</div>
-        </div>
-      )}
-    </div>
+        <div className="flex-1 overflow-y-auto px-6 pb-6">{children}</div>
+      </div>
+    </dialog>
   );
 }

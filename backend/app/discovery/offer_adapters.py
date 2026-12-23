@@ -12,18 +12,26 @@ the shared deterministic calculator (`universal_calculator.py`) handles math.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from datetime import datetime, timezone
 from typing import Awaitable, Callable, Protocol
 
-from pydantic import BaseModel, Field
+from urllib.parse import urlparse
 
+from pydantic import BaseModel, Field
+from selectolax.lexbor import LexborHTMLParser
+
+from app.discovery import availability
+from app.discovery.offer_readers import check_against_terms, read_added_fee, read_flipkart_offers, read_reliance_offers
+from app.fetch.guards import server_fetch_refusal
+from app.fetch.robots import ensure_allowed
+from app.services.rate_guard import note_refusal
 from app.pricing.offer_eligibility import OfferStatus, UniversalOffer
 from app.pricing.terms_extractor import (
     extract_universal_offer_from_clause,
     parse_amazon_offers_html,
-    parse_flipkart_offers_html,
     parse_jiomart_pdp_offers_and_seller,
     parse_vijaysales_bank_offers_html,
     parse_vijaysales_pdp_meta,
@@ -48,6 +56,8 @@ class StoreOffersFetchResult(BaseModel):
     unverified_offers: list[UniversalOffer] = Field(default_factory=list)
     source_urls: list[str] = Field(default_factory=list)
     checked_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    fee: int = 0  # charged on every order, however you pay
+    fee_label: str = ""
     seller_name: str | None = None
     delivery_estimate: str | None = None
     pdp_notes: list[str] = Field(default_factory=list)
@@ -80,10 +90,15 @@ def _is_blocked_html(status_code: int, html: str) -> tuple[bool, str | None]:
 
 
 async def _default_curl_fetch(url: str, timeout: int = 12) -> tuple[int, str]:
+    if server_fetch_refusal(url):
+        return 0, ""
     try:
+        await ensure_allowed(url)
         from curl_cffi.requests import AsyncSession
         async with AsyncSession(impersonate="chrome") as session:
             resp = await session.get(url, timeout=timeout)
+            if resp.status_code in (403, 429, 503):
+                await note_refusal(url, resp.status_code, resp.headers.get("retry-after"))
             return int(resp.status_code), resp.text or ""
     except Exception as exc:
         logger.warning("offer_adapter fetch failed for %s: %s", url, exc)
@@ -254,7 +269,13 @@ class VijaySalesOfferAdapter:
                 if rem:
                     notes.append(rem[:240])
 
-        merged = _merge_raw_texts(self.store_key, url or self.BANK_OFFERS_URL, hub_offers, raw_offer_texts, now)
+        # What the shopper's own product page says beats the store-wide list for the same bank
+        on_page = _merge_raw_texts(self.store_key, url or self.BANK_OFFERS_URL, [], raw_offer_texts, now)
+        page_banks = {b for o in on_page for b in o.eligible_instruments.issuers}
+        merged = on_page + [
+            o.model_copy(update={"scope_note": "From the store's general bank offers page. Check that it applies to this item"})
+            for o in hub_offers if not page_banks & set(o.eligible_instruments.issuers)
+        ]
         if not merged and error_reason:
             return StoreOffersFetchResult(
                 store=self.store_key,
@@ -345,6 +366,7 @@ class FlipkartOfferAdapter:
         parsed: list[UniversalOffer] = []
         source_urls: list[str] = [url] if url else []
         error_reason: str | None = None
+        fee, fee_label = 0, ""
 
         if url and (allow_live_fetch or fetcher is not None):
             fn = fetcher or _default_curl_fetch
@@ -353,7 +375,10 @@ class FlipkartOfferAdapter:
             if blocked:
                 error_reason = b_reason
             else:
-                parsed = parse_flipkart_offers_html(html, source_url=url, scraped_at=now)
+                # The page's own offer box covers this item. Loose text on the page prices other items too.
+                parsed = read_flipkart_offers(html, source_url=url, scraped_at=now)
+                fee, fee_label = read_added_fee(html)
+                raw_offer_texts = None if parsed else raw_offer_texts
 
         merged = _merge_raw_texts(self.store_key, url, parsed, raw_offer_texts, now)
         if not merged and error_reason:
@@ -367,6 +392,8 @@ class FlipkartOfferAdapter:
         verified, unverified = _split_verified(merged)
         return StoreOffersFetchResult(
             store=self.store_key,
+            fee=fee,
+            fee_label=fee_label,
             status=_derive_status(verified, unverified),
             offers=verified,
             unverified_offers=unverified,
@@ -378,7 +405,7 @@ class FlipkartOfferAdapter:
 
 class RelianceDigitalOfferAdapter:
     store_key = "reliance_digital"
-    TC_URL = "https://www.reliancedigital.in/c/emi-and-additional-cashback-terms-and-conditions"
+    API = "https://www.reliancedigital.in/ext/raven-api/"
 
     async def fetch_offers(
         self,
@@ -389,24 +416,54 @@ class RelianceDigitalOfferAdapter:
         fetcher: HtmlFetcher | None = None,
     ) -> StoreOffersFetchResult:
         now = datetime.now(timezone.utc)
-        merged = _merge_raw_texts(self.store_key, url or self.TC_URL, [], raw_offer_texts, now)
-        if merged:
-            verified, unverified = _split_verified(merged)
+        slug = urlparse(url).path.rstrip("/").rsplit("/", 1)[-1] if url else ""
+        found: list[UniversalOffer] | None = None
+        if slug and allow_live_fetch:
+            referer = "https://www.reliancedigital.in/"
+            product = await availability._request(f"{self.API}catalog/v1.0/products/{slug}", referer=referer)
+            article = str((product or {}).get("item_code") or "")
+            if article.isdigit():
+                data = await availability._request(f"{self.API}promotions?article-id={article}&slug={slug}", referer=referer)
+                if data is not None:
+                    found = read_reliance_offers(data, source_url=url, scraped_at=now)
+        if found:
+            pages = {o.terms_url for o in found if o.terms_url}
+            texts = dict(zip(pages, await asyncio.gather(*(_terms_text(p, fetcher) for p in pages))))
+            found = [check_against_terms(o, texts.get(o.terms_url or "", ""), now.date()) for o in found]
+        merged = _merge_raw_texts(self.store_key, url, found or [], None if found else raw_offer_texts, now)
+        if found is None and not merged:
             return StoreOffersFetchResult(
-                store=self.store_key,
-                status=_derive_status(verified, unverified),
-                offers=verified,
-                unverified_offers=unverified,
-                source_urls=[u for u in (url, self.TC_URL) if u],
-                checked_at=now,
+                store=self.store_key, status="OFFERS_BLOCKED", source_urls=[url] if url else [], checked_at=now,
+                error_reason="Reliance Digital did not return its offers for this item.",
             )
+        verified, unverified = _split_verified(merged)
         return StoreOffersFetchResult(
-            store=self.store_key,
-            status="OFFERS_BLOCKED",
-            source_urls=[u for u in (url, self.TC_URL) if u],
-            checked_at=now,
-            error_reason="Reliance Digital renders offer terms client-side (SPA); couldn't read automatically.",
+            store=self.store_key, status=_derive_status(verified, unverified), offers=verified, unverified_offers=unverified,
+            source_urls=[url] if url else [], checked_at=now,
         )
+
+
+_terms_cache: dict[str, tuple[float, str]] = {}
+
+
+async def _terms_text(url: str, fetcher: HtmlFetcher | None = None) -> str:
+    """Readable text of a store's terms page. These pages can be 12 MB, so the text is kept for six hours."""
+    kept = _terms_cache.get(url)
+    if kept and kept[0] > time.monotonic():
+        return kept[1]
+    status, html = await (fetcher or _default_curl_fetch)(url)
+    if status != 200 or not html:
+        return ""
+    text = await asyncio.to_thread(_visible_text, html)
+    _terms_cache[url] = (time.monotonic() + _CACHE_TTL_HUB_SECONDS, text)
+    return text
+
+
+def _visible_text(html: str) -> str:
+    tree = LexborHTMLParser(html)
+    for tag in tree.css("script,style,noscript"):
+        tag.decompose()
+    return " ".join(tree.body.text(separator=" ").split())[:20_000] if tree.body else ""
 
 
 class GenericStoreOfferAdapter:
@@ -431,7 +488,7 @@ class GenericStoreOfferAdapter:
             unverified_offers=unverified,
             source_urls=[url] if url else [],
             checked_at=now,
-            pdp_notes=[] if merged else ["No dedicated offer adapter for this store yet; showing card rewards only."],
+            pdp_notes=[] if merged else ["We cannot read card offers from this store yet. Check its payment page."],
         )
 
 

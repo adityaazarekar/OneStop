@@ -298,6 +298,8 @@ def rank_stores_fairly(
                 variant_note=variant_note if "Outlier Price" not in diff_badges else None,
                 eta_label=_infer_eta_label(ret_norm, q_in_stock, getattr(q, "delivery_estimate", None) or getattr(q, "eta_label", None)),
                 pincode_confirmed=bool(getattr(q, "pincode_confirmed", False)),
+                stock_confirmed=bool(getattr(q, "stock_confirmed", True)),
+                stock_note=getattr(q, "stock_note", None),
                 is_grey_import=bool(getattr(q, "is_grey_import", False)),
                 grey_import_reason=getattr(q, "grey_import_reason", None),
                 title_spec_conflict=bool(getattr(q, "title_spec_conflict", False)),
@@ -346,7 +348,7 @@ def rank_stores_fairly(
                 rank_badge="",
                 is_overall_winner=False,
                 store_bucket=l_bucket,  # type: ignore[arg-type]
-                variant_diff_badges=["Variant not re-checked (matched by title similarity)"] if l_bucket == "unverified" else [],
+                variant_diff_badges=["Not confirmed today"] if l_bucket == "unverified" else [],
                 eta_label=_infer_eta_label(ret_norm, l_in_stock),
             )
         )
@@ -362,6 +364,7 @@ def rank_stores_fairly(
         and s.store_bucket == "exact_match"
         and s.best_user_card_net_price > 0
         and not s.price_unconfirmed
+        and s.stock_confirmed
         and not s.is_grey_import
         and not s.title_spec_conflict
     ]
@@ -372,6 +375,7 @@ def rank_stores_fairly(
         and s.store_bucket in ("exact_match", "lesser_known_store")
         and s.best_user_card_net_price > 0
         and not s.price_unconfirmed
+        and s.stock_confirmed
         and not s.is_grey_import
         and not s.title_spec_conflict
     ]

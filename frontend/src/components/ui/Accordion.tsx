@@ -15,13 +15,13 @@ export function Accordion({ title, summary, defaultOpen = false, children }: Acc
   const contentId = React.useId();
 
   return (
-    <div className="rounded-[12px] border border-border bg-surface">
+    <div className="rounded-[24px] border border-border bg-surface shadow-card">
       <button
         type="button"
         aria-expanded={open}
         aria-controls={contentId}
         onClick={() => setOpen((prev) => !prev)}
-        className="w-full min-h-[56px] px-5 py-3.5 flex items-center justify-between gap-4 text-left hover:bg-surface-2/60 transition-colors duration-150 rounded-[12px]"
+        className="w-full min-h-[56px] px-5 py-3.5 flex items-center justify-between gap-4 text-left hover:bg-surface-2/60 transition-colors duration-150 rounded-[24px]"
       >
         <div className="min-w-0 flex-1">
           <div className="text-[14px] font-semibold text-text">{title}</div>

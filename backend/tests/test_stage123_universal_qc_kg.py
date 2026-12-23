@@ -21,6 +21,7 @@ from datetime import datetime, timezone
 
 import pytest
 
+from tests.db_cleanup import forget_product
 from app.schemas.extraction import (
     ClientPayload,
     LiveOfferRaw,
@@ -430,24 +431,27 @@ def test_analyze_client_payload_and_compare_all_stores_endpoints():
         "pincode": "411001",
     }
 
-    with TestClient(app) as client:
-        post_resp = client.post("/api/v1/analyze-client-payload", json=body)
-        assert post_resp.status_code == 200, post_resp.text
-        data = post_resp.json()
-        cid = data["canonical_product_id"]
-        assert data["cash_vs_points"]["coupon_discount_inr"] == 0.0
-        assert data["cash_vs_points"]["mandatory_fees_inr"] == 299.0
+    try:
+        with TestClient(app) as client:
+            post_resp = client.post("/api/v1/analyze-client-payload", json=body)
+            assert post_resp.status_code == 200, post_resp.text
+            data = post_resp.json()
+            cid = data["canonical_product_id"]
+            assert data["cash_vs_points"]["coupon_discount_inr"] == 0.0
+            assert data["cash_vs_points"]["mandatory_fees_inr"] == 299.0
 
-        get_resp = client.get(f"/api/v1/products/{cid}")
-        assert get_resp.status_code == 200, get_resp.text
-        assert get_resp.json()["id"] == cid
+            get_resp = client.get(f"/api/v1/products/{cid}")
+            assert get_resp.status_code == 200, get_resp.text
+            assert get_resp.json()["id"] == cid
 
-        cmp_resp = client.post(
-            "/api/v1/compare-all-stores",
-            json={"payload": body["payload"], "pincode": "411001", "user_card_ids": []},
-        )
-        assert cmp_resp.status_code == 200, cmp_resp.text
-        cmp_data = cmp_resp.json()
-        assert cmp_data["job_id"]
-        assert cmp_data["pincode"] == "411001"
-    engine.sync_engine.pool.dispose()
+            cmp_resp = client.post(
+                "/api/v1/compare-all-stores",
+                json={"payload": body["payload"], "pincode": "411001", "user_card_ids": []},
+            )
+            assert cmp_resp.status_code == 200, cmp_resp.text
+            cmp_data = cmp_resp.json()
+            assert cmp_data["job_id"]
+            assert cmp_data["pincode"] == "411001"
+    finally:
+        engine.sync_engine.pool.dispose()
+        forget_product(unique_sku)

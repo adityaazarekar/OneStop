@@ -1,29 +1,13 @@
 import type { Metadata } from "next";
-import { Fraunces, Plus_Jakarta_Sans, JetBrains_Mono } from "next/font/google";
+import { Geist } from "next/font/google";
 import "./globals.css";
 import { CardWalletProvider } from "@/components/CardWalletProvider";
 import { Navbar } from "@/components/Navbar";
 
-const displayFont = Fraunces({
-  subsets: ["latin"],
-  weight: ["500", "600", "700"],
-  variable: "--font-display",
-});
-
-const bodyFont = Plus_Jakarta_Sans({
-  subsets: ["latin"],
-  weight: ["400", "500", "600", "700"],
-  variable: "--font-sans",
-});
-
-const monoFont = JetBrains_Mono({
-  subsets: ["latin"],
-  weight: ["400", "500"],
-  variable: "--font-mono",
-});
+const sans = Geist({ subsets: ["latin", "latin-ext"], variable: "--font-sans" });
 
 export const metadata: Metadata = {
-  title: "OneStop — Real Checkout Prices Across India",
+  title: "OneStop: the real price across Indian stores",
   description:
     "Compare exact variants across Indian stores, calculate bank offers and real card rewards, and see what you'll actually pay.",
 };
@@ -48,7 +32,7 @@ export default function RootLayout({
     <html
       lang="en"
       suppressHydrationWarning
-      className={`${displayFont.variable} ${bodyFont.variable} ${monoFont.variable}`}
+      className={sans.variable}
     >
       <head>
         <script dangerouslySetInnerHTML={{ __html: themeScript }} />
@@ -56,14 +40,10 @@ export default function RootLayout({
       <body className="min-h-screen bg-bg text-text flex flex-col font-sans antialiased">
         <CardWalletProvider>
           <Navbar />
-          <main className="flex-1 w-full max-w-[1100px] mx-auto px-4 sm:px-6 py-7 sm:py-11">
+          <main className="flex-1 w-full max-w-[960px] mx-auto px-4 sm:px-6 py-6 sm:py-10">
             {children}
           </main>
-          <footer className="border-t border-border/80 py-6 text-center text-[13px] text-muted">
-            <div className="max-w-[1100px] mx-auto px-4 sm:px-6">
-              OneStop · Verified Indian store prices, offer terms &amp; reward math
-            </div>
-          </footer>
+          <footer className="px-4 py-10 text-center text-[13px] text-muted">Check the final price at the store before you pay.</footer>
         </CardWalletProvider>
       </body>
     </html>

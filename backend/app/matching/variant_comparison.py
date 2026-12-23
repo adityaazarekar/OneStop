@@ -10,9 +10,9 @@ from urllib.parse import urlparse
 from pydantic import BaseModel, Field
 
 from app.matching.contracts import Verdict
-from app.matching.spec_builder import build_variant_spec
+from app.matching.spec_builder import build_variant_spec, is_memory_text
 from app.schemas.extraction import ClientPayload, CompetitorQuote
-from app.services.product_identity import extract_model_codes, model_codes_match
+from app.services.product_identity import extract_model_codes, model_codes_match, sibling_model_tier
 from app.services.product_matcher import extract_clean_brand, extract_variant_specs_from_title
 
 SellerType = Literal["official", "authorised", "marketplace_third_party", "grey_import"]
@@ -192,9 +192,9 @@ def detect_grey_import(title: str, url: str, warranty: str | None = None) -> tup
     m = _GREY_IMPORT_PHRASES_RE.search(haystack)
     if m:
         phrase = m.group(0).strip()
-        return True, f"International / grey-import model ({phrase}) — {tail}"
+        return True, f"Imported version ({phrase}): {tail}"
     if any(host == d or host.endswith("." + d) for d in _CROSS_BORDER_DOMAINS):
-        return True, f"Cross-border / imported seller — {tail}"
+        return True, f"Sold from abroad: {tail}"
     return False, None
 
 
@@ -243,7 +243,7 @@ def normalize_listing(payload: ClientPayload) -> NormalizedListing:
         storage = _fmt_gb(float(vspec.attrs["storage"].num))
 
     colour = _extract_marketing_colour(payload.title or "", specs)
-    size = str(specs.get("size")).strip() if specs.get("size") else (
+    size = str(specs.get("size")).strip() if specs.get("size") and not is_memory_text(specs["size"]) else (
         vspec.attrs["size"].raw if "size" in vspec.attrs and vspec.attrs["size"].raw else None
     )
     cond = (
@@ -327,6 +327,11 @@ def compare_normalized_listings(source_payload: ClientPayload, cand_payload: Cli
             chips.append(f"Different model: {cand.model}")
             penalty += 40
 
+    tier = sibling_model_tier(source_payload.title or "", cand_payload.title or "")
+    if tier and not chips:
+        chips.append(f"Different model: {cand.model or tier}")
+        penalty += 40
+
     # 2. Conflict check (title vs URL/spec disagreement)
     if cand.title_spec_conflict and cand.conflict_detail:
         chips.append(cand.conflict_detail)
@@ -378,12 +383,12 @@ def compare_normalized_listings(source_payload: ClientPayload, cand_payload: Cli
 
     if unconfirmed_attrs:
         if len(unconfirmed_attrs) == 1:
-            chips.append(f"{unconfirmed_attrs[0].capitalize()} not confirmed on this page")
+            chips.append(f"{_sentence(unconfirmed_attrs[0])} not confirmed on this page")
         elif len(unconfirmed_attrs) == 2:
-            chips.append(f"{unconfirmed_attrs[0].capitalize()} and {unconfirmed_attrs[1]} not confirmed on this page")
+            chips.append(f"{_sentence(unconfirmed_attrs[0])} and {unconfirmed_attrs[1]} not confirmed on this page")
         else:
             joined = ", ".join(unconfirmed_attrs[:-1]) + f" and {unconfirmed_attrs[-1]}"
-            chips.append(f"{joined.capitalize()} not confirmed on this page")
+            chips.append(f"{_sentence(joined)} not confirmed on this page")
 
     # 4. Grey-market / international model risk flag
     if cand.is_grey_import and cand.grey_import_reason:
@@ -397,6 +402,11 @@ def compare_normalized_listings(source_payload: ClientPayload, cand_payload: Cli
         closeness_penalty=penalty,
         normalized=cand,
     )
+
+
+def _sentence(attrs: str) -> str:
+    text = re.sub(r"\bram\b", "RAM", attrs)
+    return text[:1].upper() + text[1:]
 
 
 def enrich_candidate_quote_comparison(
@@ -416,12 +426,20 @@ def enrich_candidate_quote_comparison(
 
     # Prefer Task 3 crisp human-readable chips ("12GB RAM instead of 16GB"), keeping any unique comparator badges (e.g. pack/GTIN)
     merged_chips: list[str] = list(comp.diff_chips)
+    differs = any(" instead of " in c or c.startswith("Different model") for c in merged_chips)
     for b in quote.variant_diff_badges:
         b_low = b.lower()
+        if b_low.endswith(" dimension cm"):  # the screen comparison above already covers it
+            continue
+        if b_low.endswith(" model") and any(c.startswith("Different model") for c in merged_chips):
+            continue
+        # Once we know it is something else, extra detail and repeated condition notes are noise
+        if differs and (b.endswith("(not stated on your page)") or re.fullmatch(r"\d+g", b_low) or (b.endswith("not new") and " instead of New" in " ".join(merged_chips))):
+            continue
         # Skip verbose legacy duplicate badges already covered by crisp Task 3 chips
         if any(k in b_low for k in ("you picked", "ram", "storage", "colour", "color", "size", "condition")) and comp.diff_chips:
             continue
-        if b not in merged_chips:
+        if not any(b_low in c.lower() for c in merged_chips) and b_low.removesuffix(" model") not in " ".join(merged_chips).lower().split():
             merged_chips.append(b)
 
     return quote.model_copy(
@@ -434,6 +452,7 @@ def enrich_candidate_quote_comparison(
             "title_spec_conflict": norm.title_spec_conflict,
             "delivery_estimate": norm.delivery_estimate,
             "eta_label": norm.delivery_estimate,
-            "pincode_confirmed": norm.pincode_confirmed,
+            "pincode_confirmed": norm.pincode_confirmed or bool(
+                cand_payload.in_stock and (cand_payload.variant_specs or {}).get("pincode_checked")),
         }
     )
