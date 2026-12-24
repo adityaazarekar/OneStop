@@ -56,6 +56,27 @@ async function rankStores(analysis, payload) {
   }
 }
 
+// What buyers say on the shop pages that were read, the open page included. Costs no request to any store.
+async function readReviews(analysis, payload) {
+  const pages = (analysis?.ranked_store_choices || [])
+    .filter((s) => s.is_current_store || ["exact_match", "lesser_known_store"].includes(s.store_bucket))
+    .map((s) => ({ store: s.store_name, url: s.is_current_store ? payload.url : s.url || "" }))
+    .filter((p) => /^https:/.test(p.url))
+    .slice(0, 12);
+  if (!pages.length) return null;
+  try {
+    const r = await fetch(`${API_BASE}/products/reviews`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title: payload.title, size: String(payload.variant_specs?.size || ""), pages }),
+      signal: AbortSignal.timeout(20000),
+    });
+    return r.ok ? await r.json() : null;
+  } catch (_) {
+    return null;
+  }
+}
+
 // Background check of each shop and marketplace seller with this product. A check that fails is left out.
 async function checkVendors(analysis, payload) {
   const stores = (analysis?.ranked_store_choices || [])
@@ -64,7 +85,9 @@ async function checkVendors(analysis, payload) {
   const asks = new Map();
   for (const s of stores) {
     asks.set(`store:${s.store_name}`, { name: s.store_name, url: s.url || "", kind: "store" });
-    if (s.seller_name && !/not stated|direct merchant|unknown/i.test(s.seller_name)) asks.set(`seller:${s.seller_name}`, { name: s.seller_name, kind: "seller" });
+    if (s.seller_name && !/not stated|direct merchant|unknown/i.test(s.seller_name)) {
+      asks.set(`seller:${s.seller_name}`, { name: s.seller_name, kind: "seller", market: s.retailer, ...(s.is_current_store && payload.seller_rating ? { stars: payload.seller_rating } : {}) });
+    }
   }
   const reports = {};
   await Promise.all([...asks].map(async ([key, ask]) => {
@@ -111,7 +134,11 @@ async function handleStageOnePayload(payload, tabId, requestUrl) {
     const analysis = await resp.json();
     analysis.ranking = await rankStores(analysis, payload);
     const result = { success: true, analysis, payload, competitor_quotes: [] };
-    if (tabId) chrome.tabs.sendMessage(tabId, { type: "ONESTOP_RESULT", data: result, requestUrl });
+    if (tabId) {
+      chrome.tabs.sendMessage(tabId, { type: "ONESTOP_RESULT", data: result, requestUrl });
+      analysis.reviews = await readReviews(analysis, payload);
+      if (analysis.reviews?.count) chrome.tabs.sendMessage(tabId, { type: "ONESTOP_RESULT", data: result, requestUrl });
+    }
     return result;
   } catch (err) {
     const isTimeout = err.name === "TimeoutError" || err.name === "AbortError" || /timed out|abort/i.test(err.message || "");
@@ -176,7 +203,7 @@ async function handleStageTwoCompare(payload, tabId, requestUrl) {
     const result = { success: true, quotes: mergedQuotes, confirm_links: confirmLinks, analysis: updatedAnalysis };
     if (tabId) chrome.tabs.sendMessage(tabId, { type: "ONESTOP_COMPETITOR_RESULTS", data: result, requestUrl });
     if (updatedAnalysis && tabId) {  // prices are on screen already; the shops' background follows
-      updatedAnalysis.vendors = await checkVendors(updatedAnalysis, payload);
+      [updatedAnalysis.vendors, updatedAnalysis.reviews] = await Promise.all([checkVendors(updatedAnalysis, payload), readReviews(updatedAnalysis, payload)]);
       chrome.tabs.sendMessage(tabId, { type: "ONESTOP_COMPETITOR_RESULTS", data: result, requestUrl });
     }
     return result;

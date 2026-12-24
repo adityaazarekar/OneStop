@@ -399,9 +399,41 @@ export interface VendorReport {
   good: string[];
   bad: string[];
   ratings: Array<{ site: string; stars: number; count: number; typical: number; url: string }>;
+  /** What the marketplace itself shows about this seller */
+  feedback?: { market: string; percent?: number | null; stars?: number | null; count: number; since?: number | null; url: string } | null;
   voices: VendorVoice[];
   parts: Record<string, number>;
   checked_at: string;
+}
+
+/** One thing buyers say, in the words of one of them */
+export interface ReviewPoint {
+  topic: string;
+  count: number;
+  quote: string;
+  store: string;
+  url: string;
+  stars?: number | null;
+}
+
+/** Buyers' reviews of a product, from every shop page that was read */
+export interface ProductStudy {
+  score?: number | null;
+  label: string;
+  stars?: number | null;
+  count: number;
+  /** Percent of buyers giving 4 or 5 stars, at least */
+  happy?: number | null;
+  unhappy?: number | null;
+  read: number;
+  stores: Array<{ store: string; url: string; stars?: number | null; count: number; shares?: Record<string, number> | null }>;
+  good: ReviewPoint[];
+  bad: ReviewPoint[];
+  seller_trouble: ReviewPoint[];
+  doubts: string[];
+  notes: string[];
+  topics: Array<{ name: string; count: number; mood: string }>;
+  parts: Record<string, number>;
 }
 
 export interface ProductOpinions {

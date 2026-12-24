@@ -87,7 +87,7 @@ def test_little_evidence_gives_no_score():
 def test_a_few_posts_cannot_condemn_a_seller_but_a_pattern_does():
     fake = ["sent me a fake phone", "this is a scam", "found it is a duplicate"]
     few = _report("seller", complaints=fake, since=date(2021, 1, 1), rank=None, rank_known=False)
-    many = _report("seller", complaints=[*fake, "refund never came", "arrived damaged"], since=date(2018, 12, 21), rank=None, rank_known=False)
+    many = _report("seller", complaints=[*fake, "refund never came", "arrived damaged"] * 2, since=date(2018, 12, 21), rank=None, rank_known=False)
     assert few.verdict == "mixed" and many.verdict == "careful" and many.score < 40
 
 
@@ -148,3 +148,33 @@ def test_merchants_in_google_shopping():
     assert merchant_name("Lanleima - The Electronics hub") == "Lanleima"
     assert same_shop("KPN Fresh", "kpnfresh.com") and same_shop("AJIO.com", "ajio.com") and not same_shop("Croma", "cred.club")
     assert not same_shop("Circle HQ", "hq.com") and sells_in_india("mymec.in") and not sells_in_india("desertcart.com.sa")
+
+
+SELLER = "Clicktech Retail Private Ltd"
+FEEDBACK = [
+    {"link": "https://techenclave.com/t/new-scam-amazon-seller-using-clicktech-retails-name/270336", "title": "New Scam Amazon seller using Clicktech Retail's name",
+     "snippet": "97% positive in the last 12 months (67 ratings)"},
+    {"link": "https://www.amazon.in/b?ie=UTF8&node=27943762031&me=AJ6SIZC8YQDZX", "title": SELLER,
+     "snippet": "Share this ... 62% positive in the last 12 months (79436 ratings) 62% positive in the last 12 months (79436 ratings) ..."},
+    {"link": "https://www.amazon.in/b?me=A1WYWER0W24N8S", "title": "Cocoblu Retail", "snippet": "91% positive in the last 12 months (95320 ratings)"},
+]
+
+
+def test_a_sellers_own_numbers_come_from_its_own_page_only():
+    f = v.read_feedback(FEEDBACK, SELLER, "amazon_in")
+    assert (f.percent, f.count) == (62, 79436)
+    small = [{"link": "https://www.sellerratings.com/amazon/india/gold-enterprise", "title": "Gold Enterprise on Amazon.in Marketplace",
+              "snippet": "4.8 out of 5. They are a Top 1000 Amazon.in seller, ranked 948th overall."}]
+    g = v.read_feedback(small, "Gold Enterprise", "amazon_in")
+    assert (g.stars, g.size) == (4.8, "among the top 1000 sellers")
+    assert v.read_feedback(FEEDBACK, "Unknown Traders", "amazon_in") is None
+
+
+def test_thousands_of_orders_weigh_more_than_a_few_posts():
+    def seller(percent, complaints, praise=0):
+        r = v.VendorReport(name="S", kind="seller", feedback=v.Feedback(market="Amazon", percent=percent, count=50_000),
+                           voices=[v.Voice(kind="complaint", quote="late", site="Reddit", url="u")] * complaints + [v.Voice(kind="praise", quote="good", site="Reddit", url="u")] * praise)
+        return v.weigh(r, since=date(2019, 1, 1), rank=None, rank_known=False, own=None, today=TODAY)
+    assert seller(54, 0).verdict == "careful" and seller(62, 3).verdict == "careful"
+    assert seller(91, 7, 3).verdict in ("fair", "strong") and seller(97, 1, 1).verdict in ("fair", "strong")
+    assert "so 38 of every 100 did not" in seller(62, 0).bad[0]

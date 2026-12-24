@@ -78,6 +78,7 @@ class ClientPayload(BaseModel):
     delivery_estimate: str | None = None
     page_pincode: str | None = None
     recent_reviews: list[str] = Field(default_factory=list)
+    page_reviews: dict | None = None  # ratings and reviews on the open page, see app.seller.reviews.StoreReviews
     variant_specs: dict = Field(default_factory=dict)
 
     @field_validator(
@@ -233,6 +234,16 @@ class VendorVoice(BaseModel):
     k: str = "N"   # C complaint, P praise, N neither
     t: str = ""    # what it is about
     q: str = ""    # the words that show it, copied exactly
+
+
+class ReviewPoint(BaseModel):
+    m: str = ""    # "+" praise, "-" complaint
+    t: str = ""    # topic
+    q: str = ""    # the buyer's words, copied exactly
+
+
+class ReviewPoints(RootModel[dict[str, list[ReviewPoint]]]):
+    """What each numbered product review praises and complains about."""
 
 
 class VendorVoices(RootModel[dict[str, VendorVoice]]):

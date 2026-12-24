@@ -1139,6 +1139,10 @@ async def extract_from_url(
         if payload and payload.listed_price and payload.listed_price > 0 \
                 and not is_generic_or_invalid_listing(payload.title, payload.listed_price, payload.url)[0]:
             await orch.confirm(page)
+            if not page.from_cache:
+                from app.seller.reviews import remember_page
+
+                await remember_page(url, page.body)  # the buyers' reviews came with the price
             return payload, label
         if page.from_cache:
             return None, "extraction_failed"

@@ -78,6 +78,32 @@ def test_the_stated_number_outranks_the_words_around_it():
     assert _bucket(source, found) == ("exact_match", [])
 
 
+@pytest.mark.parametrize("title,accessory", [
+    ("Apple Watch Series 11 GPS 46mm Jet Black Aluminium Case with Black Sport Band - M/L", False),
+    ("OnePlus Nord Buds 2r True Wireless Earbuds with Mic, 12.4mm Drivers, 38hrs with Charging Case", False),
+    ("Sony Bravia 75 inch Google TV with Magic Remote", False), ("Spigen Tough Armor Case for iPhone 16 Pro", True),
+    ("Tempered Glass for Samsung Galaxy S24, Pack of 2", True), ("Silicone Strap, compatible with Apple Watch", True),
+])
+def test_what_is_an_accessory(title, accessory):
+    assert bool(extract_variant_specs_from_title(title).get("is_accessory")) is accessory
+
+
+@pytest.mark.asyncio
+async def test_a_misread_price_does_not_hide_every_honest_shop(monkeypatch):
+    source = ClientPayload(retailer="amazon_in", url="https://www.amazon.in/dp/B0HT", title="vivo V80 FE 5G (Canyon Red, 8GB RAM, 128GB Storage)", brand="Vivo",
+                           listed_price=249, variant_specs={"color": "Canyon Red", "ram_gb": 8, "storage_gb": 128})
+    leads = [{"merchant": m, "title": "vivo V80 FE 5G Canyon Red 8GB 128GB", "price": p, "url": "https://www.google.com/x", "delivery": None}
+             for m, p in (("Darling Retail", 42999.0), ("Poorvika", 42999.0), ("Anmol Mobiles", 43500.0), ("Case Shop", 299.0))]
+    monkeypatch.setattr(sd, "read_shopping", lambda _: leads)
+
+    async def nothing(*_, **__):
+        return []
+
+    monkeypatch.setattr(sd, "_query_searxng", nothing)
+    res = await sd.discover_stores(source)
+    assert sorted(q.listed_price for q in res.quotes) == [42999.0, 42999.0, 43500.0]
+
+
 def test_one_colour_in_two_spellings():
     from app.matching.variant_comparison import same_colour
     assert same_colour("Moody Gray-Slate Sky-Black-Silver", "Moody Grey")

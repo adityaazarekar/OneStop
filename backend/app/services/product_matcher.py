@@ -280,6 +280,19 @@ def is_generic_or_invalid_listing(
     return False, ""
 
 
+_ACCESSORY = r"\b(?:" + "|".join(map(re.escape, ACCESSORY_KEYWORDS)) + r")s?\b"
+
+
+def _is_accessory(title: str) -> bool:
+    """A case is an accessory; a watch with an aluminium case, or earbuds with a charging case, is not."""
+    text = re.sub(r"\b(?:alumini?um|titanium|steel|ceramic|charging)\s+case\b", " ", title.lower())
+    if not re.search(_ACCESSORY, text):
+        return False
+    # "... Watch Series 11 ... Black Sport Band": what comes after "with" or the first comma describes, it does not name
+    head = re.split(r"\bwith\b|[,|(\[]|\s[-–]\s", text, maxsplit=1)[0]
+    return bool(re.search(_ACCESSORY, head) or re.search(_ACCESSORY + r"[^,|]{0,40}\b(?:for|compatible)\b", text))
+
+
 def extract_variant_specs_from_title(title: str) -> dict:
     """Extract storage, RAM, screen size, capacity/volume, tier modifier, and accessory flags."""
     specs: dict = {}
@@ -355,11 +368,8 @@ def extract_variant_specs_from_title(title: str) -> dict:
         specs["tier"] = "mini"
 
     # Accessories check
-    t_lower = title.lower()
-    for acc in ACCESSORY_KEYWORDS:
-        if re.search(rf"\b{re.escape(acc)}\b", t_lower):
-            specs["is_accessory"] = True
-            break
+    if _is_accessory(title):
+        specs["is_accessory"] = True
 
     return specs
 

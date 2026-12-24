@@ -200,11 +200,133 @@
     return null;
   }
 
+  // Croma prints raw line breaks inside its descriptions and one closing brace too many
+  function parseLooseJson(text) {
+    try {
+      return JSON.parse(text);
+    } catch (_) {}
+    var s = String(text || "").replace(/[\u0000-\u001f]+/g, " ").trim();
+    var depth = 0, quoted = false;
+    for (var i = 0; i < s.length; i++) {
+      var c = s[i];
+      if (quoted) {
+        if (c === "\\") i++;
+        else if (c === '"') quoted = false;
+      } else if (c === '"') quoted = true;
+      else if (c === "{" || c === "[") depth++;
+      else if ((c === "}" || c === "]") && --depth === 0) return JSON.parse(s.slice(0, i + 1));
+    }
+    return null;
+  }
+
+  // The page as the shopper reads it, from the product's own heading on: menus and banners come before it
+  function textFromTitle(length) {
+    var all = document.body.innerText || document.body.textContent || "";
+    var h1 = txt("h1");
+    var at = h1 ? all.replace(/[ \t]+/g, " ").indexOf(h1.slice(0, 60)) : -1;
+    return at >= 0 ? all.replace(/[ \t]+/g, " ").substr(at, length) : "";
+  }
+
+  // The first amount after the heading that is a price, not an MRP, a saving, an instalment or an offer
+  function visiblePrice() {
+    var t = textFromTitle(2500), re = /(?:₹|Rs\.?)\s*(\d[\d,]*(?:\.\d{1,2})?)/g, m;
+    while ((m = re.exec(t))) {
+      var before = t.slice(Math.max(0, m.index - 26), m.index), after = t.slice(re.lastIndex, re.lastIndex + 22);
+      if (/(?:M\.?R\.?P\.?|save|saved?|up\s?to|upto|emi|from|extra|flat|get|worth|coupon|cashback|over|above)[^₹\n]*$/i.test(before)) continue;
+      if (/^\s*(?:\/|per\b|a month|month|off\b|x\s?\d|cashback|coupon|extra|instant)/i.test(after)) continue;
+      return parsePrice(m[1]);
+    }
+    return null;
+  }
+
+  // "450 g" or "3.2 kg" next to the heading. A network name (5G) and a memory size are not quantities.
+  function nearbyPack() {
+    var m = textFromTitle(700).match(/(?:^|[\s(,|x×])((?:\d+\s*[x×]\s*)?\d+(?:\.\d+)?)\s*(kg|kgs|gm|gms|g|ml|ltr|litres?|liters?|l)(?=[\s),.|\n]|$)/i);
+    return m && !(m[2] === "G" && /^[2-6]$/.test(m[1])) ? m[1] + " " + m[2].toLowerCase() : null;
+  }
+
+  // ─── Reviews on this page (what buyers wrote; names are never collected) ───
+
+  function starsIn(text) {
+    var m = String(text || "").match(/([1-5](?:[.,]\d)?)\s*(?:out\s+of\s+5|\/\s*5|★|stars?)/i);
+    return m ? parseFloat(m[1].replace(",", ".")) : null;
+  }
+
+  // "5 star 58% 4 star 24% ..." or "58 percent of reviews have 5 stars". Used only when the five shares add up.
+  function starShares(text) {
+    var t = String(text || "").replace(/\s+/g, " "), out = {}, sum = 0, m;
+    var said = /(\d{1,3})\s*(?:%|percent)\s+of\s+(?:the\s+)?reviews\s+have\s+([1-5])\s+stars?/gi;
+    while ((m = said.exec(t))) out[m[2]] = +m[1];
+    if (Object.keys(out).length !== 5) {
+      m = t.match(/\b5\s*(?:stars?|★)?\s*(\d{1,3})\s*%\s*4\s*(?:stars?|★)?\s*(\d{1,3})\s*%\s*3\s*(?:stars?|★)?\s*(\d{1,3})\s*%\s*2\s*(?:stars?|★)?\s*(\d{1,3})\s*%\s*1\s*(?:stars?|★)?\s*(\d{1,3})\s*%/i);
+      if (!m) return null;
+      out = { 5: +m[1], 4: +m[2], 3: +m[3], 2: +m[4], 1: +m[5] };
+    }
+    for (var k in out) sum += out[k];
+    return sum >= 96 && sum <= 104 ? out : null;
+  }
+
+  function extractPageReviews(jsonld) {
+    var out = { stars: null, count: 0, shares: null, topics: [], summary: "", reviews: [] };
+    var agg = jsonld && jsonld.aggregateRating;
+    if (agg) {
+      out.stars = parsePrice(agg.ratingValue);
+      out.count = parsePrice(agg.ratingCount || agg.reviewCount) || 0;
+    }
+    [].concat((jsonld && jsonld.review) || []).forEach(function (r) {
+      var body = r && String(r.reviewBody || r.description || "").replace(/\s+/g, " ").trim();
+      if (!body) return;
+      out.reviews.push({
+        stars: parsePrice(r.reviewRating && r.reviewRating.ratingValue), title: r.author ? String(r.name || "").slice(0, 120) : "", text: body.slice(0, 700),
+        date: String(r.datePublished || "").slice(0, 40), verified: null, variant: "", helpful: 0,
+      });
+    });
+
+    // Amazon
+    var stars = starsIn(txt("#acrPopover .a-icon-alt") || txt('[data-hook="rating-out-of-text"]'));
+    if (stars) {
+      out.stars = stars;
+      out.count = parsePrice(txt("#acrCustomerReviewText") || txt('[data-hook="total-review-count"]')) || out.count;
+    }
+    var seen = {};
+    qsa('[data-hook="review"], [data-hook="cmps-review"]').forEach(function (el) {
+      if (seen[el.id || out.reviews.length + "-"]) return;
+      seen[el.id] = true;
+      var body = txt('[data-hook="reviewRichContentContainer"]', el) || txt('[data-hook="review-collapsed"]', el) || txt('[data-hook="review-body"]', el) || "";
+      body = body.replace(/^Brief content visible.*?read brief content\.\s*/i, "").replace(/\s*Read more\s*$/i, "");
+      var title = (txt('[data-hook="reviewTitle"]', el) || txt('[data-hook="review-title"]', el) || "").replace(/^[1-5](?:\.\d)? out of 5 stars\s*/i, "");
+      if (!body && !title) return;
+      var helped = txt('[data-hook="helpful-vote-statement"]', el) || "";
+      out.reviews.push({
+        stars: starsIn(txt('[data-hook="review-star-rating"]', el) || txt('[data-hook="cmps-review-star-rating"]', el)),
+        title: title.slice(0, 120), text: body.slice(0, 700), date: (txt('[data-hook="review-date"]', el) || "").replace(/^Reviewed in /i, "").slice(0, 60),
+        verified: !!qs('[data-hook="avp-badge"], [data-hook="avp-badge-linkless"]', el), variant: qsa('[data-hook="format-strip"] span', el).map(function (x) { return x.textContent.trim(); }).filter(Boolean).join(", ").slice(0, 120),
+        helpful: /^one\b/i.test(helped) ? 1 : parsePrice(helped) || 0,
+      });
+    });
+    var box = qs("#cm_cr_dp_d_rating_histogram") || qs("#histogramTable") || qs('[data-hook*="histogram"]') || qs("#reviewsMedley") || qs("#customerReviews") || qs('[class*="rating-breakup"], [class*="ratingBreakup"], [class*="histogram"]');
+    if (box) {
+      var labels = qsa("[aria-label]", box).map(function (e) { return e.getAttribute("aria-label"); }).join(" ");
+      out.shares = starShares(labels) || starShares(box.innerText || box.textContent);
+    }
+    // Topics the store itself counts from reviews, "Durability (22)"
+    qsa('#cr-product-insights-cards a, [data-hook*="insights"] a, [id*="product-insights"] a, #cr-product-insights-cards button, [id*="aspect-button"]').forEach(function (a) {
+      var m = a.textContent.replace(/\s+/g, " ").trim().match(/^([A-Z][A-Za-z ,&'-]{2,30}?)\s*\((\d[\d,]*)\)$/);
+      if (!m || out.topics.length >= 12 || out.topics.some(function (t) { return t.name === m[1]; })) return;
+      var mood = (a.innerHTML.match(/\b(positive|negative|mixed)\b/i) || (a.getAttribute("aria-label") || "").match(/\b(positive|negative|mixed)\b/i) || [])[1];
+      out.topics.push({ name: m[1], count: parsePrice(m[2]) || 0, mood: mood ? mood.toLowerCase() : "" });
+    });
+    var says = txt('#product-summary p, [data-hook="cr-insights-widget-summary"], #cr-product-insights-cards p');
+    if (says && says.length > 60) out.summary = says.slice(0, 700);
+    out.reviews = out.reviews.slice(0, 40);
+    return out.stars || out.reviews.length ? out : null;
+  }
+
   function getJsonLd() {
     var scripts = qsa('script[type="application/ld+json"]');
     for (var i = 0; i < scripts.length; i++) {
       try {
-        var data = JSON.parse(scripts[i].textContent);
+        var data = parseLooseJson(scripts[i].textContent);
         var prod = _findProductInNode(data);
         if (prod) return prod;
       } catch (_) {}
@@ -754,10 +876,16 @@
   function computeUnitPrice(sellingPrice, text) {
     if (!sellingPrice || sellingPrice <= 0 || !text) return null;
     var s = String(text);
-    var m = s.match(/\b(\d+(?:\.\d+)?)\s*(kg|kilograms?|g|gm|gms|grams?|l|ltr|litres?|liters?|ml)\b/i);
+    if (/\b\d+\s*(?:GB|TB)\b/i.test(s)) return null; // a phone or laptop: "5G" is its network, "1.4 kg" its own weight
+    var m = s.match(/\b(?![2-6]G\b)(\d+(?:\.\d+)?)\s*(kg|kilograms?|g|gm|gms|grams?|l|ltr|litres?|liters?|ml)\b/i);
     if (m) {
       var qty = parseFloat(m[1]);
       var u = m[2].toLowerCase();
+      var many = s.slice(0, m.index).match(/(\d{1,2})\s*[x×]\s*$/i);
+      if (many) {
+        qty = qty * parseInt(many[1], 10); // "4 x 70 g" is 280 g
+        m = [m[0], String(qty), m[2]];
+      }
       if (qty > 0) {
         if (u.indexOf("k") === 0) {
           var p100g = Math.round((sellingPrice / (qty * 1000)) * 100 * 10) / 10;
@@ -794,7 +922,7 @@
     var etaM = bodyHead.match(/\b(\d{1,2}\s*(?:mins?|minutes?))\b/i);
     var eta = etaM ? etaM[1].toLowerCase() : "";
     var packEl = txt("[data-testid*='pack'], [class*='unit'], [class*='weight'], [class*='pack-size']");
-    var up = computeUnitPrice(data.listed_price, (packEl ? packEl + " " : "") + data.title);
+    var up = computeUnitPrice(data.listed_price, data.title) || computeUnitPrice(data.listed_price, nearbyPack()) || computeUnitPrice(data.listed_price, packEl);
     data.variant_specs = data.variant_specs || {};
     data.variant_specs.is_quick_commerce = true;
     data.variant_specs.eta = eta;
@@ -815,14 +943,22 @@
     var asinInput = qs('input[name="ASIN"]');
     var sku = asinMatch ? asinMatch[1] : (asinInput && asinInput.value) ? asinInput.value : "UNKNOWN";
 
-    var listedPrice =
+    // Only the product's own price box. The page also prices plans, accessories and other products.
+    var shownPrice =
       parsePrice(txt("#corePriceDisplay_desktop_feature_div .priceToPay .a-offscreen")) ||
+      parsePrice(txt("#corePriceDisplay_desktop_feature_div .priceToPay .a-price-whole")) ||
+      parsePrice(txt("#corePriceDisplay_mobile_feature_div .priceToPay .a-offscreen")) ||
+      parsePrice(txt("#corePriceDisplay_mobile_feature_div .priceToPay .a-price-whole")) ||
       parsePrice(txt("#corePrice_feature_div .a-price .a-offscreen")) ||
-      parsePrice(txt(".priceToPay .a-offscreen")) ||
+      parsePrice(txt("#corePrice_desktop .a-price .a-offscreen")) ||
       parsePrice(txt("#priceblock_ourprice")) ||
-      parsePrice(txt("#priceblock_dealprice")) ||
-      parsePrice(txt("#corePriceDisplay_desktop_feature_div .a-price-whole")) ||
-      parsePrice(txt("span.a-price-whole"));
+      parsePrice(txt("#priceblock_dealprice"));
+    // What the page puts in the cart. The two agree on a normal page.
+    var cartPrice =
+      parsePrice((qs("#twister-plus-price-data-price") || {}).value) ||
+      parsePrice((qs('input[name="items[0.base][customerVisiblePrice][amount]"]') || {}).value);
+    var listedPrice = shownPrice || cartPrice;
+    if (shownPrice && cartPrice && (shownPrice / cartPrice < 0.5 || shownPrice / cartPrice > 2)) listedPrice = cartPrice;
 
     var mrp =
       parsePrice(txt(".basisPrice .a-offscreen")) ||
@@ -844,6 +980,11 @@
         var m = mi.textContent.match(/sold\s+by\s+(.+?)(?:\.|\sand\s|$)/i);
         if (m) rawSeller = m[1].trim();
       }
+    }
+    if (!rawSeller) {
+      rawSeller = txt('#merchantInfoFeature_feature_div .offer-display-feature-text-message') ||
+        txt('[offer-display-feature-name="desktop-merchant-info"].offer-display-feature-text') ||
+        ((((qs("#desktop_buybox") || qs("#buybox") || qs("#buyBoxAccordion") || {}).innerText || "").match(/Sold by\s*:?\s*\n?\s*([^\n]{2,70})/i) || [])[1] || null);
     }
     var sellerName = sanitizeSeller(rawSeller, "amazon_in");
     var brand = extractCleanBrand(txt("#bylineInfo"), title, jsonld && jsonld.brand);
@@ -903,12 +1044,6 @@
       is_buy_box_winner: true,
     }] : [];
 
-    var reviews = [];
-    qsa('[data-hook="review-collapsed"] span, .review-text-content span').slice(0, 8).forEach(function (el) {
-      var t = el.textContent.replace(/\s+/g, " ").trim();
-      if (t.length > 20) reviews.push(t.substring(0, 400));
-    });
-
     var specs = {};
     qsa("#feature-bullets .a-list-item").forEach(function (li) {
       var t = li.textContent.trim();
@@ -953,7 +1088,6 @@
       offer_sidesheet_tokens: sideSheets,
       delivery_fee: fees.deliveryFee,
       handling_fee: fees.handlingFee,
-      recent_reviews: reviews,
       variant_specs: specs,
     };
   }
@@ -1002,6 +1136,16 @@
     var rawSeller = sellerBox ? (txt("span span", sellerBox) || txt("span", sellerBox) || sellerBox.textContent) : null;
     var sellerName = sanitizeSeller(rawSeller, "flipkart");
     var sellerRating = sellerBox ? parsePrice(txt(".XQDdHH, ._3LWZlK", sellerBox)) : null;
+    if (!sellerName) {  // its class names change often; the words around the name do not
+      var lines = textFromTitle(14000).split(/\n+/).map(function (l) { return l.trim(); }).filter(Boolean);
+      for (var li = 0; li < lines.length - 1 && !sellerName; li++) {
+        var one = lines[li].match(/^(?:Sold by|Seller)\s*:?\s*(.*)$/i);
+        if (!one) continue;
+        sellerName = sanitizeSeller(one[1] || lines[li + 1], "flipkart");
+        var near = lines.slice(li, li + 4).join(" ").match(/\b([1-5]\.\d)\b/);
+        if (sellerName && near) sellerRating = parseFloat(near[1]);
+      }
+    }
 
     var bankOffers = extractOffersFromSelectors([
       "li.kF1mHg",
@@ -1047,12 +1191,6 @@
       is_buy_box_winner: true,
     }] : [];
 
-    var reviews = [];
-    qsa("div.ZmyHeo, div.t-ZTKy, p.z9E0IG").slice(0, 8).forEach(function (el) {
-      var t = el.textContent.replace(/\s+/g, " ").trim();
-      if (t.length > 20) reviews.push(t.substring(0, 400));
-    });
-
     var fkDeliv = txt("div._3XINqE, div.Y8v7Fl, span.Y8v7Fl") || null;
     if (fkDeliv && fkDeliv.length > 60) fkDeliv = fkDeliv.slice(0, 60);
 
@@ -1074,7 +1212,6 @@
       raw_live_offers: liveOffers,
       delivery_fee: fees.deliveryFee,
       handling_fee: fees.handlingFee,
-      recent_reviews: reviews,
       variant_specs: {},
     };
   }
@@ -1116,6 +1253,7 @@
     var mrp = null;
     var inStock = true;
     var rawSeller = spa.seller || null;
+    var offerPrices = [], pickedPrice = null;
 
     if (jsonld && jsonld.offers) {
       var offersArr = Array.isArray(jsonld.offers) ? jsonld.offers : [jsonld.offers];
@@ -1123,7 +1261,10 @@
         var o = offersArr[i];
         if (!o) continue;
         var op = parsePrice(o.price || o.lowPrice);
+        if (op) offerPrices.push(op);
         if (op && (!listedPrice || op < listedPrice)) listedPrice = op;
+        var pickedId = (window.location.search.match(/[?&](?:variant|sku|pid|skuId)=([^&]+)/i) || [])[1];
+        if (op && pickedId && (String(o.url || "").indexOf(pickedId) !== -1 || String(o.sku || "") === pickedId)) pickedPrice = op;
         var hp = parsePrice(o.highPrice);
         if (hp && (!mrp || hp > mrp)) mrp = hp;
         if (o.availability && /outofstock|soldout/i.test(o.availability)) inStock = false;
@@ -1144,10 +1285,13 @@
         parsePrice(txt(".offer-price, .selling-price, .product-price, .price-item--sale, .price-item--regular"));
     }
     if (!listedPrice) {
-      // Fallback: first visible ₹ price near top of main content
-      var mainTxt = ((qs("main") || document.body).textContent || "").substring(0, 6000);
-      var pm = mainTxt.match(/(?:₹|Rs\.?)\s*([\d,]{2,}(?:\.\d{1,2})?)/);
-      if (pm) listedPrice = parsePrice(pm[1]);
+      listedPrice = visiblePrice();
+    }
+    // One price per size or colour: take the one for the version on screen, not the cheapest
+    if (pickedPrice) listedPrice = pickedPrice;
+    else if (new Set(offerPrices).size > 1) {
+      var seenPrice = visiblePrice();
+      if (offerPrices.indexOf(seenPrice) !== -1) listedPrice = seenPrice;
     }
 
     if (!mrp) {
@@ -1241,7 +1385,6 @@
       raw_live_offers: liveOffers,
       delivery_fee: fees.deliveryFee,
       handling_fee: fees.handlingFee,
-      recent_reviews: [],
       variant_specs: {},
     };
   }
@@ -1425,6 +1568,9 @@
         data.variant_specs[k] = selSpecs[k];
       }
     });
+
+    data.page_reviews = extractPageReviews(getJsonLd());
+    data.recent_reviews = ((data.page_reviews && data.page_reviews.reviews) || []).slice(0, 8).map(function (r) { return r.text.slice(0, 400); });
 
     var ogImg = metaContent("og:image");
     if (ogImg && !data.image_url) {

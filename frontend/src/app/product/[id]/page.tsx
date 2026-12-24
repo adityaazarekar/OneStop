@@ -9,7 +9,8 @@ import { useCardWallet } from "@/components/CardWalletProvider";
 import { CompareProgress, ComparePhase, StoreProgress } from "@/components/CompareProgress";
 import { deliveryMinutes, isAlsoSold, isExact, isTwin, OtherRow, PriceLink, storeName, StoreRow } from "@/components/StoreRow";
 import { shortLabel } from "@/components/WaysToPay";
-import { sellerKey, storeKey, useVendorReports, vendorRisk, Voices } from "@/components/VendorCheck";
+import { hasSeller, sellerKey, storeKey, useVendorReports, vendorRisk } from "@/components/VendorCheck";
+import { BuyerReviews, VerdictCard } from "@/components/Verdict";
 import { Accordion } from "@/components/ui/Accordion";
 import { Button } from "@/components/ui/Button";
 import { Card } from "@/components/ui/Card";
@@ -22,6 +23,7 @@ import {
   fetchProductDetails,
   fetchOpinions,
   fetchProductHistory,
+  fetchReviews,
   startCompareAllStores,
 } from "@/lib/api";
 import {
@@ -29,6 +31,7 @@ import {
   PriceHistoryResponse,
   ProductDetails,
   ProductOpinions,
+  ProductStudy,
   QuickCommerceQuote,
   StoreOfferSummary,
   StoreRankingChoice,
@@ -327,7 +330,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
   const allStores = useMemo<StoreRankingChoice[]>(() => {
     if (!product) return [];
     const base: StoreRankingChoice[] = product.ranked_store_choices?.length
-      ? product.ranked_store_choices
+      ? [...product.ranked_store_choices]
       : product.listings.map((l, idx) => ({
           retailer: l.retailer,
           store_name: retailerLabel(l.retailer),
@@ -347,6 +350,12 @@ export default function ProductDecisionPage({ params }: PageProps) {
           store_bucket: idx === 0 && (l.match_confidence ?? 0) >= 1 ? "exact_match" : "unverified",
         }));
     const live = liveStores.map((q) => ({ ...q, store_name: storeProgress.find((p) => !p.quick && p.domain.includes(".") && q.url.includes(p.domain))?.label || q.store_name }));
+    // A price far below what several shops ask for the same item was misread (a phone at ₹249): never call it the best
+    const asked = live.filter((q) => isExact(q) && q.listed_price > 0).map((q) => q.listed_price).sort((a, b) => a - b);
+    const usual = asked.length >= 2 ? asked[Math.floor(asked.length / 2)] : 0;
+    base.forEach((b, i) => {
+      if (usual && b.listed_price > 0 && b.listed_price < usual * 0.4) base[i] = { ...b, price_unconfirmed: true, store_bucket: "unverified", variant_diff_badges: ["Price not confirmed on this page"] };
+    });
     const same = (a: StoreRankingChoice, b: StoreRankingChoice) => a.url === b.url || a.retailer === b.retailer || storeName(a) === storeName(b);
     // Today's result replaces a saved one. The page the user opened gives way only to a confirmed exact match.
     return [
@@ -369,6 +378,18 @@ export default function ProductDecisionPage({ params }: PageProps) {
     fetchOpinions(product.model_name, product.brand || "").then((o) => !gone && setOpinions(o), () => {});
     return () => { gone = true; };
   }, [product?.model_name, product?.brand, compared, grocery]);
+
+  // Reviews come from the pages of shops with this very product; a near model has its own
+  const [study, setStudy] = useState<ProductStudy | null>(null);
+  const reviewPages = JSON.stringify(
+    allStores.filter((s) => (isExact(s) || isAlsoSold(s)) && /^https:/.test(s.url || "")).slice(0, 20).map((s) => ({ store: storeName(s), url: s.url }))
+  );
+  useEffect(() => {
+    if (!product?.model_name || !compared || reviewPages === "[]") return;
+    let gone = false;
+    fetchReviews(product.model_name, String(product.variant_specs?.size || ""), JSON.parse(reviewPages)).then((r) => !gone && setStudy(r), () => {});
+    return () => { gone = true; };
+  }, [product?.model_name, product?.variant_specs?.size, compared, reviewPages]);
 
   const pageOffers = product?.variant_specs?.raw_bank_offers;
   const pageOffersStore = product?.variant_specs?.page_offers_store;
@@ -506,7 +527,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
   const listed = others.filter(isAlsoSold).sort((a, b) => (a.listed_price || Infinity) - (b.listed_price || Infinity));
   const twins = others.filter(isTwin).sort((a, b) => Number(a.in_stock === false) - Number(b.in_stock === false) || a.listed_price - b.listed_price);
   const near = others
-    .filter((s) => !s.is_long_tail && !isAlsoSold(s) && !isTwin(s))
+    .filter((s) => !s.is_long_tail && !isAlsoSold(s) && !isTwin(s) && s.listed_price > 0)
     .sort((a, b) => Number(a.in_stock === false) - Number(b.in_stock === false) || doubts(a) - doubts(b) || a.listed_price - b.listed_price);
   const unverified = others.filter((s) => s.is_long_tail && !isAlsoSold(s) && !isTwin(s));
   const failed = storeProgress.filter((s) => ["blocked", "timeout", "no_price"].includes(s.status));
@@ -522,6 +543,10 @@ export default function ProductDecisionPage({ params }: PageProps) {
   // The one thing to know about the pick. A warning goes before a reason to buy.
   const seller = pick && vendorRisk(pick, vendors) === 1 ? vendors[sellerKey(pick)] : undefined;
   const cheaper = pick && sortedExact.find((s) => finalOf(s) < finalOf(pick) && vendorRisk(s, vendors) > vendorRisk(pick, vendors));
+  const pickSeller = pick && hasSeller(pick) ? vendors[sellerKey(pick)] : undefined;
+  const alternative = pick && vendorRisk(pick, vendors) > 0
+    ? sortedExact.filter((s) => s !== pick && vendorRisk(s, vendors) === 0 && vendors[storeKey(s)]).sort((a, b) => finalOf(a) - finalOf(b))[0] : undefined;
+  const extra = pick && alternative ? finalOf(alternative) - finalOf(pick) : 0;
   const note = !pick ? ""
     : seller ? `Check the seller first: ${seller.bad[0] || seller.headline}`
     : vendorRisk(pick, vendors) >= 2 ? `${vendors[storeKey(pick)].headline}: read about this shop before you pay`
@@ -621,6 +646,11 @@ export default function ProductDecisionPage({ params }: PageProps) {
           </div>
         )}
       </section>
+
+      {pick && compared && (
+        <VerdictCard product={study} seller={pickSeller} shop={vendors[storeKey(pick)]} shopName={storeName(pick)}
+          safer={alternative ? { name: storeName(alternative), more: extra > 0 ? `${formatINR(extra)} more` : "at no extra cost", url: alternative.url } : null} />
+      )}
 
       <section className="space-y-3">
         <div className="flex min-h-[44px] flex-wrap items-center justify-between gap-2">
@@ -723,15 +753,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
         </details>
       )}
 
-      {opinions && (opinions.voices.length > 0 || opinions.rating_count >= 20) && (
-        <section className="space-y-3">
-          <div>
-            <h2 className="text-[22px] font-semibold tracking-[-0.02em]">What owners say</h2>
-            {opinions.rating_count >= 20 && <p className="text-[14px] text-muted">Rated <span className="money font-semibold text-text">{opinions.rating}</span> of 5 by {opinions.rating_count.toLocaleString("en-IN")} buyers on Google Shopping.</p>}
-          </div>
-          {opinions.voices.length > 0 && <Card className="p-5"><Voices voices={opinions.voices} /></Card>}
-        </section>
-      )}
+      <BuyerReviews study={study} forum={opinions} />
 
       {new Set(chartPoints.map((p) => p.date.toDateString())).size > 1 && (
         <section className="space-y-3">

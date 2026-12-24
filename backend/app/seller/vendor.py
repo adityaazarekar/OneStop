@@ -7,6 +7,9 @@ What counts:
 - how long the website or company is registered (RDAP, company registers) and how much it is visited (Tranco);
 - whether the shop publishes who it is: address, phone, a GST number that passes its checksum, a return policy.
 
+- for a seller on a marketplace, first of all what the marketplace itself shows about that seller: the share of
+  buyers who rated it positive in the last 12 months. It comes from thousands of real orders with this very seller.
+
 What never counts: a shop's own testimonials, employee reviews, advertising, automatic "trust score" sites, and pages
 written by a machine. With too little evidence there is no score: "little known" is an answer."""
 from __future__ import annotations
@@ -63,6 +66,17 @@ class Rating(BaseModel):
     url: str
 
 
+class Feedback(BaseModel):
+    """What the marketplace shows about one seller."""
+    market: str
+    percent: int | None = None    # buyers who rated it positive in the last 12 months
+    stars: float | None = None
+    count: int = 0
+    since: int | None = None      # selling there since this year
+    size: str = ""                # "more than seven thousand customers"
+    url: str = ""
+
+
 class Voice(BaseModel):
     kind: Literal["complaint", "praise"]
     topic: str = ""
@@ -82,6 +96,7 @@ class VendorReport(BaseModel):
     good: list[str] = Field(default_factory=list)
     bad: list[str] = Field(default_factory=list)
     ratings: list[Rating] = Field(default_factory=list)
+    feedback: Feedback | None = None
     voices: list[Voice] = Field(default_factory=list)
     parts: dict[str, int] = Field(default_factory=dict)   # each part's own 0-100, so the score can be checked
     website: str = ""
@@ -149,6 +164,37 @@ def read_ratings(items: list[dict[str, Any]], name: str, domain: str) -> list[Ra
         if site not in best or count > best[site].count:
             best[site] = Rating(site=label, stars=round(stars, 1), count=count, typical=typical, url=item.get("link") or "")
     return sorted(best.values(), key=lambda r: -r.count)
+
+
+MARKETS = {"amazon_in": ("Amazon", "amazon.in"), "flipkart": ("Flipkart", "flipkart.com"), "myntra": ("Myntra", "myntra.com"), "jiomart": ("JioMart", "jiomart.com")}
+_POSITIVE = re.compile(r"(\d{1,3})% positive in the last 12 months\s*\(([\d,]+) ratings?\)", re.I)
+_SELLING_SINCE = re.compile(r"selling on the Amazon\.in marketplace since (\d{4})", re.I)
+_TRUSTED_BY = re.compile(r"trusted by (more than [a-z -]+?) Amazon\.in customers", re.I)
+
+
+def read_feedback(items: list[dict[str, Any]], name: str, market: str) -> Feedback | None:
+    """A seller's own numbers, from Google's copy of its marketplace page. The page must carry the seller's exact name."""
+    out = Feedback(market=MARKETS.get(market, (market.replace("_", " ").title(), ""))[0])
+    for item in items:
+        url, title = item.get("link") or "", item.get("title") or ""
+        text = f"{title} {item.get('snippet') or ''}"
+        if compact(plain_name(name)) not in compact(title):
+            continue  # "a scam seller uses Clicktech's name, with only 67 ratings" is about someone else
+        if _site(url, {"amazon.in": 1}) and (m := _POSITIVE.search(text)):
+            count = int(m.group(2).replace(",", ""))
+            if count > out.count:
+                out.percent, out.count, out.url = int(m.group(1)), count, url
+        if _site(url, {"sellerratings.com": 1}):
+            if m := _SELLING_SINCE.search(text):
+                out.since = int(m.group(1))
+            if m := _TRUSTED_BY.search(text):
+                out.size = f"{m.group(1)} customers"
+            elif m := re.search(r"\bTop ([\d,]+) Amazon\.in seller", text, re.I):
+                out.size = f"among the top {m.group(1)} sellers"
+            if m := re.search(r"\b([1-5]\.\d) out of 5\b", text):
+                out.stars, out.count = float(m.group(1)), out.count or -1  # -1: the number of buyers is not given
+            out.url = out.url or url
+    return out if out.percent is not None or out.since or out.stars or out.size else None
 
 
 async def read_voices(items: list[dict[str, Any]], name: str, domain: str, *, about: str = "shop") -> list[Voice]:
@@ -266,6 +312,23 @@ def _record_part(since: date | None, rank: int | None, rank_known: bool, today: 
     return round(min(years, 10) * 5 + visits)
 
 
+def _feedback_part(f: Feedback) -> int | None:
+    """Good marketplace sellers keep 90% and more positive; under 80% many orders go wrong. Four of Amazon India's
+    largest sellers had 54, 62, 77 and 91 on 24 December 2026."""
+    if f.percent is not None and f.count >= 30:
+        steps = ((50, 8), (60, 22), (70, 38), (80, 55), (90, 76), (95, 88), (100, 98))
+        value = f.percent
+    elif f.stars and f.count != 0:
+        steps = ((2.5, 8), (3.0, 20), (3.5, 38), (4.0, 58), (4.5, 80), (5.0, 95))
+        value = f.stars
+    else:
+        return None
+    for (x0, y0), (x1, y1) in zip(steps, steps[1:]):
+        if value <= x1:
+            return round(y0 + (max(value, x0) - x0) / (x1 - x0) * (y1 - y0))
+    return steps[-1][1]
+
+
 def _buyers_part(voices: list[Voice]) -> int:
     """50 is a normal large Indian store: about one good word for every three complaints. Counts from the same day:
     Flipkart 2 to 7, Myntra 2 to 7, Reliance Digital 2 to 3, Tata CLiQ 0 to 5. People post when something went wrong."""
@@ -290,6 +353,15 @@ def weigh(report: VendorReport, *, since: date | None, rank: int | None, rank_kn
         for r in report.ratings:
             line = f"{r.site}: {r.stars:g} of 5 from {_count(r.count, 'review')}. Large Indian stores usually get {r.typical:g} there"
             (good if r.stars >= r.typical + 0.3 else bad if r.stars <= r.typical - 0.3 else []).append(line)
+    if (f := report.feedback) is not None:
+        if (p := _feedback_part(f)) is not None:
+            parts["orders"] = p
+            line = f"{f.percent}% of {f.count:,} {f.market} buyers rated this seller positive in the last 12 months" if f.percent is not None else f"Rated {f.stars:g} of 5 by buyers on {f.market}"
+            (good if p >= 60 else bad).append(line + (f", so {100 - f.percent} of every 100 did not" if f.percent is not None and f.percent < 85 else ""))
+        if f.since:
+            good.append(f"Selling on {f.market} since {f.since}" + (f", {f.size}" if f.size else ""))
+        elif f.size:
+            good.append(f"On {f.market}: {f.size}")
     if len(report.voices) >= 2:
         parts["buyers"] = _buyers_part(report.voices)
     if complaints:
@@ -324,18 +396,20 @@ def weigh(report: VendorReport, *, since: date | None, rank: int | None, rank_kn
         good.insert(0, "Sold under the brand's own name")
 
     # A company's age says little about how it treats buyers, so for sellers their word counts most
-    weights = {"reviews": 0.4, "record": 0.1 if company else 0.3, "buyers": (0.4 if company else 0.2) * min(1, len(report.voices) / 5), "openness": 0.15}
+    weights = {"reviews": 0.4, "record": 0.1 if company else 0.3, "buyers": (0.4 if company else 0.2) * min(1, len(report.voices) / 5), "openness": 0.15,
+               "orders": 0.6}  # thousands of buyers with an order from this seller say more than a few posts
     # An app's rating is about the app: alone it says nothing about the shop
-    enough = sum(r.count for r in report.ratings if r.site not in ("Google Play", "App Store")) >= 20 or len(report.voices) >= 3 or (not company and parts.get("record", 0) >= 80)
+    enough = sum(r.count for r in report.ratings if r.site not in ("Google Play", "App Store")) >= 20 or "orders" in parts or len(report.voices) >= 3 or (not company and parts.get("record", 0) >= 80)
     score = round(sum(parts[k] * weights[k] for k in parts) / sum(weights[k] for k in parts)) if parts and enough else None
     young = not company and since is not None and (today - since).days < 180
     # Buyers' own words, not ours. Two separate reports are needed before they decide anything.
     cheated = sum(bool(re.search(r"\b(?:fraud|scam\w*|fake|duplicate|cheat\w*|never (?:received|delivered))\b", v.quote, re.I)) for v in complaints)
     if score is not None and score >= 70 and parts.get("reviews", 0) < 45:
         score = 69  # well known is not enough: its buyers must be at least as happy as elsewhere
-    if score is not None and score < 40 and len(report.voices) < 5 and sum(r.count for r in report.ratings) < 50:
-        score = 40  # a handful of posts cannot condemn anyone
-    if young or (cheated >= 2 and len(complaints) >= 4 and not praise and (company or parts.get("record", 0) < 80)):
+    pattern = "orders" in parts or len(report.voices) >= (10 if company else 5) or sum(r.count for r in report.ratings) >= 50
+    if score is not None and score < 40 and not pattern:
+        score = 40  # a handful of posts cannot condemn anyone, least of all a seller with a million orders
+    if young or (cheated >= 2 and pattern and len(complaints) >= 4 and not praise and (company or parts.get("record", 0) < 80)):
         score = min(score, 39) if score is not None else None
         verdict: Verdict = "careful"
     elif score is None:
@@ -354,12 +428,14 @@ def weigh(report: VendorReport, *, since: date | None, rank: int | None, rank_kn
 _running: dict[str, asyncio.Task] = {}
 
 
-async def check_vendor(name: str, domain: str = "", *, kind: Literal["store", "seller"] = "store", brand: str = "") -> VendorReport:
-    """Kept for two weeks. Several people asking at once share one check."""
+async def check_vendor(name: str, domain: str = "", *, kind: Literal["store", "seller"] = "store", brand: str = "",
+                       market: str = "", stars: float | None = None) -> VendorReport:
+    """Kept for two weeks. Several people asking at once share one check.
+    `market`: the marketplace a seller sells on. `stars`: its rating as the open page shows it."""
     name, domain = " ".join(name.split())[:80], domain.lower().removeprefix("www.")
-    key = "vendor:v4:" + hashlib.sha256(f"{kind}|{compact(name) if kind == 'seller' or not domain else domain}|{compact(brand) if kind == 'seller' else ''}".encode()).hexdigest()
+    key = "vendor:v9:" + hashlib.sha256(f"{kind}|{compact(name) if kind == 'seller' or not domain else domain}|{compact(brand) + market if kind == 'seller' else ''}".encode()).hexdigest()
     if (task := _running.get(key)) is None:
-        task = _running[key] = asyncio.create_task(_check(key, name, domain, kind, brand))
+        task = _running[key] = asyncio.create_task(_check(key, name, domain, kind, brand, market, stars))
         task.add_done_callback(lambda _: _running.pop(key, None))
     return await asyncio.shield(task)
 
@@ -369,7 +445,7 @@ async def _redis():
     return await _get_redis()
 
 
-async def _check(key: str, name: str, domain: str, kind: str, brand: str) -> VendorReport:
+async def _check(key: str, name: str, domain: str, kind: str, brand: str, market: str, stars: float | None) -> VendorReport:
     r = await _redis()
     try:
         if r is not None and (kept := await r.get(key)):
@@ -378,10 +454,18 @@ async def _check(key: str, name: str, domain: str, kind: str, brand: str) -> Ven
         r = None
     known_as = plain_name(name)
     # Neutral words: asking for "complaints" would find only those
-    questions = (f'"{known_as}" amazon seller genuine experience reddit', f'"{name}" company incorporated on') if kind == "seller" else (
+    place, site = MARKETS.get(market, MARKETS["amazon_in"])
+    questions = (
+        f'"{name}" {site} seller "positive in the last" ratings',
+        f'"{known_as}" {place.lower()} seller genuine experience reddit',
+        f'"{known_as}" {place.lower()} order received product quality',
+        f'"{name}" company incorporated on',
+    ) if kind == "seller" else (
         f"{known_as} online shopping customer reviews trustpilot mouthshut", f'"{known_as}" online order experience genuine reddit')
     answers = await asyncio.gather(*(ask_google("search", q, ttl=KEEP) for q in questions))
     items = [i for a in answers for i in a.get("organic") or []]
+    if kind == "seller" and place == "Amazon" and read_feedback(items, name, "amazon_in") is None:
+        items += (await ask_google("search", f"{name} Amazon.in marketplace seller sellerratings", ttl=KEEP)).get("organic") or []
     if kind == "store":
         if not read_ratings(items, known_as, domain):  # a small shop needs its name searched exactly
             items += (await ask_google("search", f'"{known_as}" {domain} customer reviews', ttl=KEEP)).get("organic") or []
@@ -401,8 +485,11 @@ async def _check(key: str, name: str, domain: str, kind: str, brand: str) -> Ven
     # Large sites are known well enough; a small shop's own pages say who runs it
     own = await read_own_site(domain) if kind == "store" and domain and (rank is None or rank > 50_000) else None
     ours = compact(brand)
+    feedback = read_feedback(items, name, market or "amazon_in") if kind == "seller" else None
+    if stars and 1 <= stars <= 5 and (feedback is None or not (feedback.percent or feedback.stars)):
+        feedback = (feedback or Feedback(market=place)).model_copy(update={"stars": stars, "count": -1})  # -1: the page gives no number of buyers
     report = weigh(
-        VendorReport(name=name, domain=domain, kind=kind, ratings=read_ratings(items, known_as, domain), voices=voices,
+        VendorReport(name=name, domain=domain, kind=kind, ratings=read_ratings(items, known_as, domain) if kind == "store" else [], voices=voices, feedback=feedback,
                      website=f"https://{domain}" if domain else "", checked_at=datetime.now(timezone.utc).isoformat()),
         since=since, rank=rank, rank_known=rank_known, own=own, brand_owned=len(ours) >= 3 and (ours in compact(name) if kind == "seller" else ours in compact(domain) and bool(rank and rank <= 1_000_000)))
     try:

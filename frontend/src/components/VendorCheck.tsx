@@ -28,7 +28,7 @@ export function useVendorReports(stores: StoreRankingChoice[], brand: string): V
     };
     stores.slice(0, 14).forEach((s) => {
       ask(storeKey(s), { name: s.store_name || s.retailer, url: s.url, kind: "store", brand });
-      if (hasSeller(s)) ask(sellerKey(s), { name: s.seller_name!, kind: "seller", brand });
+      if (hasSeller(s)) ask(sellerKey(s), { name: s.seller_name!, kind: "seller", brand, market: s.retailer });
     });
   }, [stores, brand]);
   return reports;
@@ -49,7 +49,7 @@ const LOOK = {
   careful: { tone: "bg-danger-subtle text-danger", Icon: ShieldAlert },
   unknown: { tone: "bg-surface-2 text-muted", Icon: CircleHelp },
 };
-const PARTS: Array<[string, string]> = [["reviews", "Review sites"], ["buyers", "Buyers' posts"], ["record", "Track record"], ["openness", "Openness"]];
+const PARTS: Array<[string, string]> = [["orders", "Real orders"], ["reviews", "Review sites"], ["buyers", "Buyers' posts"], ["record", "Track record"], ["openness", "Openness"]];
 
 export function Voices({ voices }: { voices: VendorVoice[] }) {
   return (
@@ -104,6 +104,12 @@ export function VendorBadge({ report: r, label }: { report?: VendorReport; label
               {r.bad.map((t) => <li key={t} className="flex gap-2.5"><ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-warn" />{t}</li>)}
               {r.good.map((t) => <li key={t} className="flex gap-2.5"><BadgeCheck className="mt-0.5 h-4 w-4 shrink-0 text-save" />{t}</li>)}
             </ul>
+          )}
+          {r.feedback?.percent != null && (
+            <a href={r.feedback.url} target="_blank" rel="noreferrer" className="block rounded-[20px] bg-bg p-4">
+              <p className="money text-[28px] font-semibold leading-none tracking-[-0.03em]">{r.feedback.percent}%</p>
+              <p className="mt-1.5 text-[13px] text-muted">of {r.feedback.count.toLocaleString("en-IN")} buyers rated this seller positive on {r.feedback.market} in the last 12 months. Good sellers keep 90% or more.</p>
+            </a>
           )}
           {r.ratings.length > 0 && (
             <section>

@@ -247,6 +247,9 @@ def _remember_page(specs: dict, payload: ClientPayload) -> dict:
         out["delivery_estimate"] = payload.delivery_estimate
     if payload.page_pincode:
         out["page_pincode"] = payload.page_pincode
+    if (pack := (payload.variant_specs or {}).get("pack_size")) and not out.get("volume"):
+        if weight := extract_variant_specs_from_title(str(pack)).get("volume"):
+            out["volume"] = weight  # delivery apps leave the weight out of the title
     if (payload.image_url or "").startswith("https://"):
         out["image_url"] = payload.image_url
     if payload.raw_bank_offers or payload.raw_coupons or out.get("page_offers_store") != payload.retailer:
@@ -857,6 +860,13 @@ async def analyze_client_payload(
     """Primary ₹0 endpoint — Extension/App posts DOM-extracted payload."""
     from app.fetch.oracle import run_background_oracle_check
 
+    if req.payload.page_reviews:
+        from app.seller.reviews import StoreReviews, remember
+
+        try:
+            await remember(req.payload.url, StoreReviews.model_validate(req.payload.page_reviews))
+        except ValueError as exc:
+            logger.debug("page reviews not usable: %s", exc)
     if settings.oracle_enabled and req.payload.listed_price and req.payload.listed_price > 0 and not server_fetch_refusal(req.payload.url):
         asyncio.create_task(run_background_oracle_check(req.payload.url, req.payload.listed_price))
     return await _run_analysis_pipeline(
@@ -1827,6 +1837,8 @@ class VendorCheckRequest(BaseModel):
     url: str = Field(default="", max_length=2000)
     kind: Literal["store", "seller"] = "store"
     brand: str = Field(default="", max_length=80)
+    market: str = Field(default="", max_length=40)
+    stars: float | None = Field(default=None, ge=1, le=5)
 
 
 _vendor_slots = asyncio.Semaphore(4)
@@ -1840,7 +1852,27 @@ async def vendor_check(req: VendorCheckRequest):
 
     domain = extract_root_domain(req.url) if req.kind == "store" and req.url.startswith("http") else ""
     async with _vendor_slots:
-        return await check_vendor(req.name, "" if domain == "google.com" else domain, kind=req.kind, brand=req.brand)
+        return await check_vendor(req.name, "" if domain == "google.com" else domain, kind=req.kind, brand=req.brand, market=req.market, stars=req.stars)
+
+
+class ReviewPage(BaseModel):
+    store: str = Field(max_length=80)
+    url: str = Field(max_length=2000)
+
+
+class ProductReviewsRequest(BaseModel):
+    title: str = Field(min_length=4, max_length=400)
+    size: str = Field(default="", max_length=60)
+    pages: list[ReviewPage] = Field(min_length=1, max_length=20)
+
+
+@router.post("/products/reviews")
+async def product_reviews(req: ProductReviewsRequest):
+    """Buyers' reviews of this product across the shops whose pages were read, weighed for how believable they are."""
+    from app.seller.reviews import recall, study
+
+    found = await asyncio.gather(*(recall(p.url) for p in req.pages))
+    return await study([r.model_copy(update={"store": p.store, "url": p.url}) for p, r in zip(req.pages, found) if r], req.title, size=req.size)
 
 
 class ProductOpinionsRequest(BaseModel):

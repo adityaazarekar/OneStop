@@ -462,8 +462,7 @@ async def _merchants_on_google(payload: ClientPayload, qb: QueryBundle) -> list[
     """Every Indian merchant Google Shopping lists for this product, with its price: no list of stores needed."""
     answer = await ask_google("shopping", " ".join(filter(None, (
         qb.identifiers[0] if qb.identifiers else qb.model_and_spec, qb.category == "grocery" and payload.variant_specs.get("volume")))))
-    return [lead for lead in read_shopping(answer) if _plausible(lead["price"], payload.listed_price)
-            and not is_blocked_non_retailer_domain(lead["merchant"]) and not any(u in compact(lead["merchant"]) for u in USED_GOODS_SELLERS)]
+    return [lead for lead in read_shopping(answer) if not is_blocked_non_retailer_domain(lead["merchant"]) and not any(u in compact(lead["merchant"]) for u in USED_GOODS_SELLERS)]
 
 
 async def _query_serper_shopping(query: str, max_results: int = 30) -> list[dict[str, Any]]:
@@ -753,7 +752,7 @@ async def discover_stores(
 
     # Pincode is in the key: store-search prices depend on where the order is delivered
     key_src = "|".join((query.lower(), payload.retailer, payload.title.lower(), payload.pincode or ""))
-    cache_key = f"discover:v27:{hashlib.sha256(key_src.encode()).hexdigest()}"
+    cache_key = f"discover:v28:{hashlib.sha256(key_src.encode()).hexdigest()}"
     r = redis_client or await _get_redis()
     if r is not None:
         try:
@@ -1216,7 +1215,8 @@ async def discover_stores(
         if not any(payload.variant_specs.get(k) for k in ("volume", "unit_size")):
             # A delivery app's page often leaves the weight out of its title; Google's line about that page has it
             own = next((h for h in hits if _same_page(h.get("url"), payload.url)), None)
-            stated = own and re.search(r"net\s+(?:quantity|weight|qty)[^0-9]{0,6}(\d[\d.]*\s*\w+)", own.get("snippet") or "", re.I)
+            stated = own and (re.search(r"net\s+(?:quantity|weight|qty)[^0-9]{0,6}(\d[\d.]*\s*\w+)", own.get("snippet") or "", re.I)
+                              or re.search(r"\b(\d[\d.]*\s*(?:kg|g|ml|l))\s*₹", own.get("snippet") or "", re.I))  # "450 g ₹205 MRP ₹225"
             if stated and (weight := extract_variant_specs_from_title(stated.group(1)).get("volume")):
                 payload.variant_specs["volume"] = weight
 
@@ -1304,7 +1304,17 @@ async def discover_stores(
         dislike, so it runs only when the API gives nothing."""
         pages, listed = await asyncio.gather(
             _query_serper_organic(payload, query, qb=qb, on_hits=arrived.put_nowait), _merchants_on_google(payload, qb))
-        leads.extend(listed)
+        # A price misread on the shopper's page would throw out every honest shop. Three shops that agree know better.
+        known = sorted(x["price"] for x in listed if relation(target_codes, _codes_in(x["title"])) == "same" or (
+            not target_codes and _names_product({"title": x["title"], "url": ""}, qb)))
+        if len(known) >= 3 and payload.listed_price:
+            middle = known[len(known) // 2]
+            agree = sum(0.75 <= x / middle <= 1.33 for x in known)
+            if agree >= 3 and not _plausible(payload.listed_price, middle):
+                logger.warning("The page price %s is far from the usual %s for %s", payload.listed_price, middle, payload.title[:80])
+                payload.listed_price = middle
+        leads.extend(x for x in listed if _plausible(x["price"], payload.listed_price))
+        listed = list(leads)
         # Google Shopping names the merchants but not their pages. One search with their names finds those.
         seen = [h["url"] for h in pages if _is_candidate_shopping_url(h["url"], current_domain)]
         missing = list(dict.fromkeys(

@@ -492,6 +492,25 @@
       </details>`;
   }
 
+  // Same wording as the web app's Verdict.BuyerReviews
+  function reviewsHtml(r) {
+    if (!r || !r.count) return "";
+    const point = (p, sign) => `<p>${sign} <b>${esc(p.topic)}</b>${p.count > 1 ? ` in ${p.count} reviews` : ""}: “${esc(p.quote)}”</p>`;
+    return `
+      <div class="os-store">
+        <div class="os-top"><span class="os-name"><b>What buyers say</b>
+          <small>${r.stars} of 5 from ${Number(r.count).toLocaleString("en-IN")} ratings${r.score == null ? "" : `. ${esc(r.label)}, ${r.score} of 100`}</small></span></div>
+        <details class="os-vendor"><summary><small>${r.read ? `${r.read} reviews read word for word` : "Ratings by shop"}</small></summary>
+          <div class="os-more">
+            ${[...r.doubts, ...r.notes].length ? `<ul>${[...r.doubts, ...r.notes].map((t) => `<li>${esc(t)}</li>`).join("")}</ul>` : ""}
+            ${r.good.slice(0, 3).map((p) => point(p, "+")).join("")}
+            ${[...r.bad, ...r.seller_trouble].slice(0, 5).map((p) => point(p, "−")).join("")}
+            ${r.stores.length > 1 ? `<p>${r.stores.map((s) => `${esc(s.store)} ${s.stars}`).join(", ")}</p>` : ""}
+          </div>
+        </details>
+      </div>`;
+  }
+
   function storeHtml(s, offers, isPick, open) {
     const gone = s.in_stock === false;
     const exact = isExact(s);
@@ -581,6 +600,7 @@
           <label class="os-pin">${userPincode ? "Pincode" : "Set your pincode"} <input id="osPincodeInput" type="text" inputmode="numeric" maxlength="6" value="${esc(userPincode)}" /></label></div>
         <p id="osPincodeNote" class="os-note">${esc(pincodeNote())}</p>
         <div class="os-list">
+          ${reviewsHtml(a.reviews)}
           ${exact.map((s) => storeHtml(s, offersOf(s), compared && s === pick, !compared && s.is_current_store)).join("")}
           ${others.slice(0, 6).map((s) => storeHtml(s, null, false, false)).join("")}
           ${(a.quick_commerce_quotes || []).map((q) => plainRow(q.app_name, q.eta_minutes_label || "", fmt(q.selling_price), q.url)).join("")}

@@ -5,6 +5,7 @@ import {
   PriceHistoryResponse,
   ProductDetails,
   ProductOpinions,
+  ProductStudy,
   RecentProduct,
   RedemptionPreference,
   StoreRankingResult,
@@ -67,7 +68,9 @@ async function post<T>(path: string, body: object): Promise<T> {
   return res.json();
 }
 
-export const checkVendor = (v: { name: string; url?: string; kind: "store" | "seller"; brand?: string }) => post<VendorReport>("/vendors/check", v);
+export const checkVendor = (v: { name: string; url?: string; kind: "store" | "seller"; brand?: string; market?: string; stars?: number }) => post<VendorReport>("/vendors/check", v);
+
+export const fetchReviews = (title: string, size: string, pages: Array<{ store: string; url: string }>) => post<ProductStudy>("/products/reviews", { title, size, pages });
 
 export const fetchOpinions = (title: string, brand: string) => post<ProductOpinions>("/products/opinions", { title, brand });
 
