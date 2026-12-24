@@ -101,24 +101,24 @@ def test_05_yes_pop_coins_iphone17():
     assert res.best_route.unit_name == "POPcoins"
 
 
-# 6. SBI Cashback 5% capped at ₹5,000/month on ₹1,30,900
+# 6. SBI Cashback 5% stops at ₹2,000 a bill (since 1 April 2026)
 def test_06_sbi_cashback_monthly_cap():
     res = evaluate_store_offers(
         store="jiomart", sticker_price=124990, catalog_cards=CATALOG,
         owned_card_names=["SBI Cashback"], now=NOW,
     )
-    assert res.best_route.guaranteed_cashback_inr == 5000
-    assert res.best_route.effective_guaranteed_inr == 119990
+    assert res.best_route.guaranteed_cashback_inr == 2000
+    assert res.best_route.effective_guaranteed_inr == 122990
 
 
-# 7. SBI Cashback uncapped below ₹1,00,000 (OnePlus 13s ₹67,997 -> ₹3,399)
+# 7. SBI Cashback below its limit
 def test_07_sbi_cashback_oneplus13s():
     res = evaluate_store_offers(
-        store="amazon_in", sticker_price=67997, catalog_cards=CATALOG,
+        store="amazon_in", sticker_price=37997, catalog_cards=CATALOG,
         owned_card_names=["SBI Cashback"], now=NOW,
     )
-    assert res.best_route.guaranteed_cashback_inr == 3399
-    assert res.best_route.effective_guaranteed_inr == 64598
+    assert res.best_route.guaranteed_cashback_inr == 1899
+    assert res.best_route.effective_guaranteed_inr == 36098
 
 
 # 8. OnePlus 13s Amazon Pay ICICI Prime vs non-Prime
@@ -363,7 +363,7 @@ def test_26_calculation_trace_present_with_formula():
     )
     trace = res.best_route.calculation_trace
     assert trace.sticker_price_inr == 130900
-    assert trace.effective_guaranteed_inr == 125900
+    assert trace.effective_guaranteed_inr == 128900
     assert len(trace.steps) >= 3
     assert trace.steps[-1].kind == "total"
 
@@ -375,6 +375,6 @@ def test_27_offers_blocked_still_computes_layer_b_rewards():
         error_reason="SPA rendered", catalog_cards=CATALOG, owned_card_names=["SBI Cashback"], now=NOW,
     )
     assert res.offer_status == "OFFERS_BLOCKED"
-    assert res.best_route.guaranteed_cashback_inr == 5000
+    assert res.best_route.guaranteed_cashback_inr == 2000
     assert len(res.rewards_you_earn) >= 10
     assert "SPA rendered" in res.status_note

@@ -6,6 +6,7 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 
 from app.discovery.offer_readers import check_against_terms, read_added_fee, read_date, read_flipkart_offers, read_reliance_offers
+from app.pricing.rewards_registry import REWARD_PROGRAMS, calculate_intrinsic_reward, find_program_for_card
 from app.pricing.terms_extractor import extract_universal_offer_from_clause
 from app.pricing.universal_calculator import evaluate_store_offers, rank_stores_by_effective_price
 from app.pricing.ways_to_pay import GiftCardRate
@@ -18,7 +19,11 @@ def offers(*texts, store="amazon_in"):
     return [extract_universal_offer_from_clause(t, store=store, source_url="https://www.amazon.in/dp/X", scraped_at=NOW) for t in texts]
 
 
-def pay(*texts, price=PRICE, store="amazon_in", cards=(), read=None, **kw):
+def pay(*texts, price=PRICE, store="amazon_in", cards=(), read=None, every_card=False, **kw):
+    """Only the saved cards, so a test sees the store's offers alone. `every_card` adds all the cards we know."""
+    if not every_card:
+        known = [p for p in map(find_program_for_card, cards) if p]
+        kw["catalog_cards"] = [{"card_name": p.card_name, "bank_name": p.bank_name, "card_network": p.card_network} for p in known] or [{"card_name": "Unknown", "bank_name": ""}]
     return evaluate_store_offers(store=store, sticker_price=price, merchant_offers=read if read is not None else offers(*texts, store=store),
                                  owned_card_names=list(cards), now=NOW, **kw).ways_to_pay
 
@@ -192,6 +197,40 @@ def test_only_the_rung_of_a_price_ladder_that_fits_is_shown():
 def test_an_offer_a_saved_card_gets_is_not_repeated_as_a_card_to_get():
     w = pay("Flat ₹1,000 Instant Discount on HDFC Bank Credit Card", cards=["HDFC Infinia"], store="croma")
     assert [x.label for x in w.ways if x.kind == "card"] == ["HDFC Infinia"]
+
+
+def test_every_card_is_shown_even_when_none_is_saved():
+    w = pay(store="flipkart", price=124990, every_card=True)
+    assert w.best.final == 124990 and w.best.kind == "plain"  # nothing is promised without the card
+    shown = {x.label: x for x in w.ways if x.kind == "card"}
+    assert set(shown) == {p.card_name for p in REWARD_PROGRAMS} and not any(x.usable for x in shown.values())
+    assert shown["Axis Flipkart"].back_later == shown["Flipkart SBI"].back_later == 4000  # 5% is 6,249; the quarter allows 4,000
+    assert shown["Kotak 811 #DreamDifferent"].back_later == 100                             # most for one payment
+    pop = shown["YES POP-CLUB Credit Card"]
+    assert (pop.points, pop.final, pop.saving) == ("12,490 POPcoins", 124990, 0) and pop.points_value > 0
+    assert (w.better_with.final, w.better_with.usable) == (min(x.final for x in shown.values()), False)
+
+
+def test_a_limit_counts_once_when_a_store_offer_comes_first():
+    text = "Flat ₹3,000 Instant Discount on SBI Credit Card. Minimum purchase ₹30,000"
+    w = pay(text, price=124990, cards=["SBI Cashback"], store="croma")
+    assert (w.best.pay_now, w.best.back_later, w.best.final) == (121990, 2000, 119990)
+    small = pay(text, price=33000, cards=["SBI Cashback"], store="croma")
+    assert (small.best.pay_now, small.best.back_later) == (30000, 1500)  # 5% of what is charged, not of the price
+
+
+def test_a_store_offer_for_a_bank_reaches_that_banks_cards_and_no_others():
+    w = pay("Flat ₹1,500 Instant Discount on HSBC Credit Card. Minimum purchase ₹5,000", price=20000, store="croma", every_card=True)
+    off = {x.label for x in w.ways if x.kind == "card" and x.pay_now == 18500}
+    assert off == {"HSBC Live+", "HSBC Taj", "HSBC credit cards"}
+
+
+def test_bonus_points_stop_at_the_monthly_limit():
+    def units(card, store):
+        return calculate_intrinsic_reward(find_program_for_card(card), Decimal(124990), store).units_earned
+    assert units("Amex SmartEarn", "amazon_in") == 2499 + 250
+    assert units("HDFC MoneyBack+", "flipkart") == 1248 + 2500
+    assert units("HDFC MoneyBack+", "croma") == 1248
 
 
 def test_a_upi_teaser_is_mentioned_not_denied():

@@ -51,7 +51,7 @@ function Tag({ children, strong }: { children: React.ReactNode; strong?: boolean
 
 function OfferTile({ way, top, best, storeUrl, onOpen }: { way: WayToPay; top: boolean; best: boolean; storeUrl: string; onOpen: () => void }) {
   const gift = way.kind === "gift_card";
-  const points = !way.saving && way.points_note;
+  const points = !way.saving && way.points;
   const code = way.kind === "coupon" ? /\bcode[:\s"']+([A-Z0-9]{4,20})\b/i.exec(way.offer_text)?.[1]?.toUpperCase() : undefined;
   const [copied, setCopied] = useState(false);
   return (
@@ -60,7 +60,7 @@ function OfferTile({ way, top, best, storeUrl, onOpen }: { way: WayToPay; top: b
         <BrandMark name={gift ? way.site : way.label} />
         <span className="min-w-0 flex-1">
           <span className={`money block text-[17px] font-semibold leading-tight tracking-[-0.01em] ${points ? "text-text" : "text-save"}`}>
-            {points ? "Reward points" : `${formatINR(way.saving)} ${way.back_later >= way.saving && way.back_later > 0 ? "back" : "off"}`}
+            {points ? way.points : `${formatINR(way.saving)} ${way.back_later >= way.saving && way.back_later > 0 ? "back" : "off"}`}
           </span>
           <span className="mt-1 line-clamp-2 block text-[13px] leading-snug text-muted">
             {gift ? `${way.percent_off}% off on ${way.site}` : shortLabel(way.label)}
@@ -72,6 +72,7 @@ function OfferTile({ way, top, best, storeUrl, onOpen }: { way: WayToPay; top: b
         {way.in_store ? <span className="font-semibold text-warn">In store only</span>
           : top ? <Tag strong>{way.usable ? "Lowest price here" : "Lowest price, with this card"}</Tag>
           : best ? <Tag strong>Best for you</Tag>
+          : points ? <Tag>{way.points_value > 0 ? `Worth about ${formatINR(way.points_value)}` : "Reward points"}</Tag>
           : way.back_later > 0 && way.back_later < way.saving ? <Tag>{formatINR(way.back_later)} of it comes later</Tag>
           : way.back_later > 0 ? <Tag>{way.back_when ? `Paid ${way.back_when.replace(/^[A-Z]/, (c) => c.toLowerCase())}` : "Paid later"}</Tag>
           : way.usable && way.kind === "card" ? <Tag>Your card</Tag>
@@ -171,8 +172,8 @@ export function WaysToPay({ summary }: { summary: StoreOfferSummary }) {
   const { openWallet, selectedIds } = useCardWallet();
   const w = summary.ways_to_pay;
   const isBest = (x: WayToPay) => w.best.saving > 0 && x.kind === w.best.kind && x.label === w.best.label;
-  const offers = w.ways.filter((x) => x.saving > 0 || (x.usable && x.points_note))
-    .sort((a, b) => Number(a.in_store) - Number(b.in_store) || a.final - b.final || Number(b.usable) - Number(a.usable));
+  const offers = w.ways.filter((x) => x.saving > 0 || x.points)
+    .sort((a, b) => Number(a.in_store) - Number(b.in_store) || a.final - b.final || Number(b.usable) - Number(a.usable) || b.points_value - a.points_value);
   const top = offers.find((x) => !x.in_store && x.saving > 0);
   // The section with the lowest total comes first
   const sections = SECTIONS.map((s) => ({ ...s, ways: offers.filter(s.has) })).filter((s) => s.ways.length)
@@ -215,7 +216,7 @@ export function WaysToPay({ summary }: { summary: StoreOfferSummary }) {
         </details>
       )}
       <Sheet open={shown} onClose={() => setShown(false)}
-        title={open?.saving ? `${formatINR(open.saving)} ${open.back_later >= open.saving ? "back" : "off"}` : "Reward points"}
+        title={open?.saving ? `${formatINR(open.saving)} ${open.back_later >= open.saving ? "back" : "off"}` : open?.points || ""}
         description={open ? (open.kind === "gift_card" ? `${open.percent_off}% off on ${open.site}` : shortLabel(open.label)) : ""}>
         {open && <OfferDetails way={open} price={w.price} store={summary.store_display} storeUrl={summary.url} />}
       </Sheet>

@@ -3,10 +3,9 @@ export interface CreditCard {
   bank_name: string;
   card_name: string;
   card_network: string;
-  base_reward_pct: number;
-  amazon_reward_pct: number;
-  flipkart_reward_pct: number;
-  annual_fee: number;
+  card_type: "credit_card" | "debit_card";
+  /** Any card of this bank, for shoppers whose exact card is not listed */
+  any_card: boolean;
 }
 
 export interface BankOfferRule {
@@ -182,6 +181,9 @@ export interface StoreRankingChoice {
   grey_import_reason?: string | null;
   title_spec_conflict?: boolean;
   price_unconfirmed?: boolean;
+  unit_price_label?: string | null;
+  /** "google": found in Google's results, with its price there if any; OneStop did not read the page */
+  price_source?: string | null;
   price_delta_vs_exact?: number | null;
   is_comparable?: boolean;
   unusually_low_price?: boolean;
@@ -376,6 +378,38 @@ export type RedemptionPreference =
   | "travel"
   | "miles";
 
+export interface VendorVoice {
+  kind: "complaint" | "praise";
+  topic: string;
+  /** The buyer's own words, checked against the source */
+  quote: string;
+  site: string;
+  url: string;
+  when: string;
+}
+
+/** Background check of a shop, or of a seller on a marketplace */
+export interface VendorReport {
+  name: string;
+  domain: string;
+  kind: "store" | "seller";
+  verdict: "strong" | "fair" | "mixed" | "careful" | "unknown";
+  score?: number | null;
+  headline: string;
+  good: string[];
+  bad: string[];
+  ratings: Array<{ site: string; stars: number; count: number; typical: number; url: string }>;
+  voices: VendorVoice[];
+  parts: Record<string, number>;
+  checked_at: string;
+}
+
+export interface ProductOpinions {
+  rating?: number | null;
+  rating_count: number;
+  voices: VendorVoice[];
+}
+
 export type OfferStatus =
   | "OFFERS_READ"
   | "OFFERS_PARTIAL"
@@ -396,6 +430,9 @@ export interface WayToPay {
   back_form?: string | null;
   back_when?: string | null;
   points_note?: string | null;
+  /** "12,490 POPcoins"; shown with their value, never taken off the price */
+  points: string;
+  points_value: number;
   steps: string[];
   conditions: string[];
   offer_text: string;

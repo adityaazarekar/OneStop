@@ -25,7 +25,7 @@ from selectolax.lexbor import LexborHTMLParser as HTMLParser
 from app.fetch.guards import server_fetch_refusal
 from app.fetch.robots import RobotsDisallowedError, ensure_allowed
 from app.services.rate_guard import note_refusal
-from app.schemas.extraction import ClientPayload, StoreCheckStatus, StoreTerminalStatus
+from app.schemas.extraction import ClientPayload, ProductCard, StoreCheckStatus, StoreTerminalStatus
 from app.services.product_identity import extract_model_codes, induce_product_identity_sync
 from app.services.product_matcher import (
     _guess_category,
@@ -159,6 +159,11 @@ def _code_as_written(code: str, title: str) -> str:
     return m.group(0) if m else code.upper()
 
 
+_QUANTITY_RE = re.compile(r"\b(?![345]G\b)\d+(?:\.\d+)?\s*(?:kg|g|gm|gms|ml|l|ltr|litres?)\b", re.I)
+_DELIVERY_APPS = ("zepto", "blinkit", "instamart", "bigbasket")
+_ELECTRONICS = ("smartphone", "laptop", "audio", "tv", "tablet", "wearable", "appliances", "electronics")
+
+
 def query_variants(qb: QueryBundle) -> list[QueryBundle]:
     """The searches worth sending to a store: the model number when there is one, the model, and the exact variant
     (a store with twenty versions of a phone may not list ours on the first page)."""
@@ -167,7 +172,7 @@ def query_variants(qb: QueryBundle) -> list[QueryBundle]:
     return [replace(qb, core_model=t, model_and_spec=t if t != qb.core_model else qb.model_and_spec) for t in reversed(list(unique.values()))]
 
 
-def build_query_bundle(payload: ClientPayload) -> QueryBundle:
+def build_query_bundle(payload: ClientPayload, card: ProductCard | None = None) -> QueryBundle:
     """Build 3-4 concise, high-recall queries from product identity + variant specs + SKU/GTIN."""
     title = (payload.title or "").strip()
     specs = dict(payload.variant_specs or {})
@@ -183,7 +188,9 @@ def build_query_bundle(payload: ClientPayload) -> QueryBundle:
         url=payload.url,
         listed_price=payload.listed_price,
     )
-    core = (identity.core_model_query or "").strip()
+    core = (card.search_name if card and card.search_name else identity.core_model_query or "").strip()
+    if card and card.model_name and not card.search_name and card.model_name.lower() not in core.lower():
+        core = card.model_name  # the brand is put in front below
     if not core or len(core) < 3:
         head = re.split(r"\s*[|(\[]\s*", title)[0].strip()
         core = _MARKETING_TAIL_NOISE_RE.sub("", head).strip()[:70]
@@ -211,6 +218,9 @@ def build_query_bundle(payload: ClientPayload) -> QueryBundle:
         spec_tokens.append(f"{screen:g} inch")
     elif size:
         spec_tokens.append(str(size))
+    elif quantity := _QUANTITY_RE.search(title):
+        spec_tokens.append(quantity.group(0))
+    spec_tokens = [t for t in spec_tokens if t.lower() not in core.lower()]
 
     model_and_spec = " ".join([core, *spec_tokens]).strip()
     full_variant = " ".join([model_and_spec, color]).strip() if color else model_and_spec
@@ -233,7 +243,14 @@ def build_query_bundle(payload: ClientPayload) -> QueryBundle:
             ids.append(q_sku)
 
     is_acc = identity.product_type.startswith("accessory_or_part:") or bool(_ACCESSORY_TITLE_RE.search(title))
-    cat = _guess_category(f"{core} {title}")
+    guess = _guess_category(f"{core} {title}")
+    if card and card.category:
+        # The card knows the kind of store; the title words may know the shelf
+        cat = guess if card.category == "electronics" else card.category
+    elif payload.retailer in _DELIVERY_APPS and guess == "electronics":  # "electronics" is the guess when no word helps
+        cat = "grocery"
+    else:
+        cat = guess
     return QueryBundle(
         brand=brand,
         core_model=core,
@@ -804,7 +821,7 @@ class RelianceDigitalAdapter(StoreAdapter):
     store_id = "reliance_digital"
     store_name = "Reliance Digital"
     domain = "reliancedigital.in"
-    categories = ("all", "electronics", "home")
+    categories = _ELECTRONICS
     several_queries = True
 
     async def search(self, query: str | QueryBundle, pincode: str | None = None) -> AdapterOutcome:
@@ -863,7 +880,7 @@ class VijaySalesAdapter(StoreAdapter):
     store_id = "vijaysales"
     store_name = "Vijay Sales"
     domain = "vijaysales.com"
-    categories = ("all", "electronics", "home")
+    categories = _ELECTRONICS
     several_queries = True
     _api_key: str = "bb8ef7667d38c04e8a81c80f4a43a998"
     _site_key: str = "ss-unbxd-aapac-prod-vijaysales-magento33881704883825"
@@ -914,7 +931,7 @@ class PoorvikaAdapter(StoreAdapter):
     store_id = "poorvika"
     store_name = "Poorvika"
     domain = "poorvika.com"
-    categories = ("all", "electronics")
+    categories = _ELECTRONICS
     several_queries = True
 
     async def search(self, query: str | QueryBundle, pincode: str | None = None) -> AdapterOutcome:
@@ -931,6 +948,7 @@ class TataCliqAdapter(StoreAdapter):
     store_id = "tatacliq"
     store_name = "Tata CLiQ"
     domain = "tatacliq.com"
+    categories = (*_ELECTRONICS, "fashion", "beauty", "home", "other")
 
     async def search(self, query: str | QueryBundle, pincode: str | None = None) -> AdapterOutcome:
         qb = self._coerce_bundle(query)
@@ -996,6 +1014,7 @@ class SnapdealAdapter(StoreAdapter):
     store_id = "snapdeal"
     store_name = "Snapdeal"
     domain = "snapdeal.com"
+    categories = (*_ELECTRONICS, "fashion", "beauty", "home", "other")
 
     async def search(self, query: str | QueryBundle, pincode: str | None = None) -> AdapterOutcome:
         qb = self._coerce_bundle(query)
@@ -1011,7 +1030,7 @@ class CromaAdapter(StoreAdapter):
     store_id = "croma"
     store_name = "Croma"
     domain = "croma.com"
-    categories = ("all", "electronics", "home")
+    categories = _ELECTRONICS
     several_queries = True
 
     async def search(self, query: str | QueryBundle, pincode: str | None = None) -> AdapterOutcome:
@@ -1030,32 +1049,6 @@ class CromaAdapter(StoreAdapter):
             except ValueError:
                 err = "json_decode_error"
         return self._outcome_from_http(status_code=code, err=err, hits=hits, search_url=shown, t0=t0, is_accessory=qb.is_accessory)
-
-
-class TataNeuAdapter(StoreAdapter):
-    store_id = "tataneu"
-    store_name = "Tata Neu"
-    domain = "tataneu.com"
-    categories = ("all", "electronics")
-
-    async def search(self, query: str | QueryBundle, pincode: str | None = None) -> AdapterOutcome:
-        qb = self._coerce_bundle(query)
-        t0 = time.perf_counter()
-        url = f"https://www.tataneu.com/search?q={quote_plus(qb.core_model)}"
-        code, body, err = await _http_get(url, timeout_s=7.0)
-        ms = round((time.perf_counter() - t0) * 1000)
-        if err or code != 200 or (len(body) < 25000 and "__NEXT_DATA__" not in body):
-            return AdapterOutcome(
-                self.store_id,
-                self.store_name,
-                self.domain,
-                "BLOCKED",
-                "Couldn't check Tata Neu (requires client login / anti-bot challenge)",
-                search_url=url,
-                retryable=True,
-                ms=ms,
-            )
-        return AdapterOutcome(self.store_id, self.store_name, self.domain, "NOT_LISTED", "No SSR listing found on Tata Neu", search_url=url, ms=ms)
 
 
 class OfficialBrandStoreAdapter(StoreAdapter):
@@ -1134,23 +1127,6 @@ class OfficialBrandStoreAdapter(StoreAdapter):
         )
 
 
-@dataclass(frozen=True)
-class TrackedRegionalStore:
-    store_id: str
-    store_name: str
-    domain: str
-    categories: tuple[str, ...] = ("all", "electronics")
-
-
-REGIONAL_AND_CATEGORY_STORES: tuple[TrackedRegionalStore, ...] = (
-    TrackedRegionalStore("digihaat", "Digihaat", "digihaat.in", ("all", "electronics")),
-    TrackedRegionalStore("pai_international", "Pai International", "paiinternational.in", ("all", "electronics", "home")),
-    TrackedRegionalStore("sangeetha", "Sangeetha Mobiles", "sangeetha.com", ("all", "electronics")),
-    TrackedRegionalStore("ajio", "Ajio", "ajio.com", ("fashion",)),
-    TrackedRegionalStore("nykaa", "Nykaa", "nykaa.com", ("beauty",)),
-)
-
-
 def active_direct_adapters(qb: QueryBundle, exclude_domain: str = "") -> list[StoreAdapter]:
     """Build the active store adapter roster for this product category (excluding the current tab's domain)."""
     from app.discovery.quick_stores import MyntraAdapter  # it builds on this module
@@ -1165,8 +1141,7 @@ def active_direct_adapters(qb: QueryBundle, exclude_domain: str = "") -> list[St
         PoorvikaAdapter(),
         TataCliqAdapter(),
         CromaAdapter(),
-        TataNeuAdapter(),
-        ShopifyStoreAdapter("swiftronics", "Swiftronics", "swiftronicsinc.com", ("all", "electronics"), is_inr_confirmed=False),
+        ShopifyStoreAdapter("swiftronics", "Swiftronics", "swiftronicsinc.com", _ELECTRONICS, is_inr_confirmed=False),
         SnapdealAdapter(),
         MyntraAdapter(),
     ]
@@ -1180,7 +1155,7 @@ def active_direct_adapters(qb: QueryBundle, exclude_domain: str = "") -> list[St
     for adapter in roster:
         if ex and (adapter.domain == ex or ex.endswith("." + adapter.domain)):
             continue
-        if "all" in adapter.categories or cat in adapter.categories or cat == "general":
+        if "all" in adapter.categories or cat in adapter.categories:
             filtered.append(adapter)
     return filtered
 

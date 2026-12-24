@@ -173,10 +173,11 @@ def rank_stores_fairly(
 
     # 2. Add verified transactional competitors (skip blocked domains & active store)
     for q in competitors or []:
-        if is_blocked_non_retailer_domain(q.url) or is_blocked_non_retailer_domain(q.retailer):
+        merchant = getattr(q, "merchant", None)  # its link is Google's panel, shared by every such merchant
+        if (not merchant and is_blocked_non_retailer_domain(q.url)) or is_blocked_non_retailer_domain(q.retailer):
             continue
         ret_norm = (q.retailer or "").lower().strip()
-        dom = extract_domain(q.url) if q.url else ""
+        dom = "" if merchant else extract_domain(q.url) if q.url else ""
         if ret_norm in seen_retailers or (dom and dom in seen_domains):
             continue
 
@@ -274,7 +275,7 @@ def rank_stores_fairly(
         stores.append(
             StoreRankingChoice(
                 retailer=ret_norm,
-                store_name=RETAILER_DISPLAY_NAMES.get(ret_norm, ret_norm.replace("_", " ").title()),
+                store_name=merchant or RETAILER_DISPLAY_NAMES.get(ret_norm, ret_norm.replace("_", " ").title()),
                 title=q.title or "",
                 url=q.url,
                 listed_price=round(q_price, 2),
@@ -304,6 +305,8 @@ def rank_stores_fairly(
                 grey_import_reason=getattr(q, "grey_import_reason", None),
                 title_spec_conflict=bool(getattr(q, "title_spec_conflict", False)),
                 price_unconfirmed=q_unconfirmed,
+                price_source=getattr(q, "price_source", None),
+                unit_price_label=getattr(q, "unit_price_label", None),
             )
         )
 

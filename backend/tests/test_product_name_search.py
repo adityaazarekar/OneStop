@@ -94,6 +94,9 @@ async def test_searches_again_by_name_and_shows_it_without_winning(monkeypatch):
         async def product_card(self, _):
             return ProductCard(brand="Zebronics", model_name="Max Ninja 61")
 
+        async def judge_listings(self, *_):
+            return None
+
     async def parser():
         return Parser()
 

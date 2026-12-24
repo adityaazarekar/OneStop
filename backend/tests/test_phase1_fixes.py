@@ -29,7 +29,8 @@ def test_health_exposes_llm_status():
 
 
 @pytest.mark.asyncio
-async def test_llm_parser_4s_timeout_and_fallback_when_no_key():
+async def test_llm_parser_4s_timeout_and_fallback_when_no_key(monkeypatch):
+    monkeypatch.setattr(settings, "gemini_api_key", "")
     orig_key = settings.openrouter_api_key
     try:
         settings.openrouter_api_key = ""

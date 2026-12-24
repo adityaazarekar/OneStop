@@ -146,6 +146,8 @@ _ISSUER_PATTERNS: tuple[tuple[str, str], ...] = (
     (r"\bbandhan(?:\s+bank)?\b", "Bandhan"),
 )
 
+ISSUERS: tuple[str, ...] = tuple(dict.fromkeys(name for _, name in _ISSUER_PATTERNS))
+
 _VARIANT_PATTERNS: tuple[tuple[str, str, str], ...] = (
     (r"amazon\s+pay\s+icici(?:\s+bank)?(?:\s+credit\s+card)?", "Amazon Pay ICICI", "ICICI"),
     (r"flipkart\s+axis(?:\s+bank)?(?:\s+credit\s+card)?", "Flipkart Axis", "Axis"),

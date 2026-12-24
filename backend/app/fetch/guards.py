@@ -41,7 +41,7 @@ def registrable_host(url: str) -> str:
 
 # Blinkit blocked this connection for reading its pages (2026-12-23); the others answer servers with a bot check.
 # The server never contacts them. The extension reads the page the shopper has open, which is an ordinary visit.
-SHOPPER_ONLY_SITES = ("blinkit.com", "grofers.com", "zepto.com", "zeptonow.com", "swiggy.com", "bigbasket.com")
+SHOPPER_ONLY_SITES = ("blinkit.com", "grofers.com", "zepto.com", "zeptonow.com", "swiggy.com", "instamart.in", "bigbasket.com")
 
 
 class ServerFetchRefused(ValueError):
@@ -50,6 +50,11 @@ class ServerFetchRefused(ValueError):
 
 def _resolve_ips(host: str) -> list[str]:
     return [info[4][0] for info in socket.getaddrinfo(host, None)]
+
+
+def is_shopper_only(url: str) -> bool:
+    host = (urlparse(url or "").hostname or "").lower()
+    return any(host == site or host.endswith("." + site) for site in SHOPPER_ONLY_SITES)
 
 
 def server_fetch_refusal(url: str) -> str | None:
@@ -67,7 +72,7 @@ def check_server_fetch(url: str) -> None:
     host = (parsed.hostname or "").lower().rstrip(".")
     if parsed.scheme not in ("http", "https") or not host:
         raise ServerFetchRefused("only public http(s) URLs can be fetched")
-    if any(host == site or host.endswith("." + site) for site in SHOPPER_ONLY_SITES):
+    if is_shopper_only(url):
         raise ServerFetchRefused("This store only allows shoppers. Open the product there and OneStop reads it from the page you see.")
     if host == "localhost" or host.endswith((".localhost", ".local", ".internal")):
         raise ServerFetchRefused("private host")

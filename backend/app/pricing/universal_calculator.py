@@ -41,7 +41,7 @@ from app.pricing.rewards_registry import (
     find_program_for_card,
 )
 from app.pricing.fmt import fmt_inr as _fmt_inr, format_freshness_label
-from app.pricing.ways_to_pay import GiftCardRate, WaysToPay, build_ways_to_pay
+from app.pricing.ways_to_pay import CardReward, GiftCardRate, WaysToPay, build_ways_to_pay
 
 ZERO = Decimal("0")
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -748,20 +748,21 @@ def _compute_card_route(
 
 def _own_reward(
     card: dict[str, Any], price: Decimal, store: str, pref: RedemptionPreference, is_prime_member: bool | None, inr_per_mile: Decimal | None,
-) -> tuple[Decimal, str, str]:
-    """What a saved card returns by itself: (money, its form, points note). Points stay a note."""
+) -> CardReward:
+    """What a card returns by itself. Points stay a note."""
     program = find_program_for_card(str(card.get("card_name", "")), str(card.get("bank_name", "")))
     if program is None:
-        return ZERO, "", ""
+        return CardReward()
     # Unknown Prime status gets the lower rate: a promise the shopper may not qualify for is worse than a modest one.
     r = calculate_intrinsic_reward(program, price, store, redemption_pref=pref, is_prime_member=bool(is_prime_member), inr_per_mile_override=inr_per_mile)
     money = r.guaranteed_cash_inr + r.wallet_cashback_inr
     if money > ZERO:
-        note = f"{_fmt_inr(r.alternate_amount_inr)} with Prime" if r.alternate_amount_inr and not is_prime_member else ""
-        return money, r.unit_name if r.wallet_cashback_inr else "cashback on your card bill", note
+        notes = [f"{_fmt_inr(r.alternate_amount_inr)} with Prime" if r.alternate_amount_inr and not is_prime_member else "", r.cap_note or ""]
+        return CardReward(money, r.unit_name if r.wallet_cashback_inr else "cashback on the card bill", ". ".join(n for n in notes if n))
     if r.units_earned:
-        return ZERO, "", f"Also earns {r.units_earned:,} {r.unit_name}, worth about {_fmt_inr(r.selected_estimated_inr)}. Not counted in the price."
-    return ZERO, "", ""
+        points, worth = f"{r.units_earned:,} {r.unit_name}", int(r.selected_estimated_inr)
+        return CardReward(note=f"Earns {points}, worth about {_fmt_inr(r.selected_estimated_inr)}. Not counted in the price.", points=points, points_value=worth)
+    return CardReward()
 
 
 def _default_catalog_cards() -> list[dict[str, Any]]:
@@ -983,7 +984,8 @@ def evaluate_store_offers(
         price=price_dec,
         offers=[*m_offers, *u_offers],
         owned_cards=owned_cards,
-        own_card_rewards={str(c["card_name"]): _own_reward(c, price_dec, store, redemption_pref, is_prime_member, mile_dec) for c in owned_cards},
+        other_cards=[c for c in cards if c not in owned_cards and find_program_for_card(str(c.get("card_name", "")), str(c.get("bank_name", "")))],
+        own_reward=lambda card, amount: _own_reward(card, amount, store, redemption_pref, is_prime_member, mile_dec),
         card_pages={p.card_name: p.source_url for p in REWARD_PROGRAMS},
         gift_cards=[g for g in gift_cards or [] if retailer_display_name(g.store) == display],
         is_prime_member=bool(is_prime_member),

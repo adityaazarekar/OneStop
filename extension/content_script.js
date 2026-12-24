@@ -335,6 +335,8 @@
       small { display: block; margin-top: 1px; font-size: 13px; color: var(--muted); }
       small.os-bad { color: var(--danger); }
       small.os-warn { color: var(--warn); }
+      .os-vendor > summary { min-height: 30px; padding: 4px 0; cursor: pointer; }
+      .os-vendor ul { margin: 0 0 6px; padding-left: 18px; }
       .os-mark { margin-left: 4px; padding: 2px 8px; border-radius: 999px; background: var(--mark); color: var(--mark-fg); font-size: 11px; font-weight: 600; white-space: nowrap; }
       .os-go { flex-shrink: 0; min-height: 40px; display: inline-flex; align-items: center; padding: 0 14px; border-radius: 999px; background: var(--surface-2); color: var(--text); font-size: 15px; font-weight: 600; font-variant-numeric: tabular-nums; text-decoration: none; white-space: nowrap; }
       .os-go.os-pick { background: var(--accent); color: var(--accent-fg); }
@@ -348,7 +350,8 @@
       .os-offers { padding: 4px 12px 12px; background: var(--bg); }
       .os-offers h4 { padding: 12px 4px 6px; font-size: 13px; font-weight: 600; }
       .os-way { border-radius: 16px; background: var(--surface); box-shadow: 0 0 0 1px var(--border); }
-      .os-way + .os-way { margin-top: 8px; }
+      .os-way + .os-way, .os-all { margin-top: 8px; }
+      .os-all > summary { min-height: 36px; padding: 8px 12px; color: var(--muted); font-size: 13px; font-weight: 600; cursor: pointer; }
       .os-way > summary { display: flex; align-items: center; min-height: 58px; padding: 10px 12px; }
       .os-way > summary > span { flex: 1; min-width: 0; }
       .os-way.os-best { background: var(--mark); box-shadow: 0 0 0 2px var(--save); }
@@ -417,12 +420,12 @@
     ["Net banking", (w) => w.kind === "net_banking"],
     ["Coupon", (w) => w.kind === "coupon"],
   ];
-  const saves = (w) => `${fmt(w.saving)} ${w.back_later > 0 && w.back_later >= w.saving ? "back" : "off"}`;
+  const saves = (w) => w.saving <= 0 && w.points ? w.points : `${fmt(w.saving)} ${w.back_later > 0 && w.back_later >= w.saving ? "back" : "off"}`;
   const payName = (w) => (w.kind === "gift_card" ? `${w.percent_off}% gift card, ${w.site}` : w.label.replace(/\s*\(exact list[^)]*\)/i, ""));
 
   function wayHtml(w, top, storeUrl, storeName) {
     const gift = w.kind === "gift_card";
-    const tag = w.in_store ? "In store only" : w === top ? "Lowest price" : w.back_later >= w.saving ? "Paid later" : w.back_later > 0 ? `${fmt(w.back_later)} later` : "";
+    const tag = w.in_store ? "In store only" : w === top ? "Lowest price" : w.saving <= 0 ? `Worth about ${fmt(w.points_value)}` : w.back_later >= w.saving ? "Paid later" : w.back_later > 0 ? `${fmt(w.back_later)} later` : "";
     return `
       <details class="os-way${w === top ? " os-best" : ""}">
         <summary><span><b>${saves(w)}</b><small>${esc(payName(w))}</small></span><span class="os-tag">${tag}</span></summary>
@@ -438,19 +441,21 @@
 
   function offersHtml(offers, open) {
     const w = offers?.ways_to_pay;
-    const ways = (w?.ways || []).filter((x) => x.saving > 0).sort((a, b) => Number(a.in_store) - Number(b.in_store) || a.final - b.final || Number(b.usable) - Number(a.usable));
-    const top = ways.find((x) => !x.in_store);
+    const ways = (w?.ways || []).filter((x) => x.saving > 0 || x.points)
+      .sort((a, b) => Number(a.in_store) - Number(b.in_store) || a.final - b.final || Number(b.usable) - Number(a.usable) || b.points_value - a.points_value);
+    const top = ways.find((x) => !x.in_store && x.saving > 0);
     if (!ways.length && !w?.emi.length) return "";
     const most = Math.max(0, ...ways.filter((x) => !x.in_store).map((x) => x.saving));
     const groups = SECTIONS.map(([title, has]) => [title, ways.filter(has)]).filter(([, list]) => list.length)
       .sort((a, b) => ways.indexOf(a[1][0]) - ways.indexOf(b[1][0]));
     const emi = w.emi.slice(0, 3).map((e) => `
       <div class="os-way"><div class="os-top"><span class="os-name"><b class="os-plain">${e.monthly ? `${fmt(e.monthly)} a month` : `${fmt(e.discount)} off`}</b><small>${esc(e.label)}${e.months ? `, ${e.months} months` : ""}</small></span></div></div>`).join("");
+    const rows = (list) => list.map((x) => wayHtml(x, top, offers.url, offers.store_display)).join("");
     return `
       <details class="os-save" ${open ? "open" : ""}>
         <summary>${most > 0 ? `Save up to ${fmt(most)} with offers` : "EMI plans"}</summary>
         <div class="os-offers">
-          ${groups.map(([title, list]) => `<h4>${title}</h4>${list.slice(0, 3).map((x) => wayHtml(x, top, offers.url, offers.store_display)).join("")}`).join("")}
+          ${groups.map(([title, list]) => `<h4>${title}</h4>${rows(list.slice(0, 3))}${list.length > 3 ? `<details class="os-all"><summary>${list.length - 3} more</summary>${rows(list.slice(3))}</details>` : ""}`).join("")}
           ${emi ? `<h4>EMI</h4>${emi}` : ""}
         </div>
       </details>`;
@@ -465,15 +470,36 @@
       .replace(/^Different model:.*/i, "Different model")
       .replace(/^Imported version.*/i, "Imported version")
       .replace(/^The store does not say if it is new$/i, "Check if new")
-      .replace(/^Price seen in search results only$/i, "Price not confirmed");
+      .replace(/^Price seen in search results only$/i, "Price from Google");
+
+  // Same rule as the web app's VendorCheck.vendorRisk
+  const vendorOf = (kind, name) => currentAnalysis?.vendors?.[`${kind}:${name}`];
+  function vendorRisk(s) {
+    const shop = vendorOf("store", s.store_name)?.verdict;
+    return shop === "careful" ? 3 : shop === "unknown" ? 2 : vendorOf("seller", s.seller_name)?.verdict === "careful" ? 1 : 0;
+  }
+  function vendorHtml(r, label) {
+    if (!r) return "";
+    const tone = r.verdict === "careful" ? "os-bad" : r.verdict === "mixed" ? "os-warn" : "";
+    const says = r.voices.filter((v) => v.kind === "complaint").concat(r.voices.filter((v) => v.kind === "praise")).slice(0, 4);
+    return `
+      <details class="os-vendor">
+        <summary><small class="${tone}">${esc(label)}: ${esc(r.headline)}${r.score == null ? "" : `, ${r.score} of 100`}</small></summary>
+        <div class="os-more">
+          <ul>${[...r.bad, ...r.good].map((t) => `<li>${esc(t)}</li>`).join("")}</ul>
+          ${says.map((v) => `<p>“${esc(v.quote)}” ${terms(v.url, esc(v.site))}</p>`).join("")}
+        </div>
+      </details>`;
+  }
 
   function storeHtml(s, offers, isPick, open) {
     const gone = s.in_stock === false;
     const exact = isExact(s);
-    const priced = s.listed_price > 0 && !s.price_unconfirmed;
+    const about = s.price_source === "google"; // a store we do not open: the price Google lists
+    const priced = s.listed_price > 0 && (about || !s.price_unconfirmed);
     const stock = gone ? s.stock_note || "Out of stock" : s.stock_confirmed === false ? "Check stock" : s.is_current_store ? "This page" : "In stock";
     const differs = (s.variant_diff_badges || []).filter((b) => !/^open the store/i.test(b)).slice(0, 2).map(shortDifference).join(", ") || "Check version";
-    const price = priced ? fmt(s.listed_price) : "See price";
+    const price = priced ? `${about ? "~" : ""}${fmt(s.listed_price)}` : "See price";
     const look = `os-go${isPick ? " os-pick" : gone || !exact ? " os-dim" : ""}`;
     return `
       <div class="os-store">
@@ -482,6 +508,8 @@
             <small class="${gone ? "os-bad" : exact && s.stock_confirmed !== false ? "" : "os-warn"}">${esc(exact ? stock : differs)}</small></span>
           ${s.is_current_store || !safeHref(s.url) ? `<span class="${look}">${price}</span>` : `<a class="${look}" href="${safeHref(s.url)}" target="_blank" rel="noopener noreferrer">${price}</a>`}
         </div>
+        ${vendorHtml(vendorOf("store", s.store_name), "Shop")}
+        ${vendorHtml(vendorOf("seller", s.seller_name), `Seller ${s.seller_name}`)}
         ${gone || !exact ? "" : offersHtml(offers, open)}
       </div>`;
   }
@@ -517,7 +545,7 @@
     const pagePrice = currentPayload?.listed_price || a.listed_price;
     const exact = stores
       .filter((s) => isExact(s) && s.in_stock !== false)
-      .sort((x, y) => Number(y.stock_confirmed !== false) - Number(x.stock_confirmed !== false) || finalOf(x) - finalOf(y));
+      .sort((x, y) => Number(y.stock_confirmed !== false) - Number(x.stock_confirmed !== false) || vendorRisk(x) - vendorRisk(y) || finalOf(x) - finalOf(y));
     const pick = exact[0];
     const compared = competitorQuotes !== null;
     const elsewhere = compared && pick && !pick.is_current_store;
@@ -525,7 +553,8 @@
     const shown = elsewhere || compared ? pick : here;
     const best = shown && shown.in_stock !== false ? offersOf(shown)?.ways_to_pay.best : null;
     const label = elsewhere ? `Best price on ${storeOf(pick)}` : compared && pick ? "Best price, right here" : hereName;
-    const tip = elsewhere && pick.stock_confirmed === false ? "Check stock before you pay" : lead > 0 ? `${fmt(lead)} less than here${best?.saving > 0 ? ", with offers" : ""}` : "";
+    const seller = shown && vendorRisk(shown) === 1 ? vendorOf("seller", shown.seller_name) : null;
+    const tip = seller ? `Check the seller first: ${seller.bad[0] || seller.headline}` : elsewhere && pick.stock_confirmed === false ? "Check stock before you pay" : lead > 0 ? `${fmt(lead)} less than here${best?.saving > 0 ? ", with offers" : ""}` : "";
     pillText.textContent = lead > 0 ? `Save ${fmt(lead)} at ${storeOf(pick)}` : compared && pick?.is_current_store ? "Best price here" : best?.saving > 0 ? `${saves(best)} here` : "Compare prices";
 
     const others = stores.filter((s) => !exact.includes(s)).sort((x, y) => Number(isExact(y)) - Number(isExact(x)) || (x.variant_diff_badges || []).length - (y.variant_diff_badges || []).length);

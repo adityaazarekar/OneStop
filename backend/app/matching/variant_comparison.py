@@ -9,6 +9,7 @@ from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field
 
+from app.matching.model_codes import relation, size_first_codes
 from app.matching.contracts import Verdict
 from app.matching.spec_builder import build_variant_spec, is_memory_text
 from app.schemas.extraction import ClientPayload, CompetitorQuote
@@ -129,6 +130,21 @@ def title_names_colour(title: str, colour: str) -> bool:
     between separators, because "Black" is also part of "Black Titanium"."""
     words = colour.split()
     return len(words) > 1 and re.search(r"\b" + r"\s+".join(map(re.escape, words)) + r"\b", title, re.I) is not None
+
+
+def same_colour(mine: str | None, theirs: str | None, my_title: str = "", their_title: str = "") -> bool:
+    """"Moody Grey" is "Moody Gray-Slate Sky-Black-Silver" said shorter: makers name the main colour first.
+    "Jet Black" is "Black" when the shopper's own title says Jet Black."""
+    def words(t: str) -> list[str]:
+        return re.findall(r"[a-z]+", (t or "").lower().replace("grey", "gray"))
+    def main(t: str) -> list[str]:
+        return words(re.split(r"[-/,&+]|\band\b", t or "")[0])
+    a, b = main(mine or ""), main(theirs or "")
+    if not a or not b:
+        return False
+    def named(colour: list[str], title: str) -> bool:
+        return f" {' '.join(colour)} " in f" {' '.join(words(title))} "
+    return a == b or (set(a) < set(b) and named(b, my_title)) or (len(a) > 1 and named(a, their_title))
 
 
 def _extract_marketing_colour(title: str, specs: dict[str, Any] | None = None) -> str | None:
@@ -304,6 +320,28 @@ def _same_factory_code(a: str | None, b: str | None) -> bool:
     return bool(codes[0] and codes[1]) and model_codes_match(*codes)
 
 
+BIG_SCREEN_INCHES = 24
+QUANTITY_SIZE_RE = re.compile(r"\s*\d+(?:\.\d+)?\s*(?:kg|g|gm|gms|grams?|ml|l|ltr|litres?)\b.*", re.I)
+_INCHES_RE = re.compile(r"\s*(\d+(?:\.\d+)?)\s*(?:inch(?:es)?|\"|”)\s*", re.I)
+
+
+def _screen(payload: ClientPayload) -> float | None:
+    specs = payload.variant_specs or {}
+    value = specs.get("screen_size_inches") or extract_variant_specs_from_title(payload.title or "").get("screen_size_inches")
+    if not value and (m := _INCHES_RE.fullmatch(str(specs.get("size") or ""))):
+        value = m.group(1)
+    if not value:  # "139 cm (55) ... 55NU870BPLA": the number starts with the size
+        sizes = {int(re.match(r"\d+", c).group()) for c in size_first_codes(payload.title or "")}
+        value = next((s for s in sizes if BIG_SCREEN_INCHES <= s <= 116), None)
+    return float(value) if value else None
+
+
+def _stated_codes(payload: ClientPayload) -> set[str]:
+    """Model numbers in the title, or else in the page's specification table."""
+    title = re.sub(r"[/_.()\[\]]", " ", payload.title or "")
+    return extract_model_codes(title) or extract_model_codes(re.sub(r"[/_.()]", " ", str((payload.variant_specs or {}).get("page_model") or "")))
+
+
 def compare_normalized_listings(source_payload: ClientPayload, cand_payload: ClientPayload) -> VariantComparisonResult:
     """Compare candidate against user's exact selection attribute by attribute with crisp human difference chips."""
     src = normalize_listing(source_payload)
@@ -311,18 +349,27 @@ def compare_normalized_listings(source_payload: ClientPayload, cand_payload: Cli
 
     chips: list[str] = []
     penalty = 0
+    by_code = relation(_stated_codes(source_payload), _stated_codes(cand_payload))
+
+    s_screen, c_screen = _screen(source_payload), _screen(cand_payload)
+    if s_screen and s_screen >= BIG_SCREEN_INCHES and by_code in ("same", "twin"):
+        src.ram, src.storage = (src.ram if cand.ram else None), (src.storage if cand.storage else None)  # part of the model
 
     # 1. Model / sub-model check (e.g. "OnePlus 13" vs "OnePlus 13s")
     s_mod_norm = re.sub(r"[^a-z0-9]+", " ", src.model.lower()).strip()
     c_mod_norm = re.sub(r"[^a-z0-9]+", " ", cand.model.lower()).strip()
-    if s_mod_norm and c_mod_norm and s_mod_norm != c_mod_norm:
+    # Model numbers settle it when both sides state one, in the title or in the specification table
+    if by_code == "different":
+        chips.append(f"Different model: {(cand_payload.variant_specs or {}).get('page_model') or cand.model}")
+        penalty += 40
+    elif by_code is None and s_mod_norm and c_mod_norm and s_mod_norm != c_mod_norm:
         # Ignore screen-size / core-count tokens so "MacBook Air M4 13.6 inch" vs "13-inch MacBook Air M4 10-core" aren't flagged as different models
         def _model_id_toks(s: str) -> set[str]:
-            stripped = re.sub(r"\b\d+(?:\.\d+)?\s*(?:inch(?:es)?|in|core|cm|ton|star|hz|w|watts?)\b", " ", s, flags=re.I)
-            return {t for t in stripped.split() if any(ch.isdigit() for ch in t) and t not in ("5g", "4g", "4k", "8k")}
+            stripped = re.sub(r"\b\d+(?:\.\d+)?\s*(?:inch(?:es)?|in|core|cms?|ton|star|hz|w|watts?|kg|g|ml|l)\b", " ", s, flags=re.I)
+            return {t for t in re.sub(r"[^a-z0-9]+", " ", stripped.lower()).split() if any(ch.isdigit() for ch in t) and t not in ("5g", "4g", "4k", "8k")}
 
-        s_toks = _model_id_toks(s_mod_norm)
-        c_toks = _model_id_toks(c_mod_norm)
+        s_toks = _model_id_toks(src.model)
+        c_toks = _model_id_toks(cand.model)
         if s_toks and c_toks and s_toks != c_toks and not _same_factory_code(source_payload.title, cand_payload.title):
             chips.append(f"Different model: {cand.model}")
             penalty += 40
@@ -356,20 +403,35 @@ def compare_normalized_listings(source_payload: ClientPayload, cand_payload: Cli
             unconfirmed_attrs.append("storage")
             penalty += 10
 
+    shelf = (source_payload.variant_specs or {}).get("shelf")
+    if shelf == "grocery":
+        src.colour = None  # "Tata Tea Gold" and "Black Tea" name no colour
+    if src.size and QUANTITY_SIZE_RE.fullmatch(src.size):
+        src.size = None  # compared as a quantity in the live gate
+    if src.colour and not cand.colour and s_screen and s_screen >= BIG_SCREEN_INCHES:
+        src.colour = None  # a television comes in one finish, so few stores name it
     if src.colour and not cand.colour and title_names_colour(cand_payload.title or "", src.colour):
         cand.colour = src.colour
     if src.colour:
         if cand.colour:
-            s_c = src.colour.lower()
-            c_c = cand.colour.lower()
-            if s_c != c_c and s_c not in c_c and c_c not in s_c:
+            s_c = re.split(r"[-/,&+]", src.colour.lower())[0].strip()  # the main colour of "Moody Gray-Slate Sky-Black"
+            c_c = re.split(r"[-/,&+]", cand.colour.lower())[0].strip()
+            if not (s_c in c_c or c_c in s_c or same_colour(src.colour, cand.colour, source_payload.title or "", cand_payload.title or "")):
                 chips.append(f"{cand.colour} instead of {src.colour}")
                 penalty += 8
         else:
             unconfirmed_attrs.append("colour")
             penalty += 6
 
-    if src.size:
+    if s_screen and (not src.size or _INCHES_RE.fullmatch(src.size)):
+        if c_screen and abs(c_screen - s_screen) > 1:
+            chips.append(f"{c_screen:g} inch instead of {s_screen:g} inch")
+            penalty += 40
+        elif not c_screen and s_screen >= BIG_SCREEN_INCHES:
+            unconfirmed_attrs.append("size")
+            penalty += 8
+    elif src.size and not (shelf in ("grocery", "beauty")
+                           and re.search(rf"\b{re.escape(src.size)}\b", cand_payload.title or "", re.I)):
         if cand.size and cand.size.lower() != src.size.lower():
             chips.append(f"Size {cand.size} instead of {src.size}")
             penalty += 15
@@ -435,6 +497,9 @@ def enrich_candidate_quote_comparison(
             continue
         # Once we know it is something else, extra detail and repeated condition notes are noise
         if differs and (b.endswith("(not stated on your page)") or re.fullmatch(r"\d+g", b_low) or (b.endswith("not new") and " instead of New" in " ".join(merged_chips))):
+            continue
+        if b.startswith("Model: "):  # a near twin: the two model numbers are the most useful thing to say
+            merged_chips.insert(0, b)
             continue
         # Skip verbose legacy duplicate badges already covered by crisp Task 3 chips
         if any(k in b_low for k in ("you picked", "ram", "storage", "colour", "color", "size", "condition")) and comp.diff_chips:

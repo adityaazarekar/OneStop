@@ -23,8 +23,8 @@ from urllib.parse import urlparse
 from app.matching.comparator import decide
 from app.matching.contracts import Attr, AttrDiff, AttrKind, Evidence, Source, VariantSpec, Verdict
 from app.matching.normalize import normalize_gtin
-from app.matching.spec_builder import build_variant_spec
-from app.matching.variant_comparison import title_names_colour
+from app.matching.spec_builder import _build_typed_attr, build_variant_spec
+from app.matching.variant_comparison import _INCHES_RE, BIG_SCREEN_INCHES, QUANTITY_SIZE_RE, _screen, same_colour, title_names_colour
 
 # Store-local identifiers: another store never shows Amazon's ASIN, so "not stated" is not doubt.
 _STORE_LOCAL_ATTRS = frozenset({"asin", "fsn"})
@@ -68,6 +68,7 @@ _ATTR_LABELS = {
     "edition": "Edition",
     "region": "Region",
     "bundle": "In the box",
+    "lens": "Lens",
 }
 
 
@@ -252,6 +253,12 @@ def gate_live_candidate(
             evidence=Evidence(source=Source.TITLE_PARSE, span="", confidence=0.9),
         )}})
     cand = _read_colour_named_like_source(src, cand, cand_payload)
+    mine, theirs = src.attrs.get("color"), cand.attrs.get("color")
+    if mine and theirs and same_colour(
+            mine.raw, theirs.raw, _as_payload(source_payload).title or "", getattr(cand_payload, "title", "") or ""):
+        cand = cand.model_copy(update={"attrs": {**cand.attrs, "color": mine.model_copy(update={"evidence": theirs.evidence})}})
+    src, cand = _by_screen(src, _screen(_as_payload(source_payload)), cand, _screen(_as_payload(cand_payload)))
+    src, cand = _by_shelf(src, cand, _as_payload(source_payload), cand_payload)
     dec = decide(src, cand)
 
     if dec.bucket.value == "rejected":
@@ -305,6 +312,56 @@ def gate_live_candidate(
     return GateResult(bucket, badges, reasons, note)
 
 
+def _size_as_quantity(spec: VariantSpec) -> VariantSpec:
+    """A page that lets you pick "30 ml" calls it a size; everywhere else it is the quantity."""
+    size = spec.attrs.get("size")
+    stated = re.match(r"\s*\d+(?:\.\d+)?\s*[a-z]+", size.raw or "", re.I) if size and QUANTITY_SIZE_RE.fullmatch(size.raw or "") else None
+    quantity = _build_typed_attr("unit_size", stated.group(0), size.evidence.source) if stated else None
+    if quantity is None or quantity.num is None:
+        return spec
+    attrs = {k: a for k, a in spec.attrs.items() if k != "size"}
+    attrs.setdefault("unit_size", quantity)
+    return spec.model_copy(update={"attrs": attrs})
+
+
+def _by_shelf(src: VariantSpec, cand: VariantSpec, source_payload: Any, cand_payload: Any) -> tuple[VariantSpec, VariantSpec]:
+    """Food and cosmetics: nobody sells them used, and "Large" describes the pieces, not a garment."""
+    shelf = (source_payload.variant_specs or {}).get("shelf")
+    src, cand = _size_as_quantity(src), _size_as_quantity(cand)
+    if shelf not in ("grocery", "beauty"):
+        return src, cand
+    drop = {"condition", "pack_qty"} - set(cand.attrs)
+    if shelf == "beauty" and "color" not in src.attrs:
+        cand = cand.model_copy(update={"attrs": {k: a for k, a in cand.attrs.items() if k != "color"}})
+    if shelf == "grocery":  # "Tata Tea Gold" and "Black Tea" name no colour
+        drop.add("color")
+        cand = cand.model_copy(update={"attrs": {k: a for k, a in cand.attrs.items() if k != "color"}})
+    title = (getattr(cand_payload, "title", "") or "").lower()
+    if (s := src.attrs.get("size")) and re.search(rf"\b{re.escape((s.raw or '').lower())}\b", title):
+        drop.add("size")
+    src = src.model_copy(update={"attrs": {k: a for k, a in src.attrs.items() if k not in drop}})
+    if "pack_qty" not in src.attrs and (p := cand.attrs.get("pack_qty")) and p.norm == "1":
+        cand = cand.model_copy(update={"attrs": {k: a for k, a in cand.attrs.items() if k != "pack_qty"}})
+    return src, cand
+
+
+def _by_screen(src: VariantSpec, mine: float | None, cand: VariantSpec, theirs: float | None) -> tuple[VariantSpec, VariantSpec]:
+    """A television's "size" is its screen, and its one finish is rarely named: compare screens, not those words."""
+    if not mine or not isinstance(src, VariantSpec):
+        return src, cand
+    drop = {"size"} if (s := src.attrs.get("size")) and _INCHES_RE.fullmatch(s.raw or "") else set()
+    if mine >= BIG_SCREEN_INCHES:  # memory follows from a television's model number
+        drop |= {"color", "ram", "storage"} - set(cand.attrs)
+    out = []
+    for spec, inches in ((src, mine), (cand, theirs)):
+        attrs = {k: a for k, a in spec.attrs.items() if k not in drop and k != "screen_size"}
+        if inches and mine >= BIG_SCREEN_INCHES:
+            attrs["screen_size"] = Attr(name="screen_size", kind=AttrKind.ENUM, raw=f"{inches:g} inch", norm=f"{round(inches)} inch",
+                                        evidence=Evidence(source=Source.TITLE_PARSE, span="", confidence=0.9))
+        out.append(spec.model_copy(update={"attrs": attrs}))
+    return out[0], out[1]
+
+
 def title_variant_alignment(source_payload: Any, url: str, title: str) -> int:
     """Rank search hits before fetching: -1 when the hit title names a different variant,
     else how many of the source's variant attributes the title confirms. Never decides a match."""
@@ -316,7 +373,10 @@ def title_variant_alignment(source_payload: Any, url: str, title: str) -> int:
     src = build_variant_spec(source_payload).model_copy(update=neutral)
     if not src.attrs:
         return 0
-    cand = build_variant_spec(ClientPayload(retailer="", url=url, title=title)).model_copy(update=neutral)
+    hit = ClientPayload(retailer="", url=url, title=title)
+    cand = build_variant_spec(hit).model_copy(update=neutral)
+    src, cand = _by_screen(src, _screen(source_payload), cand, _screen(hit))
+    src, cand = _by_shelf(src, cand, source_payload, hit)
     dec = decide(src, cand)
     if "pack_config_differs" in dec.reasons or any(d.verdict == Verdict.MISMATCH for d in dec.diffs):
         return -1

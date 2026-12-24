@@ -7,8 +7,9 @@ import dynamic from "next/dynamic";
 import { BrandMark } from "@/components/BrandMark";
 import { useCardWallet } from "@/components/CardWalletProvider";
 import { CompareProgress, ComparePhase, StoreProgress } from "@/components/CompareProgress";
-import { deliveryMinutes, isExact, OtherRow, PriceLink, storeName, StoreRow } from "@/components/StoreRow";
+import { deliveryMinutes, isAlsoSold, isExact, isTwin, OtherRow, PriceLink, storeName, StoreRow } from "@/components/StoreRow";
 import { shortLabel } from "@/components/WaysToPay";
+import { sellerKey, storeKey, useVendorReports, vendorRisk, Voices } from "@/components/VendorCheck";
 import { Accordion } from "@/components/ui/Accordion";
 import { Button } from "@/components/ui/Button";
 import { Card } from "@/components/ui/Card";
@@ -19,6 +20,7 @@ import {
   compareExchange,
   compareOffers,
   fetchProductDetails,
+  fetchOpinions,
   fetchProductHistory,
   startCompareAllStores,
 } from "@/lib/api";
@@ -26,12 +28,13 @@ import {
   ExchangeComparisonResponse,
   PriceHistoryResponse,
   ProductDetails,
+  ProductOpinions,
   QuickCommerceQuote,
   StoreOfferSummary,
   StoreRankingChoice,
   StoreRankingResult,
 } from "@/lib/types";
-import { formatINR, retailerLabel, trustTone } from "@/lib/utils";
+import { formatINR, retailerLabel } from "@/lib/utils";
 
 // The chart draws on a canvas and is far down the page
 /** Stores that refuse servers. OneStop never contacts them: these are links for the shopper to open. */
@@ -235,7 +238,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
         const cashP = rawP > 0 ? Math.round(rawP + (q.delivery_fee || 0)) : 0;
         const row: StoreRankingChoice = {
           retailer: q.retailer,
-          store_name: retailerLabel(q.retailer),
+          store_name: q.merchant || retailerLabel(q.retailer),
           title: q.title || "",
           url: q.url,
           listed_price: rawP,
@@ -264,6 +267,8 @@ export default function ProductDecisionPage({ params }: PageProps) {
           grey_import_reason: q.grey_import_reason || null,
           title_spec_conflict: Boolean(q.title_spec_conflict),
           price_unconfirmed: Boolean(q.price_unconfirmed),
+          price_source: q.price_source || null,
+          unit_price_label: q.unit_price_label || null,
           raw_bank_offers: q.raw_bank_offers || [],
           image_url: q.image_url || null,
         };
@@ -341,7 +346,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
           // Only the page the user opened is this product for certain
           store_bucket: idx === 0 && (l.match_confidence ?? 0) >= 1 ? "exact_match" : "unverified",
         }));
-    const live = liveStores.map((q) => ({ ...q, store_name: storeProgress.find((p) => !p.quick && q.url.includes(p.domain))?.label || q.store_name }));
+    const live = liveStores.map((q) => ({ ...q, store_name: storeProgress.find((p) => !p.quick && p.domain.includes(".") && q.url.includes(p.domain))?.label || q.store_name }));
     const same = (a: StoreRankingChoice, b: StoreRankingChoice) => a.url === b.url || a.retailer === b.retailer || storeName(a) === storeName(b);
     // Today's result replaces a saved one. The page the user opened gives way only to a confirmed exact match.
     return [
@@ -349,6 +354,21 @@ export default function ProductDecisionPage({ params }: PageProps) {
       ...live.filter((q) => isExact(q) || !base.some((b) => b.is_current_store && same(q, b))),
     ];
   }, [product, liveStores, storeProgress]);
+
+  const compared = storePhase === "done" || storePhase === "late";
+  const vendors = useVendorReports(
+    useMemo(() => (compared ? allStores.filter((s) => s.in_stock !== false && s.listed_price > 0)
+      .sort((a, b) => Number(isExact(b)) - Number(isExact(a)) || Number(isAlsoSold(b)) - Number(isAlsoSold(a)) || a.listed_price - b.listed_price) : []), [allStores, compared]),
+    product?.brand || ""
+  );
+  const [opinions, setOpinions] = useState<ProductOpinions | null>(null);
+  const grocery = !!product?.variant_specs?.volume || !!product?.variant_specs?.is_quick_commerce;
+  useEffect(() => {
+    if (!product?.model_name || !compared || grocery) return;
+    let gone = false;
+    fetchOpinions(product.model_name, product.brand || "").then((o) => !gone && setOpinions(o), () => {});
+    return () => { gone = true; };
+  }, [product?.model_name, product?.brand, compared, grocery]);
 
   const pageOffers = product?.variant_specs?.raw_bank_offers;
   const pageOffersStore = product?.variant_specs?.page_offers_store;
@@ -477,15 +497,18 @@ export default function ProductDecisionPage({ params }: PageProps) {
 
   const exact = allStores.filter((s) => isExact(s) && s.in_stock !== false);
   const sortedExact = [...exact].sort(
-    (a, b) => Number(b.stock_confirmed !== false) - Number(a.stock_confirmed !== false) || finalOf(a) - finalOf(b)
+    // The cheapest shop wins only among shops that nothing serious speaks against
+    (a, b) => Number(b.stock_confirmed !== false) - Number(a.stock_confirmed !== false) || vendorRisk(a, vendors) - vendorRisk(b, vendors) || finalOf(a) - finalOf(b)
   );
   const unavailable = allStores.filter((s) => isExact(s) && s.in_stock === false);
   const others = allStores.filter((s) => !isExact(s));
   const doubts = (s: StoreRankingChoice) => (s.variant_diff_badges || []).length + (s.is_grey_import ? 5 : 0);
+  const listed = others.filter(isAlsoSold).sort((a, b) => (a.listed_price || Infinity) - (b.listed_price || Infinity));
+  const twins = others.filter(isTwin).sort((a, b) => Number(a.in_stock === false) - Number(b.in_stock === false) || a.listed_price - b.listed_price);
   const near = others
-    .filter((s) => !s.is_long_tail)
+    .filter((s) => !s.is_long_tail && !isAlsoSold(s) && !isTwin(s))
     .sort((a, b) => Number(a.in_stock === false) - Number(b.in_stock === false) || doubts(a) - doubts(b) || a.listed_price - b.listed_price);
-  const unverified = others.filter((s) => s.is_long_tail);
+  const unverified = others.filter((s) => s.is_long_tail && !isAlsoSold(s) && !isTwin(s));
   const failed = storeProgress.filter((s) => ["blocked", "timeout", "no_price"].includes(s.status));
 
   const pick = sortedExact[0];
@@ -497,7 +520,12 @@ export default function ProductDecisionPage({ params }: PageProps) {
   const searching = storePhase === "running";
 
   // The one thing to know about the pick. A warning goes before a reason to buy.
+  const seller = pick && vendorRisk(pick, vendors) === 1 ? vendors[sellerKey(pick)] : undefined;
+  const cheaper = pick && sortedExact.find((s) => finalOf(s) < finalOf(pick) && vendorRisk(s, vendors) > vendorRisk(pick, vendors));
   const note = !pick ? ""
+    : seller ? `Check the seller first: ${seller.bad[0] || seller.headline}`
+    : vendorRisk(pick, vendors) >= 2 ? `${vendors[storeKey(pick)].headline}: read about this shop before you pay`
+    : cheaper ? `${formatINR(finalOf(pick) - finalOf(cheaper))} less at ${storeName(cheaper)}, a shop to check first`
     : pick.stock_confirmed === false ? "Check stock before you pay"
     : pick.is_current_store && isOld ? `Price read ${readAt}`
     : pinOk && !pick.pincode_confirmed ? `Check delivery to ${pincode}`
@@ -518,6 +546,10 @@ export default function ProductDecisionPage({ params }: PageProps) {
   const shownStores = sortBy === "speed" ? [...sortedExact].sort((a, b) => deliveryMinutes(a) - deliveryMinutes(b)) : sortedExact;
   const minutes = quickCommerceQuotes.filter((q) => !allStores.some((s) => storeName(s).toLowerCase() === q.app_name.toLowerCase()));
 
+  // Delivery apps we have no page for, when this is something they sell
+  const found = new Set([openedStore, ...allStores.map(storeName)].map((n) => n.toLowerCase()));
+  const apps = storePhase === "done" && (specs.volume || listed.length) ? QUICK_APPS.filter(([name]) => !found.has(name.toLowerCase())) : [];
+
   const chartPoints = (history?.observations || []).map((pt) => ({
     date: new Date(pt.observed_at),
     price: pt.listed_price,
@@ -525,7 +557,6 @@ export default function ProductDecisionPage({ params }: PageProps) {
   }));
   const lowest = chartPoints.reduce((m, p) => Math.min(m, p.price), Infinity);
   const timing = product.buy_wait && ["BUY_NOW", "WAIT", "OVERPRICED"].includes(product.buy_wait.verdict) ? product.buy_wait : null;
-  const sellers = product.seller_report?.sellers || [];
 
   return (
     <div className="space-y-8 sm:space-y-10">
@@ -576,7 +607,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
               </a>
               {betterWith && (
                 <button type="button" onClick={openWallet} className="min-h-[36px] text-[13px] font-medium text-white/85 hover:text-white">
-                  Have {shortLabel(betterWith.label)}? <span className="money">{formatINR(betterWith.saving)}</span> off
+                  Have {shortLabel(betterWith.label)}? <span className="money">{formatINR(betterWith.saving)}</span> {betterWith.back_later >= betterWith.saving ? "back" : "off"}
                 </button>
               )}
             </div>
@@ -586,7 +617,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
             <h2 className="text-[30px] font-semibold leading-[1.1] tracking-[-0.03em] sm:text-[40px]">
               {searching || storePhase === "idle" ? "Finding your best price" : unavailable.length > 0 ? "Out of stock everywhere" : "No exact match yet"}
             </h2>
-            {!searching && storePhase !== "idle" && near.length > 0 && <p className="mt-2 text-[15px] text-white/80">Close matches are below.</p>}
+            {!searching && storePhase !== "idle" && listed.length + twins.length + near.length > 0 && <p className="mt-2 text-[15px] text-white/80">{listed.length ? "Stores that list it are below." : "Close matches are below."}</p>}
           </div>
         )}
       </section>
@@ -604,7 +635,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
         {sortedExact.length + unavailable.length > 0 && (
           <Card className="overflow-hidden">
             {[...shownStores, ...unavailable].map((s, i) => (
-              <StoreRow key={s.url || s.retailer} store={s} offers={offersOf(s)} badges={badgesOf(s)} isPick={s === pick} pincode={pinOk ? pincode : ""} i={i} />
+              <StoreRow key={s.url || s.retailer} store={s} offers={offersOf(s)} badges={badgesOf(s)} isPick={s === pick} pincode={pinOk ? pincode : ""} i={i} vendors={vendors} />
             ))}
           </Card>
         )}
@@ -621,15 +652,33 @@ export default function ProductDecisionPage({ params }: PageProps) {
         )}
       </section>
 
-      <p className="px-1 text-[13px] leading-relaxed text-muted">
-        Delivery apps let only shoppers in. Look there yourself, and the OneStop extension compares the price:{" "}
-        {QUICK_APPS.map(([name, search], i) => (
+      {listed.length > 0 && (
+        <section className="space-y-3">
+          <div>
+            <h2 className="text-[22px] font-semibold tracking-[-0.02em]">Also sold here</h2>
+            <p className="text-[14px] text-muted">Every other shop we found for it. Prices marked ~ are from Google.</p>
+          </div>
+          <Card className="overflow-hidden">{listed.filter((s) => s.listed_price > 0).map((s) => <OtherRow key={s.url || s.retailer} store={s} vendors={vendors} />)}</Card>
+          {listed.some((s) => !s.listed_price) && (
+            <p className="px-1 text-[13px] text-muted">
+              Price shown only in the shop:{" "}
+              {listed.filter((s) => !s.listed_price).map((s, i) => (
+                <span key={s.url}>{i > 0 && ", "}<a href={s.url} target="_blank" rel="noreferrer" className="font-semibold text-text hover:underline">{storeName(s)}</a></span>
+              ))}
+            </p>
+          )}
+        </section>
+      )}
+
+      {apps.length > 0 && <p className="px-1 text-[13px] leading-relaxed text-muted">
+        Look yourself on{" "}
+        {apps.map(([name, search], i) => (
           <span key={name}>
             {i > 0 && ", "}
             <a href={search + encodeURIComponent(product.model_name.split(/[(,|]/)[0].trim())} target="_blank" rel="noreferrer" className="font-semibold text-text hover:underline">{name}</a>
           </span>
         ))}
-      </p>
+      </p>}
 
       {minutes.length > 0 && (
         <section className="space-y-3">
@@ -649,10 +698,20 @@ export default function ProductDecisionPage({ params }: PageProps) {
         </section>
       )}
 
+      {twins.length > 0 && (
+        <section className="space-y-3">
+          <div>
+            <h2 className="text-[22px] font-semibold tracking-[-0.02em]">Closest model</h2>
+            <p className="text-[14px] text-muted">Only the end of the model number differs. Compare the specifications first.</p>
+          </div>
+          <Card className="overflow-hidden">{twins.map((s) => <OtherRow key={s.url || s.retailer} store={s} vendors={vendors} />)}</Card>
+        </section>
+      )}
+
       {near.length > 0 && (
         <section className="space-y-3">
           <h2 className="text-[22px] font-semibold tracking-[-0.02em]">Check before you buy</h2>
-          <Card className="overflow-hidden">{near.map((s) => <OtherRow key={s.url || s.retailer} store={s} />)}</Card>
+          <Card className="overflow-hidden">{near.map((s) => <OtherRow key={s.url || s.retailer} store={s} vendors={vendors} />)}</Card>
         </section>
       )}
       {unverified.length > 0 && (
@@ -662,6 +721,16 @@ export default function ProductDecisionPage({ params }: PageProps) {
           </summary>
           <Card className="mt-2 overflow-hidden">{unverified.map((s) => <OtherRow key={s.url || s.retailer} store={s} />)}</Card>
         </details>
+      )}
+
+      {opinions && (opinions.voices.length > 0 || opinions.rating_count >= 20) && (
+        <section className="space-y-3">
+          <div>
+            <h2 className="text-[22px] font-semibold tracking-[-0.02em]">What owners say</h2>
+            {opinions.rating_count >= 20 && <p className="text-[14px] text-muted">Rated <span className="money font-semibold text-text">{opinions.rating}</span> of 5 by {opinions.rating_count.toLocaleString("en-IN")} buyers on Google Shopping.</p>}
+          </div>
+          {opinions.voices.length > 0 && <Card className="p-5"><Voices voices={opinions.voices} /></Card>}
+        </section>
       )}
 
       {new Set(chartPoints.map((p) => p.date.toDateString())).size > 1 && (
@@ -678,18 +747,6 @@ export default function ProductDecisionPage({ params }: PageProps) {
       )}
 
       <div className="space-y-2.5">
-        {sellers.length > 0 && (
-          <Accordion title="Who is selling it" summary={sellers[0].seller_name}>
-            <ul className="space-y-3 text-[14px]">
-              {sellers.map((s) => (
-                <li key={s.seller_name}>
-                  <p className="font-semibold text-text">{s.seller_name}: {trustTone(s.peace_of_mind_score).label.toLowerCase()}</p>
-                  <p className="text-muted">{[...s.pros.slice(0, 2), ...s.cons.slice(0, 2)].join(". ")}</p>
-                </li>
-              ))}
-            </ul>
-          </Accordion>
-        )}
         <Accordion title="Exchanging an old device" summary="Store offer or sell it yourself?">
           <div className="space-y-4">
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">

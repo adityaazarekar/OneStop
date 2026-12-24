@@ -41,8 +41,12 @@ def discover(monkeypatch):
         events: list[tuple[float, str, dict]] = []
         t0 = time.perf_counter()
 
-        async def fast(*a, **k):
-            return fast_hits
+        async def fast(payload, *, on_hits=None, **k):  # a store's own search
+            on_hits(fast_hits)
+            return None, [], {}
+
+        async def nothing(*a, **k):
+            return []
 
         async def slow(*a, **k):
             await asyncio.sleep(slow_by)
@@ -55,7 +59,8 @@ def discover(monkeypatch):
         async def progress(event, data):
             events.append((time.perf_counter() - t0, event, data))
 
-        monkeypatch.setattr(sd, "_query_searxng", fast)
+        monkeypatch.setattr(sd, "run_direct_store_adapters", fast)
+        monkeypatch.setattr(sd, "_query_searxng", nothing)
         monkeypatch.setattr(sd, "_query_serper_organic", slow)
         monkeypatch.setattr(sd, "_extract_store_page", extract)
         return asyncio.run(sd.discover_stores(SRC, progress_callback=progress)), events
@@ -65,7 +70,8 @@ def discover(monkeypatch):
 
 
 def test_store_is_checked_before_the_slow_search_returns(discover):
-    res, events = discover([_hit(RIGHT)], [], {RIGHT: _page(RIGHT, "Apple iPhone 16 Pro 1TB Desert Titanium")}, slow_by=0.5)
+    res, events = discover([_hit(RIGHT, "Apple iPhone 16 Pro (1TB, Desert Titanium)")], [],
+                           {RIGHT: _page(RIGHT, "Apple iPhone 16 Pro 1TB Desert Titanium")}, slow_by=0.5)
     done_at = next(t for t, e, d in events if e == "store_done" and d["domain"] == "croma.com")
     assert done_at < 0.45
     assert [q.store_bucket for q in res.quotes] == ["exact_match"]
@@ -83,7 +89,8 @@ def test_results_are_ready_before_a_slow_store_finishes(discover, monkeypatch):
 
     pages = {RIGHT: _page(RIGHT, "Apple iPhone 16 Pro 1TB Desert Titanium"),
              slow_url: _page(slow_url, "Apple iPhone 16 Pro 1TB Desert Titanium").model_copy(update={"retailer": "vijaysales"})}
-    res, events = discover([_hit(RIGHT)], [_hit(slow_url)], pages, slow_by=0.9)
+    name = "Apple iPhone 16 Pro (1TB, Desert Titanium)"
+    res, events = discover([_hit(RIGHT, name)], [_hit(slow_url, name)], pages, slow_by=0.9)
     ready = next(t for t, e, _ in events if e == "results_ready")
     late = next(t for t, e, d in events if e == "store_done" and d["domain"] == "vijaysales.com")
     assert ready < late

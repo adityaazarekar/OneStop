@@ -74,7 +74,7 @@ def _build_price_history_note(
 ) -> str:
     if not buy_wait:
         return "Tracking started today — 1 day of price data collected so far."
-    bw = buy_wait.model_dump() if isinstance(buy_wait, BuyWaitVerdictResponse) else dict(buy_wait)
+    bw = buy_wait.model_dump() if isinstance(buy_wait, BuyWaitVerdictResponse) else buy_wait if isinstance(buy_wait, dict) else vars(buy_wait)
     obs_count = int(bw.get("observation_count") or 0)
     median_90d = bw.get("median_90d")
     atl = bw.get("all_time_low")

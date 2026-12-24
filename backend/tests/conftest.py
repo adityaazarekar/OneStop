@@ -31,14 +31,13 @@ def _no_live_store_search(monkeypatch):
 
     # The real cache would hand a second run the first run's answer
     monkeypatch.setattr(shopping_discovery, "_get_redis", no_redis)
-    monkeypatch.setattr(shopping_discovery, "search_stores", nothing)
     monkeypatch.setattr(shopping_discovery, "run_direct_store_adapters", nothing_adapters)
 
 
 @pytest.fixture(autouse=True)
 def _no_live_apis(monkeypatch):
     """No stock check and no LLM call leaves the machine. Tests that need an LLM reply patch `_call` themselves."""
-    from app.discovery import availability, gift_cards
+    from app.discovery import availability, gift_cards, google
     from app.services import llm_parser, quick_commerce_engine
 
     async def nothing(*_, **__):
@@ -50,6 +49,13 @@ def _no_live_apis(monkeypatch):
     async def no_page(url):
         return ""
 
+    async def under_cap():
+        return False
+
+    monkeypatch.setattr(google, "_read", nothing)  # no test reads or writes the real cache
+    monkeypatch.setattr(google, "_write", nothing)
+    monkeypatch.setattr(google, "_over_cap", under_cap)
+    monkeypatch.setattr(settings, "serper_api_key", "")  # paid: no test may spend a credit
     monkeypatch.setattr(availability, "_request", nothing)
     monkeypatch.setattr(gift_cards, "_download", no_page)
     monkeypatch.setattr(gift_cards, "_cache", {})

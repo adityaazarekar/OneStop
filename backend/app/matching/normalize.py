@@ -20,6 +20,7 @@ from decimal import Decimal, InvalidOperation
 import pint
 import webcolors
 
+from app.matching.model_codes import without_apertures
 from app.matching.contracts import Attr, AttrKind, Evidence, Source
 
 _UREG = pint.UnitRegistry()
@@ -349,6 +350,9 @@ def parse_pack_and_quantity(
     if not raw:
         return out
 
+    raw = without_apertures(raw)
+    # "7 to 11 Pcs" says how large the pieces are, not how many packs
+    raw = re.sub(r"\b\d+\s*(?:to|-|–)\s*\d+\s*(?:pcs|pieces)\b", " ", raw, flags=re.I)
     mp = _MULTIPACK_QTY_RE.search(raw)
     if mp:
         cnt = Decimal(mp.group(1))

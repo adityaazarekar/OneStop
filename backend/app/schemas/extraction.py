@@ -4,7 +4,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, RootModel, field_validator
 
 
 # ───────────────────────────────────────────
@@ -153,8 +153,10 @@ class CompetitorQuote(BaseModel):
     grey_import_reason: str | None = None
     title_spec_conflict: bool = False
     price_unconfirmed: bool = False
+    price_source: str | None = None  # "google": found in Google's results, with its price there if any; the page itself was not read
     raw_bank_offers: list[str] = Field(default_factory=list)
     unit_price_label: str | None = None
+    merchant: str | None = None  # the shop's own name, when the link is Google's panel and not the shop's page
     match_reasons: list[str] = Field(default_factory=list)
 
 
@@ -219,6 +221,25 @@ class ProductCard(BaseModel):
     brand: str | None = None
     model_name: str | None = None
     model_number: str | None = None
+    search_name: str | None = None  # the few words a shopper would type to find exactly this product
+    category: str | None = None     # one of CARD_CATEGORIES; decides which stores are worth asking
+
+
+class ListingVerdicts(RootModel[dict[str, str]]):
+    """One letter per listing number: S the shopper's product, V another version of it, X something else."""
+
+
+class VendorVoice(BaseModel):
+    k: str = "N"   # C complaint, P praise, N neither
+    t: str = ""    # what it is about
+    q: str = ""    # the words that show it, copied exactly
+
+
+class VendorVoices(RootModel[dict[str, VendorVoice]]):
+    """What each numbered post says about one shop."""
+
+
+CARD_CATEGORIES = ("electronics", "grocery", "beauty", "fashion", "home", "other")
 
 
 class BankOfferRule(BaseModel):
@@ -507,6 +528,7 @@ class StoreRankingChoice(BaseModel):
     grey_import_reason: str | None = None
     title_spec_conflict: bool = False
     price_unconfirmed: bool = False
+    price_source: str | None = None  # "google": see CompetitorQuote
     price_delta_vs_exact: float | None = None
     is_comparable: bool = True
     unusually_low_price: bool = False

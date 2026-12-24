@@ -31,7 +31,8 @@ class Settings(BaseSettings):
     searxng_url: str = "http://localhost:8080"
     serper_api_key: str = ""
     serp_mode: Literal["live", "replay"] = "live"
-    max_serper_credits_per_product: int = 3
+    max_serper_credits_per_product: int = 3  # searches; Google Shopping adds 2 credits
+    serper_daily_cap: int = 400  # credits a day
     max_llm_usd_per_run: float = 0.50
     price_obs_max_age_seconds: int = 3600
     domain_routing_overrides_json: str = ""

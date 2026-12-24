@@ -699,7 +699,7 @@ async def test_discovery_searches_google_organic_for_store_pages(monkeypatch):
         return Resp()
 
     monkeypatch.setattr(sd.settings, "serper_api_key", "k")
-    monkeypatch.setattr(sd.settings, "max_serper_credits_per_product", 2)
+    monkeypatch.setattr(sd.settings, "max_serper_credits_per_product", 3)  # one is kept for finding merchants' own pages
     monkeypatch.setattr(httpx.AsyncClient, "post", post)
     p = ClientPayload(retailer="croma", url="https://www.croma.com/x/p/1", listed_price=74999,
                       title="Samsung Galaxy S24 5G (Onyx Black, 8GB RAM, 256GB Storage)")

@@ -27,6 +27,7 @@ from pydantic import BaseModel, Field
 from rapidfuzz import fuzz
 
 from app.config import settings
+from app.matching.model_codes import as_written, codes_from_short_form, relation, size_first_codes, tier_text, without_apertures
 
 logger = logging.getLogger(__name__)
 
@@ -52,7 +53,7 @@ _DEMOGRAPHIC_OR_PURPOSE_RE = re.compile(
 _MEASUREMENT_TOKEN_RE = re.compile(
     r"\b(\d+(?:\.\d+)?)\s*"
     r"(tb|gb|mb|kg|kilograms?|g|gm|gms|grams?|mg|l|ltr|litres?|liters?|ml|oz|"
-    r"inch(?:es)?|-inch|\"|cm|mm|ft|ton(?:s)?|w|watts?|kw|mah|ah|v|volts?|hz|"
+    r"inch(?:es)?|-inch|\"|cms?|mm|ft|ton(?:s)?|w|watts?|kw|mah|ah|v|volts?|hz|"
     r"rpm|%|pcs|pieces|units|tabs|tablets|capsules|sachets|sheets|ply)\b"
     r"(?:\s+([a-zA-Z]{2,14}))?",
     re.I,
@@ -84,6 +85,8 @@ _INTERNAL_SPEC_KEYS = {
     # Barcodes are judged in matching/live_gate.py, which knows when a difference counts
     "gtin",
     "page_barcode",
+    "shelf",
+    "page_model",
 }
 
 # Known major multi-category marketplaces & national chains (non-niche)
@@ -235,13 +238,16 @@ def _induce_object_head_and_relational_target(title: str, brand: str) -> tuple[s
             continue
         if any(ch.isdigit() for ch in w):
             continue
-        if len(w_low) >= 2:
+        if len(w_low) >= 2 and w_low not in ("series", "model", "edition"):
             lexical_words.append(w_low)
 
     # "Philips HL7713/01, 1000W ... Mixer Grinder": the clause before the comma is only a
     # model number, so read on past the comma for the actual product noun.
     if not lexical_words and "," in primary:
         return _induce_object_head_and_relational_target(t.replace(",", " ", 1), brand)
+    # "Sony 189 cm (75 inch) 4K Ultra HD Smart TV": the noun comes after the bracket
+    if not lexical_words and re.search(r"[(\[].*[)\]]\s*\w", t):
+        return _induce_object_head_and_relational_target(re.sub(r"\s*[(\[][^)\]]*[)\]]", " ", t), brand)
 
     if len(lexical_words) >= 2:
         product_type = " ".join(lexical_words[-2:])
@@ -267,7 +273,7 @@ def _induce_open_vocab_attributes(title: str, specs: dict[str, Any] | None = Non
     Zero hardcoded lists of colors, switches, fits, or materials.
     """
     attrs: dict[str, str] = {}
-    t = re.sub(r"\s+", " ", (title or "").strip())
+    t = re.sub(r"\s+", " ", without_apertures(title).strip())
 
     # 1. Absorb explicit structured specs
     for k, v in (specs or {}).items():
@@ -294,8 +300,8 @@ def _induce_open_vocab_attributes(title: str, specs: dict[str, Any] | None = Non
     if not t:
         return attrs
 
-    # 2. Pack / Count expressions
-    for pm in _PACK_COUNT_RE.finditer(t):
+    # 2. Pack / Count expressions ("7 to 11 Pcs" says how large the pieces are)
+    for pm in _PACK_COUNT_RE.finditer(re.sub(r"\b\d+\s*(?:to|-|–)\s*\d+\s*(?:pcs|pieces)\b", " ", t, flags=re.I)):
         kind = (pm.group(1) or pm.group(4) or "pack").lower()
         cnt = pm.group(2) or pm.group(3)
         if cnt and int(cnt) >= 1:
@@ -317,13 +323,16 @@ def _induce_open_vocab_attributes(title: str, specs: dict[str, Any] | None = Non
             else:
                 attrs.setdefault(dim_key, norm_val)
 
+    if re.fullmatch(r"[\d.]+k?g", attrs.get("net_weight_or_volume", "")) and ("ram" in attrs or re.search(r"\d(?:gb|tb)$", attrs.get("capacity", ""))):
+        del attrs["net_weight_or_volume"]  # what the laptop itself weighs
+
     # 4. Size expressions (UK 9, US 10, XL, Size L, etc.)
     for sm in _SIZE_SYSTEM_RE.finditer(t):
         full_sz = sm.group(0).strip().lower()
         attrs["size"] = re.sub(r"\s+", " ", full_sz)
 
     # 5. Sub-model tier modifiers (Pro Max, Pro, Ultra, Plus, Mini, Lite, FE, SE, Max)
-    t_before_parens = _PLUS_SIGN_RE.sub(r"\1 plus", re.split(r"[\(\[]", t)[0]).lower()
+    t_before_parens = _PLUS_SIGN_RE.sub(r"\1 plus", re.split(r"[\(\[]", tier_text(t))[0]).lower()
     tier_tokens: list[str] = []
     for mod in ("pro max", "pro", "ultra", "plus", "mini", "lite", "max", "fe"):
         if re.search(rf"\b{re.escape(mod)}\b", t_before_parens):
@@ -397,13 +406,15 @@ def _induce_open_vocab_attributes(title: str, specs: dict[str, Any] | None = Non
 
 def _build_core_model_query(title: str, brand: str, base_clause: str) -> str:
     """Build minimal high-recall `Brand + Core Model/Line` query stripping SEO fluff & variant qualifiers."""
-    clause = base_clause or title or ""
-    clause = re.sub(r"[\(\[][^\)\]]*[\)\]]", " ", clause)
-    words = [
-        w.strip(".,-/:;|")
-        for w in clause.split()
-        if w.strip(".,-/:;|")
-    ]
+    def words_of(text: str) -> list[str]:
+        text = _PACK_COUNT_RE.sub(" ", _MEASUREMENT_TOKEN_RE.sub(lambda m: f" {m.group(3) or ''} ", text))
+        return [w.strip(".,-/:;|") for w in text.split() if w.strip(".,-/:;|") and w.lower() != "series"]
+
+    words = words_of(re.sub(r"[\(\[][^\)\]]*[\)\]]", " ", base_clause or title or ""))
+    # "Licious Chicken (Skinless) - Curry Cut (Large)": one word names no product, so read on past the bracket
+    own = [w for w in words if w.lower() not in _SYNTACTIC_STOPWORDS and w.lower() not in (brand or "").lower().split()]
+    if len(own) < 3 and not any(ch.isdigit() for w in own for ch in w):
+        words = words_of(re.split(r"\s\|\s", re.sub(r"[()\[\]]", " ", title or ""))[0])
     parts: list[str] = []
     if brand:
         parts.append(brand)
@@ -415,7 +426,7 @@ def _build_core_model_query(title: str, brand: str, base_clause: str) -> str:
             continue
         if w_low not in {p.lower() for p in parts}:
             parts.append(w)
-        if len(parts) >= 6:
+        if len(parts) >= 7:
             break
 
     return " ".join(parts).strip()[:100]
@@ -581,19 +592,13 @@ def extract_model_codes(text: str) -> set[str]:
     return {
         c
         for c in _extract_core_alphanumeric_model_codes(text)
-        if len(c) >= 4 and _STRONG_MODEL_CODE_RE.match(c) and not re.fullmatch(r"ip\d\d", c)
-    }
+        if len(c) >= 4 and _STRONG_MODEL_CODE_RE.match(c) and not re.fullmatch(r"ip\d\d|hdr\d+|usb\d+|wifi\d+|bt\d+", c)
+    } | size_first_codes(text)
 
 
 def model_codes_match(a: set[str], b: set[str]) -> bool:
     """Same model if a code is equal, or differs only by a 1-2 digit regional suffix (HL7713 / HL7713/02)."""
-    for x in a:
-        for y in b:
-            short, long = sorted((x, y), key=len)
-            suffix = long[len(short):]
-            if x == y or (len(short) >= 5 and long.startswith(short) and suffix.isdigit() and len(suffix) <= 2):
-                return True
-    return False
+    return relation(a, b) == "same"
 
 
 def _product_types_compatible(target_type: str, cand_type: str, target_title: str, cand_title: str) -> bool:
@@ -684,6 +689,26 @@ def _same_object_priced_alike(
 def _codes_anywhere(title: str) -> set[str]:
     """Model codes in the whole title; `extract_model_codes` stops at the first bracket."""
     return extract_model_codes(title) | extract_model_codes(re.sub(r"[()\[\]]", " ", title or ""))
+
+
+def _screen(title: str) -> float | None:
+    from app.services.product_matcher import extract_variant_specs_from_title
+
+    return extract_variant_specs_from_title(title).get("screen_size_inches")
+
+
+def _twin_names(t_title: str, c_title: str) -> tuple[str, str]:
+    """Both model numbers as the shopper should read them."""
+    mine = _codes_anywhere(t_title)
+    theirs = _codes_anywhere(c_title) or codes_from_short_form(mine, c_title, _screen(c_title))
+    for a in mine:
+        for b in theirs:
+            if relation({a}, {b}) == "twin":
+                shown = as_written(a, t_title)
+                prefix = shown[: -len(a)] if shown.replace("-", "").lower().endswith(a) and len(shown) > len(a) else ""
+                other = as_written(b, c_title)
+                return shown, other if other[:1].isalpha() else prefix + other
+    return max(mine, key=len).upper(), max(theirs, key=len).upper()
 
 
 def _unnamed_object_with_same_words(
@@ -898,7 +923,7 @@ def compare_product_identities(
 
     # Sibling models of the same line are offered as labelled variants, never as the same product
     tier = sibling_model_tier(t_title, c_title)
-    if tier and not (
+    if tier and relation(_codes_anywhere(t_title), _codes_anywhere(c_title)) != "same" and not (
         target.product_type.startswith("accessory_or_part:")
         or candidate.product_type.startswith("accessory_or_part:")
     ):
@@ -909,9 +934,21 @@ def compare_product_identities(
             variant_diff_badges=[f"{tier} model"],
         )
 
+    is_part = any(i.product_type.startswith("accessory_or_part:") for i in (target, candidate))
+    by_code = None if is_part else relation(
+        _codes_anywhere(t_title),
+        _codes_anywhere(c_title) or codes_from_short_form(_codes_anywhere(t_title), c_title, _screen(c_title)))
+    if candidate_price and reference_median_price and not 0.35 <= candidate_price / reference_median_price <= 2.85:
+        by_code = None if by_code != "different" else by_code  # a remote or a stand "for K-75S30B" also names the number
+    if by_code == "twin":
+        mine, theirs = _twin_names(t_title, c_title)
+        return StoreBucketDecision(accepted=True, bucket="variant_mismatch", match_score=85.0,
+                                   variant_diff_badges=[f"Model: {theirs} (you picked {mine})"])
+
     # 2. Product Type / Object Class check (universally rejects accessories/parts/unrelated items)
     if not (
-        _product_types_compatible(target.product_type, candidate.product_type, t_title, c_title)
+        by_code == "same"
+        or _product_types_compatible(target.product_type, candidate.product_type, t_title, c_title)
         or _names_whole_model(target, candidate, t_title, c_title)
         or _same_object_priced_alike(target, candidate, t_title, c_title, candidate_price, reference_median_price)
         or _unnamed_object_with_same_words(candidate, t_title, c_title, candidate_price, reference_median_price)
@@ -940,6 +977,8 @@ def compare_product_identities(
         t_codes, c_codes, same_model = {other_line.split(" vs ")[0]}, {other_line.split(" vs ")[-1]}, False
     if _is_se_model(t_title) != _is_se_model(c_title):
         t_codes, c_codes, same_model = {t_title[:60]}, {c_title[:60]}, False
+    if by_code == "same":
+        same_model = True  # the maker's own number outranks "Gen9" or "Pro" in the words around it
     if not same_model:
         return StoreBucketDecision(
             accepted=False,
@@ -950,6 +989,8 @@ def compare_product_identities(
 
     # Lexical core similarity floor
     rf_score = float(fuzz.token_set_ratio(target.core_model_query.lower(), c_title.lower()))
+    if by_code == "same":
+        rf_score = max(rf_score, 90.0)
     if rf_score < 48.0:
         return StoreBucketDecision(
             accepted=False,
@@ -965,6 +1006,8 @@ def compare_product_identities(
 
     all_keys = list(dict.fromkeys(list(t_attrs.keys()) + list(c_attrs.keys())))
     for k in all_keys:
+        if k == "model_tier" and by_code == "same":
+            continue
         tv = t_attrs.get(k)
         cv = c_attrs.get(k)
         if tv is not None and cv is not None:

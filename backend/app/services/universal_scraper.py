@@ -33,6 +33,7 @@ from price_parser import Price
 
 from app.fetch.guards import server_fetch_refusal
 from app.schemas.extraction import ClientPayload, CompetitorQuote, LiveOfferRaw
+from app.matching.model_codes import page_model
 from app.services.product_identity import extract_model_codes
 from app.services.product_matcher import (
     brand_from_own_store,
@@ -61,6 +62,10 @@ BLOCKED_NON_RETAILER_DOMAINS = (
     "pakkaprice.com",
     "camelcamelcamel.com",
     "mysmartprice.com",
+    "budgetbasket.in",
+    "quickcommercedata.com",
+    "google.com",
+    "tradeindia.com",
     "91mobiles.com",
     "smartprix.com",
     "gadgets360.com",
@@ -773,6 +778,9 @@ def parse_html_to_payload(
 
     specs = {**extract_variant_specs_from_title(title), "extraction_tier": extraction_tier}
     model_codes = _page_model_codes(title, products)
+    if stated := page_model(html):
+        specs["page_model"] = stated
+        model_codes = sorted({*model_codes, *extract_model_codes(re.sub(r"[()/_.]", " ", stated))})
     if model_codes:
         specs["model_codes"] = model_codes
     # The page's own barcode; the matcher validates it before use

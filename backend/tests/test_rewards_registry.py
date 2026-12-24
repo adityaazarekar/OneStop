@@ -32,11 +32,11 @@ def test_iphone_17_pro_floor_earn_units_and_valuations():
     assert res_pop.is_estimate is True
     assert res_pop.conservative_value_inr < res_pop.typical_value_inr < res_pop.best_case_value_inr
 
-    # SBI Cashback 5% online capped at ₹5,000/month!
+    # SBI Cashback 5% online capped at ₹2,000 a bill since 1 April 2026
     sbi = find_program_for_card("SBI Cashback")
     assert sbi is not None
     res_sbi = calculate_intrinsic_reward(sbi, price, "jiomart")
-    assert res_sbi.guaranteed_cash_inr == Decimal("5000")
+    assert res_sbi.guaranteed_cash_inr == Decimal("2000")
     assert res_sbi.cap_applied is True
     assert res_sbi.is_guaranteed_cash is True
 

@@ -4,10 +4,12 @@ import {
   ExchangeComparisonResponse,
   PriceHistoryResponse,
   ProductDetails,
+  ProductOpinions,
   RecentProduct,
   RedemptionPreference,
   StoreRankingResult,
   VaultItem,
+  VendorReport,
 } from "./types";
 
 export const API_BASE = process.env.NEXT_PUBLIC_API_BASE || "http://localhost:8000/api/v1";
@@ -58,6 +60,16 @@ export async function compareOffers(params: {
   if (!res.ok) throw new Error("Failed to compare universal offers");
   return res.json();
 }
+
+async function post<T>(path: string, body: object): Promise<T> {
+  const res = await fetch(`${API_BASE}${path}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  if (!res.ok) throw new Error(`${path}: ${res.status}`);
+  return res.json();
+}
+
+export const checkVendor = (v: { name: string; url?: string; kind: "store" | "seller"; brand?: string }) => post<VendorReport>("/vendors/check", v);
+
+export const fetchOpinions = (title: string, brand: string) => post<ProductOpinions>("/products/opinions", { title, brand });
 
 export async function fetchCards(): Promise<CreditCard[]> {
   try {

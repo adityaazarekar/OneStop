@@ -1447,24 +1447,33 @@ async def product_price_history(
     return {"canonical_product_id": canonical_id, "days": days, "observations": history}
 
 
+def _every_card(db_cards: list[CreditCard]) -> list[dict]:
+    """Saved-card choices: the cards whose own rewards we know, then any credit or debit card of every bank."""
+    from app.pricing.offer_eligibility import ISSUERS
+    from app.pricing.rewards_registry import REWARD_PROGRAMS, find_program_for_card
+
+    ids = {p.program_id: str(c.id) for c in db_cards if (p := find_program_for_card(c.card_name, c.bank_name))}  # ids saved in wallets already
+    known = [
+        {"id": ids.get(p.program_id, p.program_id), "bank_name": p.bank_name, "card_name": p.card_name, "card_network": p.card_network,
+         "card_type": p.card_type, "any_card": False}
+        for p in REWARD_PROGRAMS
+    ]
+    other = [
+        {"id": str(c.id), "bank_name": c.bank_name, "card_name": c.card_name, "card_network": c.card_network, "card_type": "credit_card", "any_card": False}
+        for c in db_cards if find_program_for_card(c.card_name, c.bank_name) is None
+    ]
+    banks = [
+        {"id": f"any:{bank}:{kind}".lower().replace(" ", "-"), "bank_name": bank, "card_name": f"{bank} {kind} card", "card_network": "",
+         "card_type": f"{kind}_card", "any_card": True}
+        for bank in ISSUERS for kind in ("credit", "debit")
+    ]
+    return [*known, *other, *banks]
+
+
 @router.get("/cards")
 async def list_cards(session: AsyncSession = Depends(get_db)):
-    """List all seeded credit cards."""
-    result = await session.execute(select(CreditCard))
-    cards = result.scalars().all()
-    return [
-        {
-            "id": str(c.id),
-            "bank_name": c.bank_name,
-            "card_name": c.card_name,
-            "card_network": c.card_network,
-            "base_reward_pct": c.base_reward_pct,
-            "amazon_reward_pct": c.amazon_reward_pct,
-            "flipkart_reward_pct": c.flipkart_reward_pct,
-            "annual_fee": c.annual_fee,
-        }
-        for c in cards
-    ]
+    """Every card a shopper can save."""
+    return _every_card(list((await session.execute(select(CreditCard))).scalars()))
 
 
 @router.post("/vault/upload-invoice", response_model=VaultItemResponse)
@@ -1813,6 +1822,40 @@ async def get_rewards_programs():
     return {"programs": list_all_programs()}
 
 
+class VendorCheckRequest(BaseModel):
+    name: str = Field(min_length=2, max_length=120)
+    url: str = Field(default="", max_length=2000)
+    kind: Literal["store", "seller"] = "store"
+    brand: str = Field(default="", max_length=80)
+
+
+_vendor_slots = asyncio.Semaphore(4)
+
+
+@router.post("/vendors/check")
+async def vendor_check(req: VendorCheckRequest):
+    """Background check of one shop or marketplace seller, from public facts. Kept for two weeks."""
+    from app.seller.vendor import check_vendor
+    from app.services.shopping_discovery import extract_root_domain
+
+    domain = extract_root_domain(req.url) if req.kind == "store" and req.url.startswith("http") else ""
+    async with _vendor_slots:
+        return await check_vendor(req.name, "" if domain == "google.com" else domain, kind=req.kind, brand=req.brand)
+
+
+class ProductOpinionsRequest(BaseModel):
+    title: str = Field(min_length=4, max_length=400)
+    brand: str = Field(default="", max_length=80)
+
+
+@router.post("/products/opinions")
+async def product_opinions(req: ProductOpinionsRequest):
+    """What owners say about a product on public forums, each with a checked quote and a link."""
+    from app.seller.vendor import check_product
+
+    return await check_product(req.title, req.brand)
+
+
 @router.post("/compare-offers")
 async def compare_offers_universal(
     req: CompareOffersRequest,
@@ -1821,40 +1864,15 @@ async def compare_offers_universal(
     """Workstream 1 & 4: Compute Layer A merchant offers + Layer B card rewards for EVERY store row."""
     from app.discovery.gift_cards import live_gift_cards
     from app.discovery.offer_adapters import fetch_offers_for_store
-    from app.pricing.rewards_registry import REWARD_PROGRAMS
     from app.pricing.universal_calculator import (
         evaluate_store_offers,
         rank_stores_by_effective_price,
     )
 
-    # Load real DB cards + include extra registry programs (never marked owned unless requested)
-    db_cards = list((await session.execute(select(CreditCard))).scalars().all())
-    catalog: list[dict] = [
-        {
-            "id": str(c.id),
-            "card_name": c.card_name,
-            "bank_name": c.bank_name,
-            "card_network": c.card_network,
-            "card_type": "credit_card",
-        }
-        for c in db_cards
-    ]
-    seen_names = {c["card_name"].strip().lower() for c in catalog}
-    for p in REWARD_PROGRAMS:
-        if p.card_name.strip().lower() not in seen_names:
-            seen_names.add(p.card_name.strip().lower())
-            catalog.append(
-                {
-                    "id": p.program_id,
-                    "card_name": p.card_name,
-                    "bank_name": p.bank_name,
-                    "card_network": p.card_network,
-                    "card_type": p.card_type,
-                }
-            )
-
     # Resolve user_card_ids (accepts DB UUIDs OR card names / program IDs)
     requested_low = {s.strip().lower() for s in req.user_card_ids if s and s.strip()}
+    catalog = [c for c in _every_card(list((await session.execute(select(CreditCard))).scalars()))
+               if not c["any_card"] or c["id"] in requested_low]
     owned_names: list[str] = []
     for c in catalog:
         if c["id"].lower() in requested_low or c["card_name"].strip().lower() in requested_low:

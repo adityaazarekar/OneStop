@@ -10,7 +10,7 @@ from collections import Counter
 from datetime import date, datetime
 from decimal import ROUND_DOWN, Decimal
 from math import gcd
-from typing import Any, Literal
+from typing import Any, Callable, Literal, NamedTuple
 
 from pydantic import BaseModel, Field
 
@@ -48,6 +48,15 @@ class GiftCardRate(BaseModel):
     url: str = Field(default="", max_length=500, pattern=r"^(https://.*)?$")
 
 
+class CardReward(NamedTuple):
+    """What a card returns by itself on one payment, limits already counted."""
+    money: Decimal = ZERO             # cash, or balance to spend at that store
+    form: str = ""
+    note: str = ""
+    points: str = ""                  # "12,490 POPcoins"
+    points_value: int = 0             # what they are worth in rupees; shown, never taken off the price
+
+
 class WayToPay(BaseModel):
     kind: Kind
     label: str
@@ -63,6 +72,8 @@ class WayToPay(BaseModel):
     back_form: str | None = None
     back_when: str | None = None
     points_note: str | None = None
+    points: str = ""
+    points_value: int = 0
     steps: list[str] = Field(default_factory=list)
     conditions: list[str] = Field(default_factory=list)
     offer_text: str = ""
@@ -286,7 +297,8 @@ def build_ways_to_pay(
     price: Decimal,
     offers: list[UniversalOffer],
     owned_cards: list[dict[str, Any]],
-    own_card_rewards: dict[str, tuple[Decimal, str, str]] | None = None,
+    other_cards: list[dict[str, Any]] | None = None,
+    own_reward: Callable[[dict[str, Any], Decimal], CardReward] | None = None,
     card_pages: dict[str, str] | None = None,
     gift_cards: list[GiftCardRate] | None = None,
     product: dict[str, Any] | None = None,
@@ -296,10 +308,10 @@ def build_ways_to_pay(
     fee_label: str = "",
     today: date,
 ) -> WaysToPay:
-    """`own_card_rewards`: card name -> (money it returns on its own, form of that money, points note).
+    """`owned_cards`: cards the shopper saved. `other_cards`: every other card we know, shown as "with this card".
+    `own_reward`: what a card returns by itself on an amount paid.
     `card_pages`: card name -> the bank's own page with its reward terms."""
     product = {"brand": None, "category": None, "sku": None, "title": None, **(product or {})}
-    rewards = own_card_rewards or {}
     plain = WayToPay(kind="plain", label="Any payment method", usable=True, pay_now=_int(price), final=_int(price), saving=0,
                      steps=[f"Open {store_name} and check the item and seller.", f"Pay {fmt_inr(price)}."])
     ways: list[WayToPay] = []
@@ -337,34 +349,41 @@ def build_ways_to_pay(
                 label = f"{named.group(0)}{' UPI' if kind == 'upi' and 'upi' not in named.group(0).lower() else ''}"
             ways.append(_from_offer(o, price, kind=kind, label=label, usable=True, needs=None, store=store_name))
             continue
-    covered: set[str] = set()  # offers one of their own cards already gets
-    for card in owned_cards:
+    covered: set[str] = set()  # offers already shown on a card of their own, or on the one card they are for
+    for card, owned in [*((c, True) for c in owned_cards), *((c, False) for c in other_cards or [])]:
         name = str(card.get("card_name", ""))
+        needs = None if owned else name
         mine = [o for o in usable_offers if _kind(o) == "card" and is_card_eligible_for_offer(
             o, card_name=name, bank_name=str(card.get("bank_name", "")), card_network=str(card.get("card_network", "visa")),
             card_type=card.get("card_type", "credit_card")).eligible]
-        covered |= {o.offer_id for o in mine}
-        own, own_form, points = rewards.get(name, (ZERO, "", ""))
+        covered |= {o.offer_id for o in mine if owned or o.eligible_instruments.scope == "SPECIFIC_CARD_VARIANTS"}
+        full = own_reward(card, price) if own_reward else CardReward()
         candidates: list[WayToPay] = []
         for o in mine:
-            way = _from_offer(o, price, kind="card", label=name, usable=True, needs=None, store=store_name)
+            way = _from_offer(o, price, kind="card", label=name, usable=owned, needs=needs, store=store_name)
             # A store's offer for one named card is that card's own cashback at this store, so the two are not added.
-            if own > 0 and o.eligible_instruments.scope != "SPECIFIC_CARD_VARIANTS":
-                extra = _int(own * way.pay_now / price)
-                way = way.model_copy(update={
-                    "back_later": way.back_later + extra, "final": way.final - extra, "saving": way.saving + extra,
-                    "back_form": way.back_form or own_form, "conditions": [*way.conditions, f"Includes {fmt_inr(extra)} your card returns on its own"]})
+            if own_reward and o.eligible_instruments.scope != "SPECIFIC_CARD_VARIANTS":
+                own = own_reward(card, Decimal(way.pay_now))  # on what is really charged, so a limit counts once
+                way = way.model_copy(update={"points_note": own.note or None, "points": own.points, "points_value": own.points_value})
+                if (extra := _int(own.money)) > 0:
+                    way = way.model_copy(update={
+                        "back_later": way.back_later + extra, "final": way.final - extra, "saving": way.saving + extra,
+                        "back_form": way.back_form or own.form, "steps": [*way.steps, f"{fmt_inr(extra)} comes back as {own.form}."],
+                        "conditions": [*way.conditions, f"Includes {fmt_inr(extra)} the card returns on its own"]})
             candidates.append(way)
-        if own > 0 and not any(o.eligible_instruments.scope == "SPECIFIC_CARD_VARIANTS" for o in mine):
+        if full.money > 0 and not any(o.eligible_instruments.scope == "SPECIFIC_CARD_VARIANTS" for o in mine):
+            back = _int(full.money)
             candidates.append(plain.model_copy(update={
-                "kind": "card", "label": name, "back_later": _int(own), "final": _int(price - own), "saving": _int(own),
-                "back_form": own_form, "steps": [plain.steps[0], f"Pay {fmt_inr(price)} with {name}.", f"{fmt_inr(own)} comes back as {own_form}."],
-                "conditions": ["From your card's own reward rules, which have monthly limits"]}))
-        if not candidates and points:
-            candidates.append(plain.model_copy(update={"kind": "card", "label": name, "steps": [plain.steps[0], f"Pay {fmt_inr(price)} with {name}."]}))
+                "kind": "card", "label": name, "usable": owned, "needs": needs, "back_later": back, "final": plain.final - back, "saving": back,
+                "back_form": full.form, "points_note": full.note or None,
+                "steps": [plain.steps[0], f"Pay {fmt_inr(price)} with {name}.", f"{fmt_inr(back)} comes back as {full.form}."],
+                "conditions": ["From the card's own reward rules. Money you already earned this month counts towards its limit"]}))
+        if not candidates and full.points:
+            candidates.append(plain.model_copy(update={
+                "kind": "card", "label": name, "usable": owned, "needs": needs, "points_note": full.note, "points": full.points,
+                "points_value": full.points_value, "steps": [plain.steps[0], f"Pay {fmt_inr(price)} with {name}."]}))
         if candidates:
-            ways.append(min(candidates, key=lambda w: (w.final, w.pay_now)).model_copy(
-                update={"points_note": points or None, "card_types": [card.get("card_type", "credit_card")]}))
+            ways.append(min(candidates, key=lambda w: (w.final, w.pay_now)).model_copy(update={"card_types": [card.get("card_type", "credit_card")]}))
 
     for o in usable_offers:
         if _kind(o) == "card" and o.offer_id not in covered:
@@ -385,9 +404,9 @@ def build_ways_to_pay(
 
     pages = {_card_words(name): url for name, url in (card_pages or {}).items()}
     ways = [w.model_copy(update={"card_url": pages.get(_card_words(w.label), "")}) if w.kind == "card" else w for w in ways]
-    order = lambda w: (w.final, w.pay_now, not w.usable)  # noqa: E731
+    order = lambda w: (w.final, w.pay_now, not w.usable, -w.points_value)  # noqa: E731
     ways = sorted([*_distinct(ways), plain], key=order)
-    best = min((w for w in ways if w.usable), key=lambda w: (w.final, w.pay_now, w.points_note is None))
+    best = min((w for w in ways if w.usable), key=lambda w: (w.final, w.pay_now, -w.points_value))
     better = next((w for w in ways if not w.usable and not w.in_store and w.final < best.final), None)
     if any(w.kind == "upi" for w in ways):
         upi_note = None

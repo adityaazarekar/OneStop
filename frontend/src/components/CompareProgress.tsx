@@ -17,6 +17,7 @@ export type StoreStatus =
   | "not_available"
   | "blocked"
   | "open_to_confirm"
+  | "listed"
   | "timeout";
 
 export interface StoreProgress {
@@ -50,8 +51,9 @@ const STATUS_TEXT: Record<StoreStatus, string> = {
   not_a_store: "Not a store",
   no_price: "No price shown",
   not_available: "Not sold here",
-  blocked: "Refused our check",
+  blocked: "Couldn't check",
   open_to_confirm: "Open to confirm",
+  listed: "Listed on Google",
   timeout: "Too slow",
 };
 
@@ -83,7 +85,7 @@ export function CompareProgress({ phase, stores, elapsedMs, onRetry }: Props) {
             <li key={`${s.quick}-${s.domain}`} className="flex min-h-[40px] items-center gap-2.5 border-b border-border text-[13px]">
               <BrandMark name={s.label} url={`https://${s.domain}`} size="sm" />
               <span className="min-w-0 flex-1 truncate font-medium">{s.label}</span>
-              <span className={`money ${s.status === "found" ? "font-semibold text-save" : "text-muted"}`}>{s.status === "found" && s.price ? formatINR(s.price) : STATUS_TEXT[s.status]}</span>
+              <span className={`money ${s.status === "found" ? "font-semibold text-save" : "text-muted"}`}>{(s.status === "found" || s.status === "listed") && s.price ? formatINR(s.price) : STATUS_TEXT[s.status]}</span>
             </li>
           ))}
         </ul>

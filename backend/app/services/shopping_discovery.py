@@ -26,20 +26,23 @@ import httpx
 import redis.asyncio as aioredis
 
 from app.config import settings
+from app.discovery.google import ask_google, compact, read_shopping, same_shop
 from app.discovery.domain_reputation import learned_status, refresh_snapshot
 from app.discovery.quick_stores import added_words
+from app.fetch.guards import is_shopper_only
+from app.matching.model_codes import codes_from_short_form, relation
 from app.discovery.store_adapters import (
     AdapterOutcome,
     QueryBundle,
-    REGIONAL_AND_CATEGORY_STORES,
     build_query_bundle,
     run_direct_store_adapters,
 )
 from app.discovery.availability import Availability, check_availability
-from app.discovery.store_search import search_stores
+
 from app.discovery.variant_switch import pick_variant
-from app.matching.live_gate import gate_live_candidate, title_variant_alignment
-from app.matching.variant_comparison import compare_normalized_listings
+from app.matching.live_gate import USED_GOODS_SELLERS, gate_live_candidate, title_variant_alignment
+from app.matching.spec_builder import build_variant_spec
+from app.matching.variant_comparison import BIG_SCREEN_INCHES, compare_normalized_listings
 from app.matching.shadow import log_shadow_decision
 from app.schemas.extraction import (
     ProductCard,
@@ -81,6 +84,7 @@ DISCOVERY_CACHE_TTL_SECONDS = 6 * 60 * 60  # 6 hours
 DISCOVERY_BUDGET_SECONDS = 40.0
 # One slow store must not hold its progress chip until the whole budget runs out
 PER_STORE_TIMEOUT_SECONDS = 25.0
+CARD_FIRST_WAIT_SECONDS = 2.5  # searching with the right words is worth more than starting at once
 # The page stops waiting here and shows what it has; slower stores still join when they finish
 CARD_WAIT_SECONDS = 3.0  # longest an exact match waits for the product's own name
 OWN_PAGE_WAIT_SECONDS = 4.0
@@ -135,13 +139,15 @@ def build_normalized_query(payload: ClientPayload) -> str:
 
 
 # Storefronts for other countries quote other currencies (amazon.ae lists dirhams, not rupees)
-FOREIGN_TLDS = {"ae", "au", "bd", "bh", "ca", "cn", "de", "es", "fr", "ie", "it", "jp", "kw", "lk", "my", "nl", "np", "nz", "om", "pk", "qa", "sa", "sg", "uk", "us", "za"}
+HOME_ENDINGS = {"in", "co", "io", "ai", "me", "tv", "cc"}  # two letters, yet no other country's shops
+MAX_GOOGLE_MERCHANTS = 12
 USD_HOSTS = {"amazon.com", "ebay.com", "walmart.com", "target.com", "bestbuy.com", "aliexpress.com"}
 
 
 def _is_foreign_store(host: str) -> bool:
     host = host.lower().removeprefix("www.")
-    return host.rsplit(".", 1)[-1] in FOREIGN_TLDS or host in USD_HOSTS
+    ending = host.rsplit(".", 1)[-1]
+    return (len(ending) == 2 and ending not in HOME_ENDINGS) or host in USD_HOSTS
 
 
 def _is_candidate_shopping_url(url: str, current_domain: str) -> bool:
@@ -167,7 +173,7 @@ def _is_candidate_shopping_url(url: str, current_domain: str) -> bool:
 
 def _candidate_quality_score(
     cand: dict[str, Any], brand: str | None = None, model_codes: set[str] | None = None, query: str = ""
-) -> tuple[int, int]:
+) -> tuple[int, float, int]:
     """
     Zero-Whitelist Universal Candidate Scoring (NO famous-site bias):
     Rewards:
@@ -188,6 +194,7 @@ def _candidate_quality_score(
             score += 50
 
     # Same store often has several variants: prefer the URL whose title states our variant
+    score += {"same": 200, "variant": 80, "pack": 40}.get(cand.get("_verdict") or "", 0)
     align = cand.get("_variant_align", 0)
     score += -60 if align < 0 else min(align, 3) * 15
 
@@ -211,8 +218,10 @@ def _candidate_quality_score(
     # A sibling model (Pro, Neo...) is only worth a slot when the store offers nothing closer
     if query and sibling_model_tier(query, cand.get("title", "")):
         score -= 100
+    # Several pages of one store sell the same product: the cheaper one is the one to show
+    price = cand["_payload"].listed_price if cand.get("_payload") else None
     is_major_marketplace = 1 if dom in ("amazon.in", "flipkart.com") else 0
-    return (-score, is_major_marketplace)
+    return (-score, price or float("inf"), is_major_marketplace)
 
 
 def extract_root_domain(url: str) -> str:
@@ -353,6 +362,56 @@ async def _query_searxng(
         return []
 
 
+_DELIVERY_APP_KEYS = ("zepto", "blinkit", "instamart", "bigbasket")
+_STATED_PRICE_RE = re.compile(r"\b(?:at|for|only|price|online)\s*:?\s*(?:is\s*)?(?:₹|Rs\.?|INR)\s*([0-9][0-9,]*)", re.I)
+
+
+def sold_in_minutes(payload: ClientPayload, category: str) -> bool:
+    """Worth looking for on 10-minute delivery apps."""
+    return detect_retailer_key(payload.url or "") in _DELIVERY_APP_KEYS or (
+        category in ("grocery", "beauty", "home", "other") and (payload.listed_price or 0) <= 5000)
+
+
+def google_price(url: str, snippet: str) -> Any:
+    """The price in a Google result. For a store we never open it must be stated as such ("at ₹205 on Zepto"):
+    a loose number there is often the MRP or another pack."""
+    if m := _STATED_PRICE_RE.search(snippet or ""):
+        return parse_price_decimal(m.group(1))
+    if is_shopper_only(url):
+        return None
+    m = re.search(r"(?:₹|Rs\.?|INR)\s*([0-9][0-9,]{2,7})", snippet or "")
+    return parse_price_decimal(m.group(1)) if m else None
+
+
+def with_maker(title: str, url: str, brand: str | None) -> str:
+    """A maker's own shop leaves its name out of titles: "Chicken Curry Cut" on licious.in is "Licious Chicken Curry Cut"."""
+    host = re.sub(r"[^a-z0-9]", "", (urlparse(url).hostname or "").lower())
+    own = re.sub(r"[^a-z0-9]", "", (brand or "").lower())
+    return f"{brand} {title}" if title and own and own in host and brand.lower() not in title.lower() else title
+
+
+def other_pack(title: str, wanted: str) -> str | None:
+    """"combo" or "large pack" when the shopper's product is not sold as one."""
+    m = re.search(r"\b(?:combo|(?:value|large|family|saver|jumbo|mega|super|economy|party|trial)\s+pack)\b", title or "", re.I)
+    return m.group(0).lower() if m and m.group(0).lower() not in (wanted or "").lower() else None
+
+
+def full_title(title: str, snippet: str) -> str:
+    """Google cuts long titles ("... Skinless 450g ..."), which can hide that a page sells a combo. The snippet has the name in full."""
+    start = re.sub(r"\s*(?:\.\.\.|…)\s*$", "", title or "")
+    if start == title or len(start) < 12:
+        return title
+    name = re.search(rf"{re.escape(start)}.*?(?=\s+online\b|\s+at\s+(?:₹|Rs|best)|\s+by\s|[|:]|\. |\s*(?:\.\.\.|…)|$)", snippet or "", re.I)
+    return name.group(0).strip() if name else title
+
+
+def google_title(title: str) -> str:
+    """"Buy Licious Curry Cut Online - Instamart" -> "Licious Curry Cut"."""
+    title = re.sub(r"\s*[|\-–—]\s*(?:Instamart|Zepto|Blinkit|BigBasket|Swiggy)\s*$", "", title or "", flags=re.I)
+    title = re.sub(r"^\s*(?:Buy|Order)\s+|\s*[-–|]\s*Buy\s+at\s+₹.*$", "", title, flags=re.I)
+    return re.sub(r"\s+(?:Online(?:\s+at\s+.*)?|Price in India.*|\.\.\.)\s*$", "", title, flags=re.I).strip()
+
+
 async def _query_serper_organic(
     payload: ClientPayload, query: str, qb: QueryBundle | None = None, on_hits=None
 ) -> list[dict[str, Any]]:
@@ -363,54 +422,48 @@ async def _query_serper_organic(
     bundle = qb or build_query_bundle(payload)
     # Note: Free Serper accounts reject `site:... OR site:...` with HTTP 400 ("Query pattern not allowed").
     candidate_queries: list[str] = [
-        f"{bundle.full_variant} buy online India",
-        f"{bundle.core_model} price India",
+        f"{bundle.identifiers[0]} price India" if bundle.identifiers else f"{bundle.full_variant} buy online India",
+        f"{bundle.model_and_spec} price India",
     ]
-    if bundle.identifiers:
-        candidate_queries.append(f"{bundle.identifiers[0]} India")
-    elif bundle.model_and_spec != bundle.full_variant:
-        candidate_queries.append(f"{bundle.model_and_spec} online India")
-    else:
-        candidate_queries.append(f"{query} buy online India")
+    if sold_in_minutes(payload, bundle.category):
+        # Google lists the exact page and price on apps that let only shoppers in
+        candidate_queries.insert(0, f"{bundle.model_and_spec} blinkit zepto instamart bigbasket price")
+    candidate_queries.append(f"{bundle.full_variant} buy online India")
 
     queries = list(dict.fromkeys(q.strip() for q in candidate_queries if q.strip()))
-    queries = queries[: max(0, settings.max_serper_credits_per_product)]
+    queries = queries[: max(0, settings.max_serper_credits_per_product - 1)]  # the last one finds merchants' own pages
     out: list[dict[str, Any]] = []
 
-    async def one(client: httpx.AsyncClient, q: str) -> None:
-        try:
-            resp = await client.post(
-                "https://google.serper.dev/search",
-                headers={"X-API-KEY": settings.serper_api_key, "Content-Type": "application/json"},
-                json={"q": q, "gl": "in", "hl": "en", "num": 15},
-            )
-            if resp.status_code != 200:
-                logger.warning("Serper search returned %s", resp.status_code)
-                return
-            found: list[dict[str, Any]] = []
-            for item in resp.json().get("organic") or []:
-                snippet = item.get("snippet", "") or ""
-                rich_price = parse_price_decimal(item.get("price")) or parse_price_decimal(
-                    (re.search(r"(?:₹|Rs\.?|INR)\s*([0-9][0-9,]{2,7})", snippet) or [None, None])[1]
-                )
-                found.append(
-                    {
-                        "url": item.get("link", ""),
-                        "title": item.get("title", ""),
-                        "snippet": snippet,
-                        "price_hint": rich_price,
-                        "source": "serper",
-                    }
-                )
-            out.extend(found)
-            if on_hits:
-                on_hits(found)
-        except Exception as exc:
-            logger.warning("Serper search failed: %s", exc)
+    async def one(q: str) -> None:
+        found = await _google_pages(q)
+        out.extend(found)
+        if on_hits:
+            on_hits(found)
 
-    async with httpx.AsyncClient(timeout=10.0) as client:
-        await asyncio.gather(*(one(client, q) for q in queries))
+    await asyncio.gather(*(one(q) for q in queries))
     return list({h["url"]: h for h in out if h["url"]}.values())
+
+
+async def _google_pages(query: str) -> list[dict[str, Any]]:
+    found: list[dict[str, Any]] = []
+    for item in (await ask_google("search", query)).get("organic") or []:
+        snippet, link = item.get("snippet") or "", item.get("link") or ""
+        found.append({
+            "url": link,
+            "title": full_title(item.get("title") or "", snippet),
+            "snippet": snippet,
+            "price_hint": parse_price_decimal(item.get("price")) or google_price(link, snippet),
+            "source": "serper",
+        })
+    return [h for h in found if h["url"]]
+
+
+async def _merchants_on_google(payload: ClientPayload, qb: QueryBundle) -> list[dict[str, Any]]:
+    """Every Indian merchant Google Shopping lists for this product, with its price: no list of stores needed."""
+    answer = await ask_google("shopping", " ".join(filter(None, (
+        qb.identifiers[0] if qb.identifiers else qb.model_and_spec, qb.category == "grocery" and payload.variant_specs.get("volume")))))
+    return [lead for lead in read_shopping(answer) if _plausible(lead["price"], payload.listed_price)
+            and not is_blocked_non_retailer_domain(lead["merchant"]) and not any(u in compact(lead["merchant"]) for u in USED_GOODS_SELLERS)]
 
 
 async def _query_serper_shopping(query: str, max_results: int = 30) -> list[dict[str, Any]]:
@@ -530,7 +583,7 @@ def select_diverse_candidates(
         if not dom or dom == cur_root:
             continue
         # Drop a conflicting hit before the one-page-per-store pick, so a store's right page is not lost to it
-        if source_payload is not None:
+        if source_payload is not None and not hit.get("_verdict"):
             # A hit carrying the product's own name is judged by it, not by the marketing words of our title
             wanted = source_payload
             if hit.get("_names_card"):
@@ -699,9 +752,8 @@ async def discover_stores(
                 pass
 
     # Pincode is in the key: store-search prices depend on where the order is delivered
-    qb = build_query_bundle(payload)
     key_src = "|".join((query.lower(), payload.retailer, payload.title.lower(), payload.pincode or ""))
-    cache_key = f"discover:v20:{hashlib.sha256(key_src.encode()).hexdigest()}"
+    cache_key = f"discover:v27:{hashlib.sha256(key_src.encode()).hexdigest()}"
     r = redis_client or await _get_redis()
     if r is not None:
         try:
@@ -739,12 +791,13 @@ async def discover_stores(
     payload = payload.model_copy(update={"variant_specs": dict(payload.variant_specs or {})})
     own_page_task: asyncio.Task | None = None  # started only when a store states something our page left out
     await refresh_snapshot()  # learned allow/deny list, at most every few minutes
-    await _emit("searching", {"message": f"Searching stores for {qb.full_variant or query}"})
     current_domain = extract_domain(payload.url)
     clean_brand = extract_clean_brand(payload.brand, payload.title, domain=payload.url)
     target_codes = extract_model_codes(payload.title)
     # The product's own name, read from the title by the model. Searches start without it.
     card_task = asyncio.create_task((await get_llm_parser()).product_card(payload.title or ""))
+
+    await asyncio.wait({card_task}, timeout=CARD_FIRST_WAIT_SECONDS)
 
     def _card() -> ProductCard | None:
         done = card_task.done() and not card_task.cancelled() and not card_task.exception()
@@ -755,7 +808,15 @@ async def discover_stores(
         name = (card.model_name or card.model_number or "") if card else ""
         return " ".join(dict.fromkeys(f"{clean_brand or ''} {name}".split())) if name else ""
 
+    qb = build_query_bundle(payload, _card())
+    payload.variant_specs["shelf"] = qb.category
+    if str(payload.variant_specs.get("volume") or "").endswith("g") and qb.category not in ("grocery", "beauty", "home", "other"):
+        if not extract_variant_specs_from_title(payload.title).get("volume"):
+            payload.variant_specs.pop("volume")  # a lens aperture or the item's own weight, saved as a quantity
+    await _emit("searching", {"message": f"Searching stores for {qb.full_variant or query}"})
+
     quotes: list[CompetitorQuote] = []
+    other_models: list[tuple[CompetitorQuote, dict[str, str]]] = []  # shown only when nothing closer exists
     quote_by_domain: dict[str, CompetitorQuote] = {}
     confirm_links: list[ConfirmLink] = []
     status_by_domain: dict[str, StoreCheckStatus] = {}
@@ -791,7 +852,7 @@ async def discover_stores(
         url = cand["url"]
         dom = store["domain"]
         earlier = quote_by_domain.get(dom)  # set when a better page of the same store is checked afterwards
-        hit_title = cand.get("title") or ""
+        hit_title = with_maker(google_title(cand.get("title") or ""), url, clean_brand)
         url_codes = _codes_in(urlparse(url).path, hit_title)
 
         async def _done(
@@ -822,37 +883,47 @@ async def discover_stores(
             await _emit("store_checking", store)
         if cand.get("_payload") is not None:  # the store's own search already gave title, price and stock
             extracted, tier_info = cand["_payload"], "tier0_store_search"
+        elif is_shopper_only(url):
+            extracted, tier_info = None, "refused:shoppers_only"
         else:
             extracted, tier_info = await _extract_store_page(url, allow_tier2=idx < MAX_BROWSER_STORES, redis_client=r)
 
+        if extracted is not None and str(extracted.variant_specs.get("volume") or "").endswith("g") and (
+                extracted.variant_specs.get("ram_gb") or extracted.variant_specs.get("storage_gb")):
+            extracted.variant_specs.pop("volume")  # what the laptop itself weighs
         if extracted is not None and not _plausible(extracted.listed_price, payload.listed_price, slack=2.5):
             extracted = extracted.model_copy(update={
                 "listed_price": None, "mrp": None, "variant_specs": {**(extracted.variant_specs or {}), "price_unconfirmed": True}})
         unconfirmed_configurator = bool(
             extracted is not None and (extracted.variant_specs or {}).get("price_unconfirmed")
         )
-        # CSR regional storefront fallback: organic lead names the exact product page, but static fetch read no price
+        # The page cannot be read (its price needs a browser, or the store lets only shoppers in), but Google's
+        # result names the product. Show it with Google's price, marked as such; it never wins.
+        # Some shops title every page with their own name; Google's result still names the product
+        if extracted is not None and hit_title and not shares_product_words(payload, "", extracted.title) and shares_product_words(payload, "", hit_title):
+            extracted = extracted.model_copy(update={"title": google_title(hit_title)[:300]})
+        hint_dec = cand.get("price_hint")
+        hint_val = float(hint_dec) if hint_dec and float(hint_dec) > 0 else None
+        if not _plausible(hint_val, payload.listed_price, slack=0.75):
+            hint_val = None
         if (
             extracted is None
-            and tier_info == "extraction_failed"
+            and tier_info.startswith(("extraction_failed", "blocked:", "circuit_open:", "robots_disallowed", "refused:", "error:"))
             and hit_title
+            and (hint_val or not tier_info.startswith("extraction_failed"))  # a page we did read, without any price, sells nothing
             and not title_conflicts(payload, url, hit_title)
             and shares_product_words(payload, url, hit_title)
         ):
-            hint_dec = cand.get("price_hint")
-            hint_val = float(hint_dec) if hint_dec and float(hint_dec) > 0 else None
-            if not _plausible(hint_val, payload.listed_price):
-                hint_val = None
             extracted = ClientPayload(
                 retailer=detect_retailer_key(url),
                 url=url,
-                title=strip_store_name(hit_title, url)[:300],
+                title=google_title(strip_store_name(hit_title, url))[:300],
                 brand=clean_brand,
                 listed_price=hint_val,
                 pincode=payload.pincode,
                 in_stock=True,
                 variant_specs={
-                    **extract_variant_specs_from_title(f"{hit_title} {urlparse(url).path}"),
+                    **extract_variant_specs_from_title(f"{hit_title} {cand.get('snippet') or ''} {urlparse(url).path}"),
                     "extraction_tier": "tier_lead_unconfirmed",
                     "price_unconfirmed": True,
                 },
@@ -901,7 +972,8 @@ async def discover_stores(
             if target_codes and model_codes_match(target_codes, page_codes):
                 decision = _classify(f"{max(target_codes, key=len).upper()} {extracted.title}")
         by_name = False
-        if not decision.accepted or decision.bucket in ("rejected", "variant_mismatch"):
+        twin = any(b.startswith("Model: ") for b in decision.variant_diff_badges)
+        if not twin and (not decision.accepted or decision.bucket in ("rejected", "variant_mismatch")):
             # Words around the name ("... Double Shot Keycaps, 1.5m Cable") can make our title look like another
             # product. Compare again by the name alone; that shows the store but never lets it win.
             await asyncio.wait({card_task}, timeout=CARD_WAIT_SECONDS)
@@ -909,6 +981,11 @@ async def discover_stores(
                 again = _classify(extracted.title, _card_title())
                 if again.accepted and again.bucket not in ("rejected", "variant_mismatch"):
                     decision, by_name = again, True
+        # The rules misread many titles ("NU870 139.7 cm (55 inch)" names no television). When the model recognised the
+        # product, show it as unconfirmed, unless the model numbers say otherwise. It still cannot win that way.
+        if cand.get("_verdict") and (not decision.accepted or decision.bucket == "rejected") and relation(
+                target_codes, set(extracted.variant_specs.get("model_codes") or []) | _codes_in(extracted.title) | url_codes) != "different":
+            decision = decision.model_copy(update={"accepted": True, "bucket": "unverified", "reject_reason": "", "match_score": 70.0})
         asyncio.create_task(log_shadow_decision(
             payload, extracted,
             legacy_bucket=decision.bucket, legacy_accepted=decision.accepted, tier_info=tier_info,
@@ -942,6 +1019,19 @@ async def discover_stores(
             return
 
         no_price = not extracted.listed_price or (extracted.variant_specs or {}).get("price_unconfirmed")
+        if not extracted.listed_price and target_codes and not cand.get("_verdict") and not relation(
+                target_codes, set(extracted.variant_specs.get("model_codes") or []) | _codes_in(extracted.title) | url_codes):
+            rejected_count += 1  # a maker's page about the whole series
+            await _done("not_same_model", "NOT_LISTED", "Page names no model and no price")
+            return
+        if no_price and any(re.search(r"^(?:Quantity|Pack): .+ \(you picked ", b) for b in gate.badges):
+            rejected_count += 1  # another pack without a price cannot even be compared
+            await _done("not_same_model", "NOT_LISTED", "Sells another pack")
+            return
+        if no_price and other_pack(f"{extracted.title} {hit_title}", payload.title):
+            rejected_count += 1
+            await _done("not_same_model", "NOT_LISTED", "Sells another pack")
+            return
         if no_price and any(b.startswith("Different model") for b in compare_normalized_listings(payload, extracted).diff_chips):
             rejected_count += 1  # another model without a price (often a news page) helps nobody
             await _done("not_same_model", "NOT_LISTED", "Different model")
@@ -983,16 +1073,25 @@ async def discover_stores(
             if by_name:
                 final_bucket = "unverified"
                 badges.append(f"Matched by model name ({card.model_name or card.model_number})")
-            elif names_card(card, extracted.title, urlparse(extracted.url).path, hit_title, extracted.sku) is False:
+            elif not relation(target_codes, set(extracted.variant_specs.get("model_codes") or []) | _codes_in(extracted.title)) == "same" and names_card(card, extracted.title, urlparse(extracted.url).path, hit_title, extracted.sku) is False:
                 final_bucket = "unverified"
                 badges.append(f"Model name not confirmed ({card.model_name or card.model_number})")
-            elif all_sizes_read and (added := added_words(extracted.title, payload.title)):
+            elif (all_sizes_read or (qb.category in ("grocery", "beauty") and not cand.get("_verdict"))) and (
+                    added := added_words(extracted.title, payload.title)):
                 final_bucket = "unverified"
                 badges.append(f"Name adds \"{' '.join(added)}\"")
+        if pack := other_pack(f"{extracted.title} {hit_title}", payload.title):
+            final_bucket = "variant_mismatch"
+            badges.insert(0, f"Sold as a {pack}")
+        if final_bucket == "unverified" and not badges and (not unconfirmed_configurator or cand.get("_verdict") == "variant"):
+            badges.append("Name differs, check it is the same")
         if unconfirmed_configurator and not extracted.listed_price and "Open the store to see its price" not in badges:
             badges.append("Open the store to see its price")
         elif unconfirmed_configurator and extracted.listed_price and "Price seen in search results only" not in badges:
             badges.append("Price seen in search results only")
+
+        if any(b.startswith("Quantity: ") for b in badges):
+            badges = [b for b in badges if not re.fullmatch(r"[\d.]+(?:G|KG|ML|L)", b)]  # said twice
 
         from app.matching.variant_comparison import enrich_candidate_quote_comparison
 
@@ -1007,7 +1106,18 @@ async def discover_stores(
             price_unconfirmed=unconfirmed_configurator,
         )
         quote = enrich_candidate_quote_comparison(payload, extracted, quote).model_copy(
-            update={"stock_confirmed": stock_confirmed, "stock_note": stock_note})
+            update={"stock_confirmed": stock_confirmed, "stock_note": stock_note,
+                    "price_source": "google" if tier_info == "tier_lead_unconfirmed" else None,
+                    "unit_price_label": _unit_price(extracted, qb.category)})
+        if _other_screen(quote):
+            rejected_count += 1
+            await _done("not_same_model", "NOT_LISTED", "Sells another screen size")
+            return
+        if _is_other_model(quote):
+            rejected_count += 1
+            other_models.append((quote, store))
+            await _done("not_same_model", "NOT_LISTED", "Sells another model, not yours")
+            return
         # Appended here (not after gather) so a slow store cannot discard the finished ones
         if earlier is not None:
             if _quote_rank(quote) <= _quote_rank(earlier):
@@ -1042,12 +1152,57 @@ async def discover_stores(
     tasks: dict[asyncio.Task, tuple[dict[str, Any], dict[str, str]]] = {}
     started: dict[str, tuple[asyncio.Task, str]] = {}
     combined: list[dict[str, Any]] = []
+    leads: list[dict[str, Any]] = []  # merchants in Google Shopping, with their prices
     adapter_outcomes: dict[str, Any] = {}
     announced: list[dict[str, str]] = []
 
-    def _pick(limit: int) -> list[dict[str, Any]]:
+    wanted_words = set(re.findall(r"[a-z0-9]+", f"{payload.title} {qb.full_variant}".lower()))
+
+    def _likeness(h: dict[str, Any]) -> float:
+        """Closest titles first, so a store's right page is among the few that are judged."""
+        words = set(re.findall(r"[a-z0-9]+", (h.get("title") or "").lower()))
+        try:
+            align = title_variant_alignment(payload, h.get("url", ""), h.get("title") or "")
+        except Exception:
+            align = 0
+        return -(len(words & wanted_words) / (len(words) + 4) + align * 0.5)
+
+    async def _judge() -> None:
+        """Mark every found listing as the same product, another version, or neither."""
+        listed = []
+        for h in _judgeable(combined, current_domain, _likeness):
+            # Model numbers in both titles settle it without asking
+            title = re.sub(r"[/_.()\[\]]", " ", h.get("title") or "")
+            theirs = extract_model_codes(title) or codes_from_short_form(
+                target_codes, title, extract_variant_specs_from_title(title).get("screen_size_inches"))
+            by_code = relation(target_codes, theirs)
+            if "_verdict" not in h and not by_code and not _has_brand(h, clean_brand):
+                h["_verdict"] = ""
+            elif by_code and "_verdict" not in h and not (h.get("_payload") and not _plausible(h["_payload"].listed_price, payload.listed_price)):
+                h["_verdict"] = {"same": "same", "twin": "variant"}.get(by_code, "")
+            elif "_verdict" not in h:
+                listed.append(h)
+        for h in combined:  # beyond each store's closest few
+            if not any(h is x for x in listed):
+                h.setdefault("_verdict", "")
+        listed = listed[:40]
+        if not listed:
+            return
+        details = [str(v) for v in (qb.full_variant.replace(qb.core_model, "").strip(), payload.variant_specs.get("volume")) if v]
+        wanted = f"{payload.title}" + (f" ({', '.join(details)})" if details else "") + (
+            f", ₹{payload.listed_price:,.0f}" if payload.listed_price else "")
+        found = await (await get_llm_parser()).judge_listings(wanted, [_listing_line(h, clean_brand) for h in listed])
+        for i, h in enumerate(listed, 1):
+            if found is not None:
+                h["_verdict"] = {"S": "same", "V": "variant"}.get(found.root.get(str(i), "X"), "")
+                if h["_verdict"] and other_pack(h.get("title") or "", payload.title):
+                    h["_verdict"] = "pack"
+            elif not _names_product(h, qb):  # no answer: be strict, a missing store is better than a wrong product
+                h["_verdict"] = ""
+
+    def _pick(limit: int, hits: list[dict[str, Any]]) -> list[dict[str, Any]]:
         return select_diverse_candidates(
-            combined,
+            [h for h in hits if h.get("_verdict") != ""],
             current_domain,
             brand=clean_brand,
             max_stores=limit,
@@ -1056,13 +1211,37 @@ async def discover_stores(
             query=payload.title,
         )
 
-    def _start(hits: list[dict[str, Any]]) -> None:
+    def _collect(hits: list[dict[str, Any]]) -> None:
         combined.extend(hits)
+        if not any(payload.variant_specs.get(k) for k in ("volume", "unit_size")):
+            # A delivery app's page often leaves the weight out of its title; Google's line about that page has it
+            own = next((h for h in hits if _same_page(h.get("url"), payload.url)), None)
+            stated = own and re.search(r"net\s+(?:quantity|weight|qty)[^0-9]{0,6}(\d[\d.]*\s*\w+)", own.get("snippet") or "", re.I)
+            if stated and (weight := extract_variant_specs_from_title(stated.group(1)).get("volume")):
+                payload.variant_specs["volume"] = weight
+
+    def _certain(hit: dict[str, Any]) -> bool:
+        """The rules alone confirm this title as the exact product, so its page can be opened at once."""
+        title = hit.get("title") or ""
+        found = hit.get("_payload") or ClientPayload(retailer=detect_retailer_key(hit.get("url", "")), url=hit.get("url", ""),
+                                                      title=title, listed_price=payload.listed_price)
+        decision = classify_store_candidate(
+            payload.title, title, target_brand=payload.brand, target_specs=payload.variant_specs,
+            candidate_specs=found.variant_specs, candidate_price=found.listed_price or payload.listed_price,
+            reference_median_price=payload.listed_price, in_stock=True, retailer_key=found.retailer)
+        if not title or decision.bucket not in ("exact_match", "lesser_known_store") or not _is_candidate_shopping_url(hit.get("url", ""), current_domain):
+            return False
+        # An extra word can be another product ("Tata Tea Chakra Gold"), unless the model number is the same
+        if relation(target_codes, _codes_in(title)) != "same" and added_words(title, payload.title):
+            return False
+        return gate_live_candidate(payload, found, legacy_bucket=decision.bucket).bucket in ("exact_match", "lesser_known_store")
+
+    def _start(hits: list[dict[str, Any]]) -> None:
         if _card_title():
-            for h in combined:
+            for h in hits:
                 if "_names_card" not in h:
                     h["_names_card"] = _card_title() if names_card(_card(), h.get("title"), h.get("url")) else ""
-        for cand in _pick(max_stores):
+        for cand in _pick(max_stores, hits):
             dom = extract_root_domain(cand["url"])
             if dom in started or len(started) >= max_stores:
                 continue
@@ -1071,6 +1250,10 @@ async def discover_stores(
             started[dom] = (task, cand["url"])
             tasks[task] = (cand, store)
             announced.append(store)
+
+    def _arrive(hits: list[dict[str, Any]]) -> None:
+        _collect(hits)
+        _start([h for h in hits if _certain(h)])  # the others wait until the model has sorted them
 
     async def _announce() -> None:
         if announced:
@@ -1105,11 +1288,10 @@ async def discover_stores(
     async def _search_by_name() -> list[dict[str, Any]]:
         """Search again by the product's own name when the first searches did not use it."""
         card = await card_task
-        name = card and (card.model_name or card.model_number)
-        if not name or names_card(card, qb.core_model, *qb.identifiers):
+        named = build_query_bundle(payload, card)
+        if named == qb:
             return []
-        core = " ".join(dict.fromkeys(f"{clean_brand or card.brand or ''} {name}".split()))
-        named = replace(qb, core_model=core, model_and_spec=core, full_variant=core, identifiers=())
+        core = named.core_model
         await asyncio.gather(
             _source(run_direct_store_adapters(
                 payload, pincode=payload.pincode, exclude_domain=current_domain, qb=named, on_hits=arrived.put_nowait)),
@@ -1117,14 +1299,90 @@ async def discover_stores(
         )
         return []
 
+    async def _open_web() -> list[dict[str, Any]]:
+        """Google through its API. Our own metasearch asks Google and Bing from the shopper's connection, which those
+        dislike, so it runs only when the API gives nothing."""
+        pages, listed = await asyncio.gather(
+            _query_serper_organic(payload, query, qb=qb, on_hits=arrived.put_nowait), _merchants_on_google(payload, qb))
+        leads.extend(listed)
+        # Google Shopping names the merchants but not their pages. One search with their names finds those.
+        seen = [h["url"] for h in pages if _is_candidate_shopping_url(h["url"], current_domain)]
+        missing = list(dict.fromkeys(
+            lead["merchant"] for lead in sorted(listed, key=lambda x: not _names_product({"title": x["title"], "url": ""}, qb))
+            if not any(same_shop(lead["merchant"], extract_root_domain(u)) for u in (*seen, payload.url))))[:6]
+        if missing:
+            pages += await _google_pages(f"{qb.identifiers[0] if qb.identifiers else qb.core_model} {' '.join(missing).lower()}")
+        return pages or await _query_searxng(qb.core_model, max_results=20, brand=clean_brand, model_codes=target_codes)
+
+    async def _same_product_leads() -> list[tuple[dict[str, Any], CompetitorQuote]]:
+        """Merchants whose Google Shopping title is this product, by the same rules and the same judge as pages."""
+        first: dict[str, dict[str, Any]] = {}
+        unsure = []
+        for lead in leads:
+            hit = {"title": lead["title"], "url": ""}
+            by_code = relation(target_codes, _codes_in(lead["title"]))
+            if by_code not in (None, "same") or other_pack(lead["title"], payload.title):
+                continue
+            if by_code == "same":
+                lead["same"] = True
+            elif len(set(_hit_words(hit).split()) & set(re.findall(r"[a-z0-9]+", qb.core_model.lower()))) >= 2:
+                unsure.append(lead)
+        unsure = unsure[:30]
+        if unsure:
+            found = await (await get_llm_parser()).judge_listings(
+                f"{payload.title}, ₹{payload.listed_price or 0:,.0f}", [f"{x['title']} ₹{x['price']:,.0f}" for x in unsure])
+            for i, lead in enumerate(unsure, 1):
+                lead["same"] = found.root.get(str(i)) == "S" if found is not None else _names_product({"title": lead["title"], "url": ""}, qb)
+        for lead in (x for x in leads if x.get("same")):
+            first.setdefault(compact(lead["merchant"]), lead)  # cheapest first
+        out = []
+        for lead in first.values():
+            title = lead["title"] if not clean_brand or clean_brand.lower() in lead["title"].lower() else f"{clean_brand} {lead['title']}"
+            found_p = ClientPayload(
+                retailer=re.sub(r"[^a-z0-9]+", "_", lead["merchant"].lower()).strip("_"), url=lead["url"], title=title[:300], brand=clean_brand,
+                listed_price=lead["price"], in_stock=True, delivery_estimate=lead["delivery"],
+                variant_specs={**extract_variant_specs_from_title(title), "price_unconfirmed": True}, source="server")
+            decision = classify_store_candidate(
+                payload.title, title, target_brand=payload.brand, target_specs=payload.variant_specs, candidate_specs=found_p.variant_specs,
+                candidate_price=found_p.listed_price, reference_median_price=payload.listed_price, in_stock=True, retailer_key=found_p.retailer)
+            if not decision.accepted:
+                continue
+            gate = gate_live_candidate(payload, found_p, legacy_bucket=decision.bucket, legacy_badges=decision.variant_diff_badges)
+            if gate.bucket in ("rejected", "variant_mismatch"):
+                continue
+            badges = [b for b in gate.badges if not b.startswith("The store does not say")]  # used goods were left out above
+            quote = payload_to_competitor_quote(
+                found_p, match_score=decision.match_score, extraction_tier="google_shopping", source="serper", store_bucket="unverified",
+                variant_diff_badges=badges, price_unconfirmed=True)
+            out.append((lead, quote.model_copy(update={
+                "price_source": "google", "merchant": lead["merchant"], "unit_price_label": _unit_price(found_p, qb.category)})))
+        return out
+
+    async def _show_leads(found: list[tuple[dict[str, Any], CompetitorQuote]], *, last: bool) -> None:
+        """Add merchants we could not open ourselves. `last`: also those whose page turned out unreadable."""
+        for lead, quote in found:
+            name = lead["merchant"]
+            if lead.get("shown") or same_shop(name, extract_root_domain(payload.url)) or any(
+                    same_shop(name, q.merchant or extract_root_domain(q.url)) for q in quotes):
+                continue
+            if not last and any(same_shop(name, dom) for dom in started):
+                continue
+            if sum(q.merchant is not None for q in quotes) >= MAX_GOOGLE_MERCHANTS:
+                return
+            lead["shown"] = True
+            quotes.append(quote)
+            store = {"domain": compact(name), "label": name}
+            await _emit("stores_found", {"stores": [store]})
+            await _emit_quote(quote)
+            _record_domain_status(store["domain"], name, "FOUND_CLOSE", "Listed on Google Shopping", price=quote.listed_price)
+            await _emit("store_done", {**store, "status": "listed", "terminal_status": "FOUND_CLOSE", "reason": "Listed on Google Shopping", "retryable": False, "price": quote.listed_price})
+
     searches = {
         asyncio.create_task(_source(c))
         for c in (
-            _query_searxng(query, max_results=20, brand=clean_brand, model_codes=target_codes),
-            _query_serper_organic(payload, query, qb=qb, on_hits=arrived.put_nowait),
-            search_stores(query, payload.pincode),
+            _open_web(),
             run_direct_store_adapters(
-                payload, pincode=payload.pincode, exclude_domain=current_domain, on_hits=arrived.put_nowait),
+                payload, pincode=payload.pincode, exclude_domain=current_domain, qb=qb, on_hits=arrived.put_nowait),
             _search_by_name(),
         )
     }
@@ -1134,7 +1392,7 @@ async def discover_stores(
                 getter = asyncio.create_task(arrived.get())
                 finished, _ = await asyncio.wait({getter, *searches}, return_when=asyncio.FIRST_COMPLETED)
                 if getter in finished:
-                    _start(getter.result())
+                    _arrive(getter.result())
                 else:
                     getter.cancel()
                 for s in finished - {getter}:
@@ -1142,14 +1400,19 @@ async def discover_stores(
                     if s.exception() is not None:
                         logger.warning("A store search failed: %s", s.exception())
             else:
-                _start(arrived.get_nowait())
+                _arrive(arrived.get_nowait())
             await _announce()
+        # Everything is in: let the model sort the rest, then open one page per store
+        _, merchants = await asyncio.gather(_judge(), _same_product_leads())
+        _start(combined)
+        await _announce()
+        await _show_leads(merchants, last=False)
     except BaseException:
         for t in filter(None, (*searches, *tasks, ready_task, card_task, own_page_task)):
             t.cancel()
         raise
 
-    for i, cand in enumerate(_pick(max_stores)):
+    for i, cand in enumerate(_pick(max_stores, combined)):
         dom = extract_root_domain(cand["url"])
         first, first_url = started.get(dom, (None, ""))
         if first is not None and cand["url"] != first_url:
@@ -1160,7 +1423,10 @@ async def discover_stores(
     for dom, outcome in adapter_outcomes.items():
         if not dom or dom in started:
             continue
-        st = status_by_domain[dom] = outcome.to_check_status()
+        st = outcome.to_check_status()
+        if outcome.hits:  # its search showed products, none of them this one
+            st = st.model_copy(update={"status": "NOT_LISTED", "reason": f"{st.store_name} does not list this product", "best_url": None, "listed_price": None})
+        status_by_domain[dom] = st
         if st.status == "BLOCKED":
             errors.append(f"{dom}: {st.reason}")
         await _emit("stores_found", {"stores": [{"domain": dom, "label": st.store_name}]})
@@ -1177,7 +1443,7 @@ async def discover_stores(
                 "price": None,
             },
         )
-    if not started:
+    if not started and not quotes:
         await _emit("stores_found", {"stores": []})
 
     if tasks:
@@ -1199,21 +1465,21 @@ async def discover_stores(
                 await _emit("store_done", {**st_d, "status": "blocked", "terminal_status": "PARSE_ERROR", "reason": f"Couldn't check {st_d['label']}", "retryable": True, "price": None})
 
     ready_task.cancel()
+    await _show_leads(merchants, last=True)
 
-    # Ensure tracked regional/category stores that had zero search/web leads also record explicit NOT_LISTED
-    cur_root = extract_root_domain(payload.url)
-    for reg in REGIONAL_AND_CATEGORY_STORES:
-        if reg.domain == cur_root or reg.domain in status_by_domain:
-            continue
-        if "all" in reg.categories or qb.category in reg.categories:
-            status_by_domain[reg.domain] = StoreCheckStatus(
-                store_id=reg.store_id,
-                store_name=reg.store_name,
-                domain=reg.domain,
-                status="NOT_LISTED",
-                reason=f"No matching product page found on {reg.store_name}",
-                retryable=False,
-            )
+    # Not naming the colour is only a doubt when the product comes in more than one
+    if (colour := _only_colour(payload, combined)):
+        for i, quote in enumerate(quotes):
+            if quote.store_bucket == "unverified" and not quote.price_unconfirmed and quote.variant_diff_badges == ["Colour not confirmed on this page"]:
+                quotes[i] = quote.model_copy(update={
+                    "store_bucket": "exact_match", "variant_diff_badges": [], "match_reasons": [*quote.match_reasons, f"only sold in {colour}"]})
+                await _emit_quote(quotes[i])
+
+    # Nothing is the same product or close to it: the two nearest models are better than an empty page
+    if not quotes and other_models:
+        for quote, store in sorted(other_models, key=lambda q: _distance(payload, q[0]))[:2]:
+            quotes.append(quote)
+            await _emit_quote(quote)
 
     has_other_exact = any(q.store_bucket == "exact_match" and q.in_stock and not q.price_unconfirmed for q in quotes)
     has_close = any(q.store_bucket in ("variant_mismatch", "unverified") or not q.in_stock for q in quotes)
@@ -1242,6 +1508,96 @@ async def discover_stores(
             pass
 
     return response
+
+
+def _only_colour(payload: ClientPayload, hits: list[dict[str, Any]]) -> str | None:
+    """The shopper's colour, when other stores' listings of this product name it and none names another."""
+    spec = build_variant_spec(payload).attrs.get("color")
+    if spec is None or not spec.norm:
+        return None
+    named = {}
+    for h in hits:
+        if h.get("_verdict"):
+            found = h.get("_payload") or ClientPayload(retailer="", url=h.get("url", ""), title=h.get("title") or "")
+            colour = build_variant_spec(found).attrs.get("color")
+            if colour is not None and colour.norm:
+                named.setdefault(colour.norm, set()).add(extract_root_domain(h.get("url", "")))
+    return spec.raw if set(named) == {spec.norm} else None
+
+
+def _unit_price(p: ClientPayload, shelf: str | None) -> str | None:
+    """"₹22 per 100 g", so packs of different sizes can be compared."""
+    m = re.fullmatch(r"(\d+)(g|ml)", str((p.variant_specs or {}).get("volume") or extract_variant_specs_from_title(p.title).get("volume") or ""))
+    if shelf not in ("grocery", "beauty") or not p.listed_price or not m or int(m.group(1)) < 10:
+        return None
+    return f"₹{p.listed_price / int(m.group(1)) * 100:,.0f} per 100 {m.group(2)}"
+
+
+def _same_page(a: str | None, b: str | None) -> bool:
+    x, y = urlparse(a or ""), urlparse(b or "")
+    return bool(x.path.strip("/")) and extract_domain(a or "") == extract_domain(b or "") and x.path.rstrip("/") == y.path.rstrip("/")
+
+
+def _is_other_model(quote: CompetitorQuote) -> bool:
+    return any(b.startswith("Different model") or b.endswith(" model") for b in quote.variant_diff_badges) and not any(
+        b.startswith("Model: ") for b in quote.variant_diff_badges)
+
+
+def _other_screen(quote: CompetitorQuote) -> bool:
+    """A 55 inch television is a different product from a 75 inch one, not a version of it."""
+    sizes = [re.match(r"[\d.]+ inch instead of ([\d.]+) inch", b) for b in quote.variant_diff_badges]
+    return any(m and float(m.group(1)) >= BIG_SCREEN_INCHES for m in sizes)
+
+
+def _distance(payload: ClientPayload, quote: CompetitorQuote) -> tuple[int, float]:
+    """Fewest differences first, then the nearest price."""
+    return len(quote.variant_diff_badges), abs((quote.listed_price or 0) - (payload.listed_price or 0))
+
+
+def _judgeable(hits: list[dict[str, Any]], current_domain: str, rank, per_store: int = 5) -> list[dict[str, Any]]:
+    """Each store's first few product pages, one line per title."""
+    out, count, seen = [], {}, set()
+    for h in sorted(hits, key=rank):
+        dom, title = extract_root_domain(h.get("url", "")), (h.get("title") or "").strip() or urlparse(h.get("url", "")).path  # the address names it too
+        if not title or (dom, title.lower()) in seen or not _is_candidate_shopping_url(h.get("url", ""), current_domain):
+            continue
+        seen.add((dom, title.lower()))
+        count[dom] = count.get(dom, 0) + 1
+        if count[dom] <= per_store:
+            out.append(h)
+    return out
+
+
+def _hit_words(hit: dict[str, Any]) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", f"{hit.get('title') or ''} {urlparse(hit.get('url', '')).path} {urlparse(hit.get('url', '')).hostname}".lower())
+
+
+def _has_brand(hit: dict[str, Any], brand: str | None) -> bool:
+    """The maker's name is in the title, the address or the shop's own name ("beminimalist.co")."""
+    text = _hit_words(hit).replace(" ", "")
+    return not brand or brand == "Unknown" or all(w in text for w in re.findall(r"[a-z0-9]+", brand.lower()))
+
+
+def _names_product(hit: dict[str, Any], qb: QueryBundle) -> bool:
+    """Nearly every word of the product's name is there. "Air Max SC" is not "Air Max BIA"."""
+    wanted = set(re.findall(r"[a-z0-9]+", qb.core_model.lower()))
+    return bool(wanted) and len(wanted & set(_hit_words(hit).split())) >= 0.85 * len(wanted)
+
+
+def _listing_line(hit: dict[str, Any], brand: str | None = None) -> str:
+    """The title, with the weight and price the search result states."""
+    p = hit.get("_payload")
+    price = p.listed_price if p else hit.get("price_hint")
+    weight = "" if p else (extract_variant_specs_from_title(hit.get("snippet") or "").get("volume") or "")
+    line = google_title(hit.get("title") or "")
+    if not p:  # a cut-off title may hide the brand, which the address still has
+        slug = max(urlparse(hit.get("url", "")).path.split("/"), key=lambda s: s.count("-"), default="").replace("-", " ")
+        extra = [w for w in slug.split() if w.isalpha() and w.lower() not in line.lower()][:6]
+        line += f" ({' '.join(extra)})" if extra else ""
+    line = with_maker(line, hit.get("url", ""), brand)
+    if weight and weight not in line.replace(" ", "").lower():
+        line += f" [{weight}]"
+    return line + (f" ₹{float(price):,.0f}" if price else "")
 
 
 def _quote_rank(quote: CompetitorQuote) -> int:

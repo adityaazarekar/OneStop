@@ -20,7 +20,6 @@ interface CardWalletContextValue {
   openWallet: () => void;
   closeWallet: () => void;
   toggleCard: (id: string) => void;
-  selectAll: () => void;
   clearAll: () => void;
   setRedemptionPref: (pref: RedemptionPreference) => void;
   setInrPerMile: (val: number | null) => void;
@@ -59,6 +58,13 @@ export function CardWalletProvider({ children }: { children: React.ReactNode }) 
   const [isPrimeMember, setPrimeState] = React.useState<boolean | null>(null);
   const [loading, setLoading] = React.useState(true);
   const [sheetOpen, setSheetOpen] = React.useState(false);
+  const [search, setSearch] = React.useState("");
+  const [onTop, setOnTop] = React.useState<string[]>([]); // cards saved when the sheet opened, so rows do not jump while picking
+  const words = search.toLowerCase().split(/\s+/).filter(Boolean);
+  // Saved cards stay on top; "any card of a bank" comes after the cards we know by name
+  const listed = cards
+    .filter((c) => words.every((w) => `${c.bank_name} ${c.card_name}`.toLowerCase().includes(w)))
+    .sort((a, b) => Number(onTop.includes(b.id)) - Number(onTop.includes(a.id)) || Number(a.any_card) - Number(b.any_card));
 
   React.useEffect(() => {
     let active = true;
@@ -143,7 +149,6 @@ export function CardWalletProvider({ children }: { children: React.ReactNode }) 
     persist(next);
   };
 
-  const selectAll = () => persist(cards.map((c) => c.id));
   const clearAll = () => persist([]);
 
   return (
@@ -156,10 +161,13 @@ export function CardWalletProvider({ children }: { children: React.ReactNode }) 
         isPrimeMember,
         loading,
         sheetOpen,
-        openWallet: () => setSheetOpen(true),
+        openWallet: () => {
+          setOnTop(selectedIds);
+          setSearch("");
+          setSheetOpen(true);
+        },
         closeWallet: () => setSheetOpen(false),
         toggleCard,
-        selectAll,
         clearAll,
         setRedemptionPref,
         setInrPerMile,
@@ -188,16 +196,9 @@ export function CardWalletProvider({ children }: { children: React.ReactNode }) 
           <div className="space-y-3">
             <div className="flex items-center justify-between text-[13px]">
               <span className="text-muted tabular-nums">
-                {selectedIds.length} of {cards.length} selected
+                {selectedIds.length} selected
               </span>
               <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={selectAll}
-                  className="min-h-[36px] px-2 text-[13px] font-medium text-accent hover:underline"
-                >
-                  Select all
-                </button>
                 <button
                   type="button"
                   onClick={clearAll}
@@ -207,6 +208,15 @@ export function CardWalletProvider({ children }: { children: React.ReactNode }) 
                 </button>
               </div>
             </div>
+
+            <input
+              type="search"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search your bank or card"
+              aria-label="Search your bank or card"
+              className="min-h-[44px] w-full rounded-[12px] border border-border bg-surface px-3.5 text-[15px] text-text"
+            />
 
             {loading ? (
               <div className="space-y-2">
@@ -223,7 +233,8 @@ export function CardWalletProvider({ children }: { children: React.ReactNode }) 
               </div>
             ) : (
               <div className="space-y-2">
-                {cards.map((card) => {
+                {listed.length === 0 && <p className="text-[13px] text-muted">No card found. Try only the bank name.</p>}
+                {listed.map((card) => {
                   const checked = selectedIds.includes(card.id);
                   return (
                     <button
@@ -245,7 +256,7 @@ export function CardWalletProvider({ children }: { children: React.ReactNode }) 
                             {card.card_name}
                           </div>
                           <div className="text-[12px] text-muted">
-                            {card.bank_name} · {card.card_network.toUpperCase()}
+                            {card.any_card ? "Any card of this bank" : `${card.bank_name} · ${card.card_network.toUpperCase()}`}
                           </div>
                         </div>
                       </div>

@@ -56,6 +56,31 @@ async function rankStores(analysis, payload) {
   }
 }
 
+// Background check of each shop and marketplace seller with this product. A check that fails is left out.
+async function checkVendors(analysis, payload) {
+  const stores = (analysis?.ranked_store_choices || [])
+    .filter((s) => ["exact_match", "lesser_known_store"].includes(s.store_bucket) && s.in_stock !== false && s.listed_price > 0)
+    .slice(0, 8);
+  const asks = new Map();
+  for (const s of stores) {
+    asks.set(`store:${s.store_name}`, { name: s.store_name, url: s.url || "", kind: "store" });
+    if (s.seller_name && !/not stated|direct merchant|unknown/i.test(s.seller_name)) asks.set(`seller:${s.seller_name}`, { name: s.seller_name, kind: "seller" });
+  }
+  const reports = {};
+  await Promise.all([...asks].map(async ([key, ask]) => {
+    try {
+      const r = await fetch(`${API_BASE}/vendors/check`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ...ask, brand: payload.brand || "" }),
+        signal: AbortSignal.timeout(25000),
+      });
+      if (r.ok) reports[key] = await r.json();
+    } catch (_) {}
+  }));
+  return reports;
+}
+
 // Stage 1: Auto analysis (Zero extra store requests)
 async function handleStageOnePayload(payload, tabId, requestUrl) {
   try {
@@ -150,6 +175,10 @@ async function handleStageTwoCompare(payload, tabId, requestUrl) {
     if (updatedAnalysis) updatedAnalysis.ranking = await rankStores(updatedAnalysis, payload);
     const result = { success: true, quotes: mergedQuotes, confirm_links: confirmLinks, analysis: updatedAnalysis };
     if (tabId) chrome.tabs.sendMessage(tabId, { type: "ONESTOP_COMPETITOR_RESULTS", data: result, requestUrl });
+    if (updatedAnalysis && tabId) {  // prices are on screen already; the shops' background follows
+      updatedAnalysis.vendors = await checkVendors(updatedAnalysis, payload);
+      chrome.tabs.sendMessage(tabId, { type: "ONESTOP_COMPETITOR_RESULTS", data: result, requestUrl });
+    }
     return result;
   } catch (err) {
     const isTimeout = err.name === "TimeoutError" || err.name === "AbortError" || /timed out|abort/i.test(err.message || "");

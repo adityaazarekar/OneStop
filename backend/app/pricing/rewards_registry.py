@@ -55,6 +55,7 @@ class MerchantEarnOverride(BaseModel):
     requires_membership: str | None = None
     fallback_cashback_pct: Decimal | None = None  # e.g. 3% non-Prime on Amazon Pay ICICI
     monthly_cap_inr: Decimal | None = None
+    bonus_cap_units: int | None = None  # most extra points a month at these stores
     note: str = ""
 
 
@@ -74,6 +75,8 @@ class RewardProgram(BaseModel):
     base_cashback_pct: Decimal = ZERO  # For direct % cashback cards
     monthly_cap_inr: Decimal | None = None
     monthly_cap_units: int | None = None
+    per_payment_cap_inr: Decimal | None = None
+    cap_period: str = "month"  # what the caps above count over
     merchant_overrides: list[MerchantEarnOverride] = Field(default_factory=list)
     redemption_options: list[RedemptionOption] = Field(default_factory=list)
     best_use_summary: str = ""
@@ -118,6 +121,14 @@ class RewardEarnResult(BaseModel):
     devaluation_note: str | None = None
 
 
+_STATEMENT = RedemptionOption(option_id="cash", label="Statement credit", inr_per_unit=Decimal("1"), tier="typical", condition="Credited to the card bill")
+_DELIVERY = ("blinkit", "zepto", "instamart", "swiggy", "bigbasket")
+
+
+def _points(name: str, value: str, condition: str, *, is_estimate: bool = False) -> list[RedemptionOption]:
+    return [RedemptionOption(option_id="cash", label=name, inr_per_unit=Decimal(value), tier="typical", condition=condition, is_estimate=is_estimate)]
+
+
 REWARD_PROGRAMS: tuple[RewardProgram, ...] = (
     # ── 1. ICICI Amazon Pay ──
     RewardProgram(
@@ -153,7 +164,7 @@ REWARD_PROGRAMS: tuple[RewardProgram, ...] = (
         ],
         best_use_summary="Use directly on Amazon.in (Prime required for 5%). Store-wallet balance, not bank cash.",
         source_url="https://www.amazon.in/cbcc/marketpage",
-        last_verified=date(2026, 12, 20),
+        last_verified=date(2026, 12, 24),
     ),
     # ── 2. SBI Cashback ──
     RewardProgram(
@@ -166,7 +177,8 @@ REWARD_PROGRAMS: tuple[RewardProgram, ...] = (
         is_guaranteed_cash=True,
         spend_unit_inr=Decimal("100"),
         base_cashback_pct=Decimal("5"),
-        monthly_cap_inr=Decimal("5000"),
+        monthly_cap_inr=Decimal("2000"),
+        cap_period="bill",
         redemption_options=[
             RedemptionOption(
                 option_id="cash",
@@ -176,10 +188,10 @@ REWARD_PROGRAMS: tuple[RewardProgram, ...] = (
                 condition="Auto-credited to card statement within 2 working days of bill generation",
             )
         ],
-        best_use_summary="Auto statement credit (5% online on almost all Indian stores, capped ₹5,000/month).",
+        best_use_summary="Auto statement credit (5% online on almost all Indian stores, at most ₹2,000 a bill).",
         source_url="https://www.sbicard.com/en/personal/credit-cards/cashback-sbi-card.html",
-        last_verified=date(2026, 12, 20),
-        devaluation_note="Excluded categories: rent, fuel, jewellery, insurance, wallets, utilities, education, govt. Instant bank discounts usually exclude SBI Cashback.",
+        last_verified=date(2026, 12, 24),
+        devaluation_note="Since 1 April 2026 online cashback stops at ₹2,000 a bill (it was ₹5,000). Excluded categories: rent, fuel, jewellery, insurance, wallets, utilities, education, govt. Instant bank discounts usually exclude SBI Cashback.",
     ),
     # ── 3. HDFC Infinia ──
     RewardProgram(
@@ -218,7 +230,7 @@ REWARD_PROGRAMS: tuple[RewardProgram, ...] = (
         ],
         best_use_summary="Best use: SmartBuy travel / Imagine (₹1/pt). Never redeem as statement credit (₹0.30/pt).",
         source_url="https://www.hdfc.bank.in/credit-cards/infinia-credit-card",
-        last_verified=date(2026, 12, 20),
+        last_verified=date(2026, 12, 24),
         devaluation_note="SmartBuy travel redemption capped at 70% of ticket value; ₹99 + GST fee per redemption.",
     ),
     # ── 4. HDFC Regalia Gold ──
@@ -229,16 +241,18 @@ REWARD_PROGRAMS: tuple[RewardProgram, ...] = (
         bank_name="HDFC",
         card_network="visa",
         unit_name="reward points",
-        spend_unit_inr=Decimal("150"),
-        earn_units_per_step=Decimal("4"),
+        spend_unit_inr=Decimal("200"),
+        earn_units_per_step=Decimal("5"),
+        merchant_overrides=[MerchantEarnOverride(retailers=("myntra", "nykaa", "reliance_digital"), earn_units_per_step=Decimal("25"), bonus_cap_units=5000, note="5X at Myntra, Nykaa and Reliance Digital.")],
         redemption_options=[
             RedemptionOption(option_id="cash", label="Statement credit", inr_per_unit=Decimal("0.20"), tier="conservative", condition="Lowest value cash redemption", redemption_fee_inr=Decimal("99")),
-            RedemptionOption(option_id="vouchers", label="Exclusive Gold Catalogue", inr_per_unit=Decimal("0.50"), tier="typical", condition="Partner brand vouchers (Marks & Spencer, Reliance Digital, Myntra, Nykaa)"),
-            RedemptionOption(option_id="travel", label="SmartBuy flights / hotels", inr_per_unit=Decimal("0.50"), tier="best", condition="Redeem up to 70% via SmartBuy travel portal", transfer_ratio="2 RP = 1 partner mile (select partners)"),
+            RedemptionOption(option_id="vouchers", label="Products and vouchers", inr_per_unit=Decimal("0.35"), tier="typical", condition="Partner brand vouchers (Marks & Spencer, Reliance Digital, Myntra, Nykaa)"),
+            RedemptionOption(option_id="travel", label="SmartBuy flights / hotels", inr_per_unit=Decimal("0.50"), tier="conservative", condition="Redeem up to 70% via SmartBuy travel portal", transfer_ratio="2 RP = 1 partner mile (select partners)"),
+            RedemptionOption(option_id="catalogue", label="Exclusive Gold Catalogue", inr_per_unit=Decimal("0.65"), tier="best", condition="Only on the Gold Catalogue"),
         ],
-        best_use_summary="Best use: Gold Catalogue vouchers or SmartBuy flights (₹0.50/pt).",
+        best_use_summary="Best use: the Gold Catalogue (₹0.65 a point), then SmartBuy flights (₹0.50).",
         source_url="https://www.hdfc.bank.in/credit-cards/regalia-gold-credit-card",
-        last_verified=date(2026, 12, 20),
+        last_verified=date(2026, 12, 24),
     ),
     # ── 5. HDFC Millennia ──
     RewardProgram(
@@ -265,7 +279,7 @@ REWARD_PROGRAMS: tuple[RewardProgram, ...] = (
         ],
         best_use_summary="Best use: statement credit (₹1/pt, minus ₹50 fee), though 5% partner bonus caps at ₹1,000/month.",
         source_url="https://www.hdfc.bank.in/credit-cards/millennia-credit-card",
-        last_verified=date(2026, 12, 20),
+        last_verified=date(2026, 12, 24),
         devaluation_note="5% merchant cashback capped at ₹1,000 per billing cycle; ₹50+GST fee per statement credit redemption.",
     ),
     # ── 6. Axis Flipkart ──
@@ -279,16 +293,19 @@ REWARD_PROGRAMS: tuple[RewardProgram, ...] = (
         is_guaranteed_cash=True,
         spend_unit_inr=Decimal("100"),
         base_cashback_pct=Decimal("1"),
+        cap_period="quarter",
         merchant_overrides=[
             MerchantEarnOverride(
                 retailers=("flipkart",),
                 cashback_pct=Decimal("5"),
-                note="5% unlimited cashback on Flipkart as statement credit (per quarterly cap check on T&C).",
+                monthly_cap_inr=Decimal("4000"),
+                note="5% on Flipkart, at most ₹4,000 a quarter.",
             ),
             MerchantEarnOverride(
                 retailers=("myntra",),
                 cashback_pct=Decimal("7.5"),
-                note="7.5% on Myntra (check quarterly cap in Axis T&C).",
+                monthly_cap_inr=Decimal("4000"),
+                note="7.5% on Myntra, at most ₹4,000 a quarter.",
             ),
         ],
         redemption_options=[
@@ -296,8 +313,8 @@ REWARD_PROGRAMS: tuple[RewardProgram, ...] = (
         ],
         best_use_summary="Auto statement credit (5% on Flipkart, 1% elsewhere).",
         source_url="https://www.axis.bank.in/cards/credit-card/flipkart-axisbank-credit-card",
-        last_verified=date(2026, 12, 20),
-        devaluation_note="Base offline/other rate revised from 1.5% to 1% on select cycles; check latest Axis T&C.",
+        last_verified=date(2026, 12, 24),
+        devaluation_note="4% at Axis preferred merchants, 1% elsewhere.",
     ),
     # ── 7. Axis Ace ──
     RewardProgram(
@@ -310,12 +327,13 @@ REWARD_PROGRAMS: tuple[RewardProgram, ...] = (
         is_guaranteed_cash=True,
         spend_unit_inr=Decimal("100"),
         base_cashback_pct=Decimal("1.5"),
+        merchant_overrides=[MerchantEarnOverride(retailers=("instamart", "swiggy"), cashback_pct=Decimal("4"), note="4% on Swiggy.")],
         redemption_options=[
             RedemptionOption(option_id="cash", label="Statement credit", inr_per_unit=Decimal("1"), tier="typical", condition="Credited directly to next statement"),
         ],
         best_use_summary="Flat statement credit across all eligible retail merchants.",
         source_url="https://www.axis.bank.in/cards/credit-card/axis-bank-ace-credit-card",
-        last_verified=date(2026, 12, 20),
+        last_verified=date(2026, 12, 24),
         devaluation_note="Standard base cashback revised from 2% to 1.5% in 2024.",
     ),
     # ── 8. Axis Atlas ──
@@ -335,7 +353,7 @@ REWARD_PROGRAMS: tuple[RewardProgram, ...] = (
         ],
         best_use_summary="Best use: transfer 1:2 to partner hotels/airlines (~₹1.80/mile estimate, user-editable).",
         source_url="https://www.axis.bank.in/cards/credit-card/axis-bank-atlas-credit-card",
-        last_verified=date(2026, 12, 20),
+        last_verified=date(2026, 12, 24),
         is_estimate=True,
         devaluation_note="Partner transfers split into Group A (capped 30,000 EM/yr) and Group B.",
     ),
@@ -356,7 +374,7 @@ REWARD_PROGRAMS: tuple[RewardProgram, ...] = (
         ],
         best_use_summary="Flat ₹0.25/point (0.5% domestic return); better saved for ICICI instant bank discounts.",
         source_url="https://www.icici.bank.in/personal-banking/cards/credit-card/sapphiro-card",
-        last_verified=date(2026, 12, 20),
+        last_verified=date(2026, 12, 24),
     ),
     # ── 10. Amex MRCC ──
     RewardProgram(
@@ -375,7 +393,7 @@ REWARD_PROGRAMS: tuple[RewardProgram, ...] = (
         ],
         best_use_summary="Best use: 24k Gold Collection vouchers (~₹0.40/MR) or Marriott/airline transfer (~₹0.70/MR estimate).",
         source_url="https://www.americanexpress.com/in/credit-cards/membership-rewards-card/",
-        last_verified=date(2026, 12, 20),
+        last_verified=date(2026, 12, 24),
         is_estimate=True,
     ),
     # ── 11. Amex SmartEarn ──
@@ -390,9 +408,16 @@ REWARD_PROGRAMS: tuple[RewardProgram, ...] = (
         earn_units_per_step=Decimal("1"),
         merchant_overrides=[
             MerchantEarnOverride(
-                retailers=("amazon_in", "amazon", "flipkart"),
+                retailers=("flipkart", "nykaa", "ajio"),
                 earn_units_per_step=Decimal("10"),
-                note="10X MR on Flipkart/Amazon, capped at 500 bonus MR per month.",
+                bonus_cap_units=500,
+                note="10X on Flipkart, Nykaa and Ajio, at most 500 points a month.",
+            ),
+            MerchantEarnOverride(
+                retailers=("amazon_in", "amazon"),
+                earn_units_per_step=Decimal("5"),
+                bonus_cap_units=250,
+                note="5X on Amazon, at most 250 points a month.",
             )
         ],
         monthly_cap_units=500,
@@ -403,7 +428,7 @@ REWARD_PROGRAMS: tuple[RewardProgram, ...] = (
         ],
         best_use_summary="10X bonus caps at 500 MR/month on Flipkart/Amazon, so big-ticket electronics earn base 2 MR/₹100.",
         source_url="https://www.americanexpress.com/in/credit-cards/smart-earn-credit-card/",
-        last_verified=date(2026, 12, 20),
+        last_verified=date(2026, 12, 24),
         is_estimate=True,
         devaluation_note="10X bonus is strictly capped at 500 bonus MR points/month — NOT unlimited 10%.",
     ),
@@ -415,14 +440,14 @@ REWARD_PROGRAMS: tuple[RewardProgram, ...] = (
         bank_name="IDFC",
         card_network="visa",
         unit_name="reward points",
-        spend_unit_inr=Decimal("150"),
+        spend_unit_inr=Decimal("200"),
         earn_units_per_step=Decimal("3"),
         redemption_options=[
             RedemptionOption(option_id="cash", label="Online checkout redemption", inr_per_unit=Decimal("0.25"), tier="typical", condition="1 RP = ₹0.25 (₹99 + GST redemption fee applies)", redemption_fee_inr=Decimal("99")),
         ],
-        best_use_summary="Flat ₹0.25/pt (0.5% base on spends up to ₹20k/mo; 10X above ₹20k).",
+        best_use_summary="3 points per ₹200 at ₹0.25 a point.",
         source_url="https://www.idfcfirst.bank.in/credit-card/classic",
-        last_verified=date(2026, 12, 20),
+        last_verified=date(2026, 12, 24),
     ),
     # ── 13. Kotak 811 #DreamDifferent ──
     RewardProgram(
@@ -431,15 +456,16 @@ REWARD_PROGRAMS: tuple[RewardProgram, ...] = (
         match_aliases=("kotak 811", "dreamdifferent"),
         bank_name="Kotak",
         card_network="visa",
-        unit_name="reward points",
-        spend_unit_inr=Decimal("100"),
-        earn_units_per_step=Decimal("2"),
-        redemption_options=[
-            RedemptionOption(option_id="cash", label="Statement credit / vouchers", inr_per_unit=Decimal("0.25"), tier="typical", condition="1 RP = ₹0.25 (2 RP/₹100 online = 0.5%)"),
-        ],
-        best_use_summary="0.5% effective base return online (2 RP per ₹100).",
+        unit_name="cashback",
+        is_guaranteed_cash=True,
+        base_cashback_pct=Decimal("2"),
+        monthly_cap_inr=Decimal("500"),
+        per_payment_cap_inr=Decimal("100"),
+        cap_period="bill",
+        redemption_options=[_STATEMENT],
+        best_use_summary="2% cashback, at most ₹100 for one payment and ₹500 a bill.",
         source_url="https://www.kotak811.bank.in/credit-cards/811-dream-different-credit-card-against-fd",
-        last_verified=date(2026, 12, 20),
+        last_verified=date(2026, 12, 24),
     ),
     # ── 14. OneCard Metal ──
     RewardProgram(
@@ -536,7 +562,106 @@ REWARD_PROGRAMS: tuple[RewardProgram, ...] = (
         ],
         best_use_summary="Best use: ₹1.00/pt gift vouchers (5 RP per ₹150 = 3.33% effective, ₹99 redemption fee).",
         source_url="https://www.sc.bank.in/credit-cards/ultimate-card/",
-        last_verified=date(2026, 12, 20),
+        last_verified=date(2026, 12, 24),
+    ),
+    # ── Added 24 December 2026, each read from the bank's own page ──
+    RewardProgram(
+        program_id="sbi_flipkart", card_name="Flipkart SBI", match_aliases=("flipkart sbi", "sbi flipkart"), bank_name="SBI",
+        unit_name="cashback", is_guaranteed_cash=True, base_cashback_pct=Decimal("1"), cap_period="quarter",
+        merchant_overrides=[
+            MerchantEarnOverride(retailers=("flipkart",), cashback_pct=Decimal("5"), monthly_cap_inr=Decimal("4000"), note="5% on Flipkart."),
+            MerchantEarnOverride(retailers=("myntra",), cashback_pct=Decimal("7.5"), monthly_cap_inr=Decimal("4000"), note="7.5% on Myntra."),
+        ],
+        redemption_options=[_STATEMENT], best_use_summary="5% on Flipkart, 7.5% on Myntra, 1% elsewhere.",
+        source_url="https://www.sbicard.com/en/personal/credit-cards/flipkart-sbi-card.html", last_verified=date(2026, 12, 24),
+    ),
+    RewardProgram(
+        program_id="sbi_simplyclick", card_name="SBI SimplyCLICK", match_aliases=("simplyclick", "simply click"), bank_name="SBI",
+        unit_name="reward points", spend_unit_inr=Decimal("100"), earn_units_per_step=Decimal("5"),
+        merchant_overrides=[MerchantEarnOverride(retailers=("myntra", "tatacliq", "instamart", "swiggy"), earn_units_per_step=Decimal("10"), note="10X at partner stores.")],
+        redemption_options=_points("Reward points", "0.25", "4 points = ₹1"), best_use_summary="5 points per ₹100 online, 10 at partner stores.",
+        source_url="https://www.sbicard.com/en/personal/credit-cards/simplyclick-sbi-card.html", last_verified=date(2026, 12, 24),
+    ),
+    RewardProgram(
+        program_id="hdfc_swiggy", card_name="Swiggy HDFC", match_aliases=("swiggy hdfc", "hdfc swiggy"), bank_name="HDFC", card_network="mastercard",
+        unit_name="cashback", is_guaranteed_cash=True, base_cashback_pct=Decimal("1"), monthly_cap_inr=Decimal("500"),
+        merchant_overrides=[
+            MerchantEarnOverride(retailers=("instamart", "swiggy"), cashback_pct=Decimal("10"), monthly_cap_inr=Decimal("1500"), note="10% on Swiggy."),
+            MerchantEarnOverride(retailers=("amazon_in", "amazon", "flipkart", "myntra", "nykaa", "ajio"), cashback_pct=Decimal("5"), monthly_cap_inr=Decimal("1500"), note="5% on many shopping sites."),
+        ],
+        redemption_options=[_STATEMENT], best_use_summary="10% on Swiggy, 5% on many shopping sites, 1% elsewhere.",
+        source_url="https://www.hdfc.bank.in/credit-cards/swiggy-hdfc-bank-credit-card", last_verified=date(2026, 12, 24),
+    ),
+    RewardProgram(
+        program_id="hdfc_neu_infinity", card_name="Tata Neu Infinity HDFC", match_aliases=("neu infinity",), bank_name="HDFC", card_network="rupay",
+        unit_name="NeuCoins", spend_unit_inr=Decimal("200"), earn_units_per_step=Decimal("3"),
+        merchant_overrides=[MerchantEarnOverride(retailers=("croma", "tatacliq", "bigbasket"), earn_units_per_step=Decimal("10"), note="5% at Tata stores.")],
+        redemption_options=_points("NeuCoins", "1", "1 NeuCoin = ₹1 on Tata Neu"), best_use_summary="5% at Tata stores, 1.5% elsewhere, as NeuCoins.",
+        source_url="https://www.hdfc.bank.in/credit-cards/tata-neu-infinity-hdfc-bank-credit-card", last_verified=date(2026, 12, 24),
+    ),
+    RewardProgram(
+        program_id="hdfc_neu_plus", card_name="Tata Neu Plus HDFC", match_aliases=("neu plus",), bank_name="HDFC", card_network="rupay",
+        unit_name="NeuCoins", spend_unit_inr=Decimal("100"), earn_units_per_step=Decimal("1"),
+        merchant_overrides=[MerchantEarnOverride(retailers=("croma", "tatacliq", "bigbasket"), earn_units_per_step=Decimal("2"), note="2% at Tata stores.")],
+        redemption_options=_points("NeuCoins", "1", "1 NeuCoin = ₹1 on Tata Neu"), best_use_summary="2% at Tata stores, 1% elsewhere, as NeuCoins.",
+        source_url="https://www.hdfc.bank.in/credit-cards/tata-neu-plus-hdfc-bank-credit-card", last_verified=date(2026, 12, 24),
+    ),
+    RewardProgram(
+        program_id="hdfc_moneyback", card_name="HDFC MoneyBack+", match_aliases=("moneyback",), bank_name="HDFC", card_network="mastercard",
+        unit_name="CashPoints", spend_unit_inr=Decimal("200"), earn_units_per_step=Decimal("2"),
+        merchant_overrides=[MerchantEarnOverride(retailers=("amazon_in", "amazon", "flipkart", "instamart", "swiggy", "bigbasket"), earn_units_per_step=Decimal("20"), bonus_cap_units=2500, note="10X at these stores.")],
+        redemption_options=_points("CashPoints", "0.25", "Value of a CashPoint on the bill (estimate)", is_estimate=True), best_use_summary="10X on Amazon, Flipkart, Swiggy and BigBasket.",
+        source_url="https://www.hdfc.bank.in/credit-cards/moneyback-plus-credit-card", last_verified=date(2026, 12, 24), is_estimate=True,
+    ),
+    RewardProgram(
+        program_id="icici_coral", card_name="ICICI Coral", match_aliases=("coral",), bank_name="ICICI",
+        unit_name="ICICI reward points", spend_unit_inr=Decimal("100"), earn_units_per_step=Decimal("2"),
+        redemption_options=_points("Vouchers", "0.25", "1 point = ₹0.25"), best_use_summary="2 points per ₹100.",
+        source_url="https://www.icici.bank.in/personal-banking/cards/credit-card/coral-credit-card", last_verified=date(2026, 12, 24),
+    ),
+    RewardProgram(
+        program_id="icici_rubyx", card_name="ICICI Rubyx", match_aliases=("rubyx",), bank_name="ICICI",
+        unit_name="ICICI reward points", spend_unit_inr=Decimal("100"), earn_units_per_step=Decimal("2"),
+        redemption_options=_points("Vouchers", "0.25", "1 point = ₹0.25"), best_use_summary="2 points per ₹100.",
+        source_url="https://www.icici.bank.in/personal-banking/cards/credit-card/rubyx-credit-card", last_verified=date(2026, 12, 24),
+    ),
+    RewardProgram(
+        program_id="hsbc_live_plus", card_name="HSBC Live+", match_aliases=("hsbc live", "live+"), bank_name="HSBC",
+        unit_name="cashback", is_guaranteed_cash=True, base_cashback_pct=Decimal("1.5"),
+        merchant_overrides=[MerchantEarnOverride(retailers=_DELIVERY, cashback_pct=Decimal("10"), monthly_cap_inr=Decimal("1200"), note="10% on groceries.")],
+        redemption_options=[_STATEMENT], best_use_summary="10% on groceries and dining up to ₹1,200 a month, 1.5% elsewhere.",
+        source_url="https://www.hsbc.bank.in/credit-cards/products/live-plus/", last_verified=date(2026, 12, 24),
+    ),
+    RewardProgram(
+        program_id="hsbc_taj", card_name="HSBC Taj", match_aliases=("hsbc taj",), bank_name="HSBC",
+        unit_name="Taj points", spend_unit_inr=Decimal("200"), earn_units_per_step=Decimal("3"),
+        redemption_options=_points("Taj stays", "0.6667", "1.5 points = ₹1 at Taj hotels"), best_use_summary="1.5 points per ₹100, for Taj hotels.",
+        source_url="https://www.hsbc.bank.in/credit-cards/products/taj/", last_verified=date(2026, 12, 24),
+    ),
+    RewardProgram(
+        program_id="axis_airtel", card_name="Airtel Axis", match_aliases=("airtel axis", "axis airtel"), bank_name="Axis",
+        unit_name="cashback", is_guaranteed_cash=True, base_cashback_pct=Decimal("1"), redemption_options=[_STATEMENT],
+        best_use_summary="1% on shopping; the higher rates are for Airtel bills.",
+        source_url="https://www.axis.bank.in/cards/credit-card/airtel-axis-bank-credit-card", last_verified=date(2026, 12, 24),
+    ),
+    RewardProgram(
+        program_id="axis_magnus", card_name="Axis Magnus", match_aliases=("magnus",), bank_name="Axis",
+        unit_name="EDGE points", spend_unit_inr=Decimal("200"), earn_units_per_step=Decimal("12"),
+        redemption_options=_points("EDGE Rewards", "0.20", "Value on the EDGE catalogue (estimate); miles can be worth more", is_estimate=True),
+        best_use_summary="12 points per ₹200 up to ₹1.5 lakh a month.",
+        source_url="https://www.axis.bank.in/cards/credit-card/axis-bank-magnus-credit-card", last_verified=date(2026, 12, 24), is_estimate=True,
+    ),
+    *(RewardProgram(
+        program_id=f"idfc_{name.lower()}", card_name=f"IDFC FIRST {name}", match_aliases=(f"idfc first {name.lower()}", f"idfc {name.lower()}"), bank_name="IDFC",
+        unit_name="reward points", spend_unit_inr=Decimal("200"), earn_units_per_step=Decimal("3"),
+        redemption_options=_points("Reward points", "0.25", "1 point = ₹0.25; ₹99 + GST to redeem"), best_use_summary="3 points per ₹200.",
+        source_url=f"https://www.idfcfirst.bank.in/credit-card/{name.lower()}", last_verified=date(2026, 12, 24),
+    ) for name in ("Millennia", "Select", "Wealth")),
+    RewardProgram(
+        program_id="amex_platinum_travel", card_name="Amex Platinum Travel", match_aliases=("platinum travel",), bank_name="Amex", card_network="amex",
+        unit_name="MR points", spend_unit_inr=Decimal("50"), earn_units_per_step=Decimal("1"),
+        redemption_options=_points("Vouchers", "0.40", "Typical voucher value (estimate)", is_estimate=True), best_use_summary="1 point per ₹50, plus yearly travel vouchers.",
+        source_url="https://www.americanexpress.com/in/credit-cards/platinum-travel-credit-card/", last_verified=date(2026, 12, 24), is_estimate=True,
     ),
 )
 
@@ -638,7 +763,11 @@ def calculate_intrinsic_reward(
         if eff_cap is not None and raw_amt > eff_cap:
             raw_amt = floor_inr(eff_cap)
             cap_applied = True
-            cap_note = f"Capped at ₹{int(eff_cap):,}/month"
+            cap_note = f"Capped at ₹{int(eff_cap):,} a {program.cap_period}"
+        if program.per_payment_cap_inr is not None and raw_amt > program.per_payment_cap_inr:
+            raw_amt = eff_cap = floor_inr(program.per_payment_cap_inr)
+            cap_applied = True
+            cap_note = f"Capped at ₹{int(raw_amt):,} for one payment"
 
         guaranteed_cash = raw_amt if program.is_guaranteed_cash else ZERO
         wallet_cash = raw_amt if (not program.is_guaranteed_cash and program.merchant_locked) else ZERO
@@ -693,13 +822,14 @@ def calculate_intrinsic_reward(
     )
     steps_count = int((p_val // step))
     raw_units = int(Decimal(steps_count) * units_per_step)
-    if program.monthly_cap_units is not None and override and override.earn_units_per_step is not None:
+    bonus_cap = (override.bonus_cap_units if override and override.bonus_cap_units is not None else program.monthly_cap_units)
+    if bonus_cap is not None and override and override.earn_units_per_step is not None:
         base_units = int(Decimal(steps_count) * program.earn_units_per_step)
         bonus_units = max(0, raw_units - base_units)
-        if bonus_units > program.monthly_cap_units:
-            raw_units = base_units + program.monthly_cap_units
+        if bonus_units > bonus_cap:
+            raw_units = base_units + bonus_cap
             cap_applied = True
-            cap_note = f"Bonus capped at {program.monthly_cap_units:,} {program.unit_name}/month"
+            cap_note = f"Bonus capped at {bonus_cap:,} {program.unit_name}/month"
 
     def _opt_val(o: RedemptionOption) -> Decimal:
         rate = (

@@ -47,7 +47,7 @@ _DOMAIN_LIMITERS: dict[str, AsyncLimiter] = {}
 # How long a site that refused us is left alone
 CIRCUIT_BREAKER_TTL_SECONDS = 2 * 60 * 60
 MAX_BREAKER_TTL_SECONDS = 24 * 60 * 60
-MAX_VISITS_PER_HOUR = 40  # per site; a comparison needs one to six
+MAX_VISITS_PER_HOUR = 80  # per site; a comparison needs one to four
 MIN_GAP_SECONDS = 1.0       # between two visits to one site
 _visits: dict[str, list[float]] = {}  # planned times, so waiting visits queue up
 

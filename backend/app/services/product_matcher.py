@@ -14,6 +14,7 @@ import re
 import uuid
 from datetime import datetime, timezone
 
+from app.matching.model_codes import relation, tier_text, without_apertures
 from rapidfuzz import fuzz
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -284,6 +285,7 @@ def extract_variant_specs_from_title(title: str) -> dict:
     specs: dict = {}
     if not title:
         return specs
+    title = without_apertures(title)
 
     # Compound RAM + Storage: "16GB+512GB", "16GB/512GB", "12GB-512GB", "16 GB + 1 TB"
     combo_m = re.search(
@@ -315,7 +317,7 @@ def extract_variant_specs_from_title(title: str) -> dict:
                 specs["storage_gb"] = int(tb_m.group(1)) * 1024
 
     # Screen size for TVs / Monitors / Laptops: e.g. 55 inch, 55-inch, 55", 13.3 inch, 139 cm (55 inch)
-    scr_m = re.search(r'\b(1[1-8](?:\.\d)?|2[1-9]|3[24]|4[023]|5[05]|65|75|85)\s*(?:"|inch(?:es)?|-inch)\b', title, re.I)
+    scr_m = re.search(r'\b(1[1-8](?:\.\d)?|2[1-9](?:\.\d)?|3[248]|4[023589]|5[058]|65|70|7[5-8]|8[2356]|98|100|11[05])\s*(?:"|inch(?:es)?|-inch)\b', title, re.I)
     if scr_m:
         specs["screen_size_inches"] = float(scr_m.group(1))
 
@@ -325,6 +327,8 @@ def extract_variant_specs_from_title(title: str) -> dict:
         specs["tonnage"] = float(ton_m.group(1))
     # "5G" / "4G" in a phone title is the network, not grams
     vol_m = re.search(r"\b(?![345]G\b)(\d+(?:\.\d+)?)\s*(kg|kilograms?|g|gm|gms|grams?|l|ltr|litres?|liters?|ml)\b", title, re.I)
+    if vol_m and vol_m.group(2)[0] in "kKgG" and ("ram_gb" in specs or "storage_gb" in specs):
+        vol_m = None  # "1.38 kg" is what the laptop itself weighs
     if vol_m:
         qty = float(vol_m.group(1))
         u = vol_m.group(2).lower()
@@ -338,7 +342,7 @@ def extract_variant_specs_from_title(title: str) -> dict:
             specs["volume"] = f"{int(round(qty))}ml"
 
     # Tier modifiers
-    t_lower = title.lower()
+    t_lower = tier_text(title).lower()
     if "pro max" in t_lower or "pro-max" in t_lower:
         specs["tier"] = "pro_max"
     elif re.search(r"\bpro\b", t_lower):
@@ -351,6 +355,7 @@ def extract_variant_specs_from_title(title: str) -> dict:
         specs["tier"] = "mini"
 
     # Accessories check
+    t_lower = title.lower()
     for acc in ACCESSORY_KEYWORDS:
         if re.search(rf"\b{re.escape(acc)}\b", t_lower):
             specs["is_accessory"] = True
@@ -474,6 +479,7 @@ def classify_store_candidate(
     """
     from app.services.product_identity import (
         StoreBucketDecision,
+        _codes_anywhere,
         compare_product_identities,
         induce_product_identity_sync,
     )
@@ -489,8 +495,15 @@ def classify_store_candidate(
     t_specs_combined = {**extract_variant_specs_from_title(target_title), **(target_specs or {})}
     c_specs_combined = {**extract_variant_specs_from_title(candidate_title), **(candidate_specs or {})}
 
-    # Fast accessory guard from explicit specs or lexical head check
-    if bool(c_specs_combined.get("is_accessory")) != bool(t_specs_combined.get("is_accessory")):
+    # A page's specification table is more reliable than its title, which may name no model at all
+    page_model = str(c_specs_combined.get("page_model") or "")
+    if page_model and not _codes_anywhere(candidate_title):
+        candidate_title = f"{candidate_title} {re.sub(r'[()/_.]', ' ', page_model)}"
+    same_number = relation(_codes_anywhere(target_title), _codes_anywhere(candidate_title)) == "same" and (
+        not candidate_price or not reference_median_price or 0.4 <= candidate_price / reference_median_price <= 2.5)
+
+    # Fast accessory guard from explicit specs or lexical head check ("with Magic Remote" is still a television)
+    if not same_number and bool(c_specs_combined.get("is_accessory")) != bool(t_specs_combined.get("is_accessory")):
         return StoreBucketDecision(
             accepted=False,
             bucket="rejected",

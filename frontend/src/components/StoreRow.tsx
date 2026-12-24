@@ -2,6 +2,7 @@
 
 import { ArrowUpRight, ChevronDown, Zap } from "lucide-react";
 import { BrandMark } from "@/components/BrandMark";
+import { hasSeller, sellerKey, storeKey, VendorBadge, VendorReports } from "@/components/VendorCheck";
 import { mostSaved, WaysToPay } from "@/components/WaysToPay";
 import { StoreOfferSummary, StoreRankingChoice } from "@/lib/types";
 import { formatINR, retailerLabel } from "@/lib/utils";
@@ -41,22 +42,22 @@ export function shortDifference(badge: string): string {
     .replace(/^(.+?): (.+?) \(not stated on your page\)$/i, "$1 $2")
     .replace(/^Different model:.*/i, "Different model")
     .replace(/^Imported version.*/i, "Imported version")
-    .replace(/^Price seen in search results only$/i, "Price not confirmed")
+    .replace(/^Price seen in search results only$/i, "Price from Google")
     .replace(/^The store does not say if it is new$/i, "Check if new")
     .replace(/^Outlier price$/i, "Unusual price");
 }
 
-export function PriceLink({ url, name, price, strong, muted }: { url: string; name: string; price: number | null; strong?: boolean; muted?: boolean }) {
+export function PriceLink({ url, name, price, strong, muted, about }: { url: string; name: string; price: number | null; strong?: boolean; muted?: boolean; about?: boolean }) {
   return (
-    <a href={url} target="_blank" rel="noreferrer" aria-label={`Open ${name}${price ? `, ${formatINR(price)}` : ""}`}
+    <a href={url} target="_blank" rel="noreferrer" aria-label={`Open ${name}${price ? `, ${about ? "about " : ""}${formatINR(price)}` : ""}`}
       className={`press money inline-flex min-h-[44px] shrink-0 items-center gap-1 rounded-full px-4 text-[16px] font-semibold tracking-[-0.01em] ${strong ? "bg-accent text-accent-fg" : muted ? "bg-surface-2 text-muted" : "bg-surface-2 text-text hover:bg-surface-3"}`}>
-      {price ? formatINR(price) : "See price"} <ArrowUpRight className="h-4 w-4 opacity-60" />
+      {price ? `${about ? "~" : ""}${formatINR(price)}` : "See price"} <ArrowUpRight className="h-4 w-4 opacity-60" />
     </a>
   );
 }
 
-export function StoreRow({ store: s, offers, badges, isPick, pincode, i }: {
-  store: StoreRankingChoice; offers?: StoreOfferSummary; badges: string[]; isPick: boolean; pincode: string; i: number;
+export function StoreRow({ store: s, offers, badges, isPick, pincode, i, vendors }: {
+  store: StoreRankingChoice; offers?: StoreOfferSummary; badges: string[]; isPick: boolean; pincode: string; i: number; vendors: VendorReports;
 }) {
   const name = storeName(s);
   const gone = s.in_stock === false;
@@ -81,7 +82,12 @@ export function StoreRow({ store: s, offers, badges, isPick, pincode, i }: {
           <p className="mt-0.5 truncate text-[13px] text-muted">
             <span className={gone ? "text-danger" : unsure ? "text-warn" : ""}>{where}</span>
             {fee ? `, +${formatINR(fee)} fee` : ""}
+            {hasSeller(s) ? `, sold by ${s.seller_name}` : ""}
           </p>
+          <div className="mt-1.5 flex flex-wrap gap-1.5 empty:hidden">
+            <VendorBadge report={vendors[storeKey(s)]} />
+            {hasSeller(s) && <VendorBadge report={vendors[sellerKey(s)]} label="Seller" />}
+          </div>
         </div>
         <PriceLink url={s.url} name={name} price={s.listed_price} strong={isPick} muted={gone} />
       </div>
@@ -100,25 +106,45 @@ export function StoreRow({ store: s, offers, badges, isPick, pincode, i }: {
   );
 }
 
+/** "Model: K-75S30 (you picked K-75S30B)": the same number except a letter or two at its end. */
+export const isTwin = (s: StoreRankingChoice) => (s.variant_diff_badges || []).some((b) => /^Model: /.test(b));
+
+const NOT_A_DIFFERENCE = /not stated on your page|^price seen in|^open the store|^(colour and )?size not confirmed|^colour not confirmed/i;
+
+/** The product you picked in another shop, either as Google lists it or on a page where you still choose the size. */
+export const isAlsoSold = (s: StoreRankingChoice) =>
+  s.store_bucket === "unverified" && s.in_stock !== false && !s.is_grey_import && !s.title_spec_conflict &&
+  (s.price_source === "google" || (s.variant_diff_badges || []).some((b) => /size not confirmed/i.test(b))) &&
+  (s.variant_diff_badges || []).every((b) => NOT_A_DIFFERENCE.test(b));
+
 /** A listing that is not confirmed as the same product. What differs comes first, in a few words. */
-export function OtherRow({ store: s }: { store: StoreRankingChoice }) {
+export function OtherRow({ store: s, vendors = {} }: { store: StoreRankingChoice; vendors?: VendorReports }) {
   const name = storeName(s);
-  const priced = s.listed_price > 0 && !s.price_unconfirmed;
+  const about = s.price_source === "google";
+  const priced = s.listed_price > 0 && (about || !s.price_unconfirmed);
+  const listed = isAlsoSold(s);
+  const choose = (s.variant_diff_badges || []).some((b) => /size not confirmed/i.test(b)) ? "Choose your size there" : "";
+  const pack = listed && /^Quantity: (.+?) \(not stated/.exec((s.variant_diff_badges || []).join("|"))?.[1];
   const differs = [
     ...(s.variant_diff_badges || []).filter((b) => !/^open the store/i.test(b)).map(shortDifference),
     s.title_spec_conflict && "Page contradicts itself",
     s.in_stock === false && "Out of stock",
   ].filter(Boolean).slice(0, 2) as string[];
+  // Google's panel is the link for some shops; the vendor check finds the shop's own address, and so its logo
+  const domain = vendors[storeKey(s)]?.domain;
+  const mark = /\/\/(www\.)?google\./.test(s.url || "") ? (domain ? `https://${domain}` : undefined) : s.url;
   return (
     <div className="flex items-center gap-3.5 border-t border-border px-4 py-3.5 first:border-t-0 sm:px-5">
-      <BrandMark name={name} url={s.url} size="lg" />
+      <BrandMark key={mark} name={name} url={mark} size="lg" />
       <div className="min-w-0 flex-1">
         <p className="text-[15px] font-semibold tracking-[-0.01em]">{name}</p>
-        <p className="mt-1 flex flex-wrap gap-1.5">
+        {listed ? <p className="mt-0.5 truncate text-[13px] text-muted">{[choose, pack, s.unit_price_label].filter(Boolean).join(", ") || s.title}</p> : <p className="mt-1 flex flex-wrap gap-1.5">
           {(differs.length ? differs : ["Check version"]).map((d) => <span key={d} className="rounded-[10px] bg-warn-subtle px-2 py-0.5 text-[12px] font-medium text-warn">{d}</span>)}
-        </p>
+          {s.unit_price_label && <span className="py-0.5 text-[12px] text-muted">{s.unit_price_label}</span>}
+        </p>}
+        <div className="mt-1.5 flex empty:hidden"><VendorBadge report={vendors[storeKey(s)]} /></div>
       </div>
-      <PriceLink url={s.url} name={name} price={priced ? s.listed_price : null} muted />
+      <PriceLink url={s.url} name={name} price={priced ? s.listed_price : null} about={about} muted={!listed} />
     </div>
   );
 }

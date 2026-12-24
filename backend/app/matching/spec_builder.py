@@ -29,6 +29,7 @@ from app.matching.contracts import (
     select_highest_precedence_attr,
     verify_llm_span,
 )
+from app.matching.model_codes import lenses
 from app.matching.normalize import (
     normalize_color,
     normalize_condition,
@@ -366,13 +367,16 @@ def _extract_title_attributes_and_core_model(
     elif any(k in t_low for k in ("open box", "open-box", "unboxed", "store display unit", "demo unit")):
         attrs["condition"] = Attr(name="condition", kind=AttrKind.ENUM, raw="Open Box", norm="open_box", evidence=ev)
 
+    if lens := lenses(title):
+        attrs["lens"] = Attr(name="lens", kind=AttrKind.ENUM, raw=lens, norm=lens, evidence=ev)
+
     # 2. RAM + Storage
     for k, a in parse_ram_and_storage(title, evidence=ev).items():
         attrs[k] = a
 
     # 3. Pack + Unit Size (for grocery/personal care/appliances/multipacks)
     for k, a in parse_pack_and_quantity(title, evidence=ev).items():
-        if k == "unit_size" and ("storage" in attrs or "ram" in attrs):
+        if ("storage" in attrs or "ram" in attrs) and (k == "unit_size" or a.norm == "1"):  # the device's own weight
             continue
         attrs[k] = a
 
