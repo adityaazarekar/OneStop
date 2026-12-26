@@ -517,7 +517,8 @@
     const about = s.price_source === "google"; // a store we do not open: the price Google lists
     const priced = s.listed_price > 0 && (about || !s.price_unconfirmed);
     const stock = gone ? s.stock_note || "Out of stock" : s.stock_confirmed === false ? "Check stock" : s.is_current_store ? "This page" : "In stock";
-    const differs = (s.variant_diff_badges || []).filter((b) => !/^open the store/i.test(b)).slice(0, 2).map(shortDifference).join(", ") || "Check version";
+    const samePhoto = (s.match_reasons || []).includes("photo_match");
+    const differs = (s.variant_diff_badges || []).filter((b) => !/^open the store/i.test(b)).slice(0, 2).map(shortDifference).join(", ") || (samePhoto ? "Same photo, price from Google" : "Check version");
     const price = priced ? `${about ? "~" : ""}${fmt(s.listed_price)}` : "See price";
     const look = `os-go${isPick ? " os-pick" : gone || !exact ? " os-dim" : ""}`;
     return `
@@ -529,7 +530,7 @@
         </div>
         ${vendorHtml(vendorOf("store", s.store_name), "Shop")}
         ${vendorHtml(vendorOf("seller", s.seller_name), `Seller ${s.seller_name}`)}
-        ${gone || !exact ? "" : offersHtml(offers, open)}
+        ${gone || !priced ? "" : offersHtml(offers && { ...offers, url: offers.url || s.url }, open)}
       </div>`;
   }
 
@@ -556,7 +557,8 @@
 
     const a = data.analysis;
     const ranking = a.ranking?.ranked_stores || [];
-    const offersOf = (s) => ranking.find((r) => (r.url || r.store) === (s.url || s.retailer) && Math.abs(r.sticker_price_inr - s.listed_price) < 1);
+    const keyOf = (s) => (/\/\/(www\.)?google\./.test(s.url || "") ? s.retailer : s.url || s.retailer);
+    const offersOf = (s) => ranking.find((r) => (r.url || r.store) === keyOf(s) && Math.abs(r.sticker_price_inr - s.listed_price) < 1);
     const finalOf = (s) => offersOf(s)?.ways_to_pay.best.final ?? s.listed_price;
     const stores = a.ranked_store_choices || [];
     const here = stores.find((s) => s.is_current_store);
@@ -602,7 +604,7 @@
         <div class="os-list">
           ${reviewsHtml(a.reviews)}
           ${exact.map((s) => storeHtml(s, offersOf(s), compared && s === pick, !compared && s.is_current_store)).join("")}
-          ${others.slice(0, 6).map((s) => storeHtml(s, null, false, false)).join("")}
+          ${others.slice(0, 10).map((s) => storeHtml(s, offersOf(s), false, false)).join("")}
           ${(a.quick_commerce_quotes || []).map((q) => plainRow(q.app_name, q.eta_minutes_label || "", fmt(q.selling_price), q.url)).join("")}
           ${confirmLinks.map((c) => plainRow(c.store_name, "Open to check", "See price", c.url)).join("")}
         </div>

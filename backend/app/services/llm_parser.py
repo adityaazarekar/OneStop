@@ -26,6 +26,7 @@ from app.schemas.extraction import (
     ExecutiveSummary,
     InvoiceExtracted,
     ListingVerdicts,
+    PhotoVerdicts,
     ReviewPoints,
     VendorVoices,
     ProductCard,
@@ -413,7 +414,7 @@ class LLMParser:
 
     # ── Core LLM call ───────────────────────
 
-    async def _call(self, prompt: str, schema: type[T], timeout: float = LLM_CALL_TIMEOUT_SECONDS) -> T:
+    async def _call(self, prompt: str | list, schema: type[T], timeout: float = LLM_CALL_TIMEOUT_SECONDS) -> T:
         """Ask the model; when it is busy, slow or limited, ask the backup too and take the first good answer."""
         global _llm_health_state
         if self._client is None:
@@ -444,7 +445,7 @@ class LLMParser:
         _llm_health_state = "degraded"
         raise error if isinstance(error, LLMParserError) else LLMParserError(f"LLM call timed out after {timeout}s")
 
-    async def _ask(self, model: str, prompt: str, schema: type[T], timeout: float) -> T:
+    async def _ask(self, model: str, prompt: str | list, schema: type[T], timeout: float) -> T:
         global _replacement_model
         try:
             resp = await asyncio.wait_for(
@@ -626,6 +627,31 @@ class LLMParser:
             return None
         await self._set_cache(key, verdicts)
         return verdicts
+
+    async def compare_photos(self, title: str, photos: list[bytes]) -> PhotoVerdicts | None:
+        """Photo 0 is the shopper's product. Says for every other photo whether it shows the same product and in which colour."""
+        from app.matching.photos import data_url, key_of
+
+        if self._client is None or len(photos) < 2:
+            return None
+        key = self._hash(key_of(photos), "photos2")
+        if cached := await self._get_cached(key, PhotoVerdicts):
+            return cached
+        ask = (
+            f"Photo 0 is the product a shopper picked: {title[:150]}. The other photos are from shops. Photos come in the order 0, 1, 2 and so on.\n"
+            "For every other photo: d = \"S\" when it shows the same product with the same design, print and wording (another angle, a model wearing it or "
+            "another background does not matter), \"D\" when the design, print, wording or type of product differs, \"?\" when you cannot tell.\n"
+            "c = the main colour of the product itself in one plain English word, for photo 0 too. Read any text on the product before deciding.\n"
+            "Return only JSON, for example {\"0\": {\"c\": \"black\"}, \"1\": {\"d\": \"S\", \"c\": \"black\"}, \"2\": {\"d\": \"D\", \"c\": \"white\"}}."
+        )
+        try:
+            found = await self._call([{"type": "text", "text": ask}, *({"type": "image_url", "image_url": {"url": data_url(p)}} for p in photos)],
+                                     PhotoVerdicts, timeout=15.0)
+        except Exception as exc:
+            logger.warning("compare_photos failed: %s", exc)
+            return None
+        await self._set_cache(key, found)
+        return found
 
     async def review_points(self, product: str, reviews: list[str]) -> ReviewPoints | None:
         """The praise and complaints in each review. The caller checks every quote against the review."""

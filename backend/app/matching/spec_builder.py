@@ -29,7 +29,7 @@ from app.matching.contracts import (
     select_highest_precedence_attr,
     verify_llm_span,
 )
-from app.matching.model_codes import lenses
+from app.matching.model_codes import colour_is_only_a_name, lenses, without_named_colours
 from app.matching.normalize import (
     normalize_color,
     normalize_condition,
@@ -429,7 +429,7 @@ def _extract_title_attributes_and_core_model(
         # Sort known color words longest-first so "Deep Blue" / "Natural Titanium" match before "Blue"
         for cw in sorted(_KNOWN_COLOR_WORDS, key=len, reverse=True):
             # "Copper Condenser" and "100% Copper Tubes" say what the part is made of
-            m_col = re.search(rf"\b({re.escape(cw)})\b(?!\s+(?:cond|coil|tub|pipe|wir|wind|bottom))", title, re.I)
+            m_col = re.search(rf"\b({re.escape(cw)})\b(?!\s+(?:cond|coil|tub|pipe|wir|wind|bottom))", without_named_colours(title), re.I)
             if m_col:
                 a_col = _build_typed_attr("color", m_col.group(1), Source.TITLE_PARSE, span=m_col.group(1))
                 if a_col:

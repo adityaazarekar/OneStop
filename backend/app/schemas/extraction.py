@@ -236,6 +236,15 @@ class VendorVoice(BaseModel):
     q: str = ""    # the words that show it, copied exactly
 
 
+class PhotoVerdict(BaseModel):
+    d: str = "?"   # S same product and design, D another one, ? cannot tell
+    c: str = ""    # main colour of the product
+
+
+class PhotoVerdicts(RootModel[dict[str, PhotoVerdict]]):
+    """What each numbered photo shows, next to photo 0, the shopper's product."""
+
+
 class ReviewPoint(BaseModel):
     m: str = ""    # "+" praise, "-" complaint
     t: str = ""    # topic

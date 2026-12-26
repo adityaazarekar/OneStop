@@ -39,7 +39,8 @@ _locks: dict[str, asyncio.Lock] = {}
 
 
 def store_key(name: str) -> str:
-    key = re.sub(r"[^a-z0-9]", "", name.lower())
+    name = re.sub(r"(?:[._](?:com|co[._]in|in|net|store|shop)|\s+india)$", "", name.strip().lower())  # "FirstCry India", "nykaafashion_com"
+    key = re.sub(r"[^a-z0-9]", "", name)
     key = re.sub(_CARD_WORDS, "", key) or key
     return _ALIASES.get(key, key)
 
@@ -153,7 +154,7 @@ def read_buyhatke(body: str, url: str, store: str) -> GiftCardRate | None:
         return None
     limits = card["amountRestrictions"]
     rates = {int(v): Decimal(str(r)) for v, r in (card.get("denominationDisMap") or {}).items()
-             if 0 < r <= 50 and limits["minAmount"] <= int(v) <= limits["maxAmount"]}
+             if 0 < float(r) <= 50 and int(limits["minAmount"]) <= int(v) <= int(limits["maxAmount"])}  # some cards send numbers as text
     if not rates:
         return None
     terms = " ".join(card.get("termsAndConditions") or [])

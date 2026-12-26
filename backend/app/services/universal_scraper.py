@@ -51,6 +51,7 @@ logger = logging.getLogger(__name__)
 
 # Strict non-retailer / aggregator / tracker / coupon / forum blocklist
 BLOCKED_NON_RETAILER_DOMAINS = (
+    "flipshope.com",
     "pricehistory.app",
     "pricehistoryapp.com",
     "pricehistory.in",

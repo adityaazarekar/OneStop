@@ -126,3 +126,21 @@ def lenses(title: str) -> str | None:
 def tier_text(title: str) -> str:
     """The part of a title where a word like Pro or Ultra names the model."""
     return _ULTRA_FEATURE.sub(" ", re.split(r"\s\|\s|\bwith\b", title or "", maxsplit=1, flags=re.I)[0])
+
+
+# "Ice Cream Sandwich Tee" is no cream shirt and "Green Tea" no green item: here the colour word names a thing
+_THING_WITH_A_COLOUR = re.compile(
+    r"\b(?:(?:ice|face|hand|body|foot|cold|day|night|shaving|sun|butter|fresh|sour|hair|eye|moisturi[sz]ing|whitening|fairness)[\s-]+cream"
+    r"|cream[\s-]+(?:biscuits?|cheese|rolls?|wafers?|cookies?)|(?:green|black|white|red|blue)[\s-]+(?:tea|coffee|pepper|chana|gram|rice|wine|cardamom|tooth\w*|berry)"
+    r"|(?:olive|mint|orange|peach|coral|rose)[\s-]+(?:oil|juice|water|leaves|flavou?r|candy|syrup)|(?:gold|silver)[\s-]+(?:coin|loan|foil)"
+    r"|(?:gold|silver|orange|black|blue)[\s-]+(?:edition|label|series|friday|star))\b", re.I)
+
+
+def without_named_colours(title: str) -> str:
+    return _THING_WITH_A_COLOUR.sub(" ", title or "")
+
+
+def colour_is_only_a_name(title: str, colour: str | None) -> bool:
+    """The title has this colour word, but only inside the name of a thing."""
+    word = rf"\b{re.escape((colour or '').strip())}\b"
+    return bool((colour or "").strip()) and re.search(word, title or "", re.I) is not None and re.search(word, without_named_colours(title), re.I) is None

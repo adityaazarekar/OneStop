@@ -25,20 +25,19 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
 // The same offer maths as the web app, so both show the same price for the same store and cards.
 async function rankStores(analysis, payload) {
-  const exact = (analysis?.ranked_store_choices || []).filter(
-    (s) => ["exact_match", "lesser_known_store"].includes(s.store_bucket) && s.in_stock !== false && s.listed_price > 0 &&
-      !s.price_unconfirmed && !s.is_grey_import && !s.title_spec_conflict
+  const priced = (analysis?.ranked_store_choices || []).filter(
+    (s) => s.in_stock !== false && s.listed_price > 0 && (!s.price_unconfirmed || s.price_source === "google")
   );
-  if (!exact.length) return null;
+  if (!priced.length) return null;
   try {
     const w = await chrome.storage.local.get(["userCardIds", "isPrime"]);
     const resp = await fetch(`${API_BASE}/compare-offers`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        stores: exact.slice(0, 12).map((s) => ({
+        stores: priced.slice(0, 40).map((s) => ({
           store: s.retailer,
-          url: s.url || "",
+          url: /\/\/(www\.)?google\./.test(s.url || "") ? "" : s.url || "", // Google's own panel is no shop page
           sticker_price_inr: s.listed_price,
           raw_offer_texts: s.raw_bank_offers?.length ? s.raw_bank_offers : s.is_current_store ? payload.raw_bank_offers || [] : [],
         })),

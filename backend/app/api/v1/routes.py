@@ -91,6 +91,8 @@ from app.services.store_ranker import rank_stores_fairly
 from app.api.v1.savings import require_admin
 from app.matching.live_gate import gate_live_candidate
 from app.pricing.ways_to_pay import GiftCardRate
+from app.discovery.google import compares_prices
+from app.matching.live_gate import shopper_specs
 from app.services.universal_scraper import extract_from_url, is_blocked_non_retailer_domain
 from app.services.vault_service import (
     days_remaining,
@@ -242,7 +244,7 @@ def _remember_page(specs: dict, payload: ClientPayload) -> dict:
     """The product's saved details plus what this store page showed.
 
     Offers belong to the store whose page showed them, so another store's page replaces them all."""
-    out = dict(specs)
+    out = shopper_specs(specs, payload.title)
     if payload.delivery_estimate:
         out["delivery_estimate"] = payload.delivery_estimate
     if payload.page_pincode:
@@ -258,6 +260,10 @@ def _remember_page(specs: dict, payload: ClientPayload) -> dict:
         out["raw_bank_offers"] = list(dict.fromkeys(payload.raw_bank_offers))[:20]
         out["raw_coupons"] = list(dict.fromkeys(payload.raw_coupons))[:8]
         out["page_offers_store"] = payload.retailer
+    if found := list(dict.fromkeys([*payload.raw_bank_offers, *payload.raw_coupons]))[:20]:
+        # Each shop keeps the offers its own page showed, so opening a second shop does not lose the first one's
+        kept = {k: v for k, v in (out.get("offers_by_store") or {}).items() if k != payload.retailer}
+        out["offers_by_store"] = dict([*kept.items(), (payload.retailer, {"at": datetime.now(timezone.utc).isoformat(), "texts": found})][-10:])
     return out
 
 
@@ -276,6 +282,8 @@ async def _run_analysis_pipeline(
     t_pipe0 = time.perf_counter()
     from app.services.product_matcher import is_generic_or_invalid_listing
     is_invalid, reason = is_generic_or_invalid_listing(payload.title, payload.listed_price, payload.url)
+    if payload.url and (is_blocked_non_retailer_domain(payload.url) or compares_prices(payload.url, payload.title or "")):
+        raise HTTPException(status_code=422, detail="This site compares or tracks prices and sells nothing itself. Open the product in a shop.")
     if is_invalid:
         raise HTTPException(
             status_code=422,
@@ -1365,7 +1373,7 @@ async def get_product_details(
         "model_name": product.model_name,
         "mpn_or_ean": product.mpn_or_ean,
         "category": product.category,
-        "variant_specs": product.variant_specs or {},
+        "variant_specs": shopper_specs(product.variant_specs, product.model_name),
         "created_at": str(product.created_at),
         "listings": [
             {
@@ -1797,7 +1805,7 @@ class CompareOfferStoreInput(BaseModel):
 
 
 class CompareOffersRequest(BaseModel):
-    stores: list[CompareOfferStoreInput] = Field(min_length=1, max_length=20)
+    stores: list[CompareOfferStoreInput] = Field(min_length=1, max_length=40)
     brand: str | None = None
     category: str | None = None
     sku: str | None = None

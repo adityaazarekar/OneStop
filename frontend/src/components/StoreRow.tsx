@@ -1,11 +1,14 @@
 "use client";
 
-import { ArrowUpRight, ChevronDown, Zap } from "lucide-react";
+import { ArrowUpRight, Check, ChevronDown, Zap } from "lucide-react";
 import { BrandMark } from "@/components/BrandMark";
 import { hasSeller, sellerKey, storeKey, VendorBadge, VendorReports } from "@/components/VendorCheck";
 import { mostSaved, WaysToPay } from "@/components/WaysToPay";
 import { StoreOfferSummary, StoreRankingChoice } from "@/lib/types";
 import { formatINR, retailerLabel } from "@/lib/utils";
+
+/** Google's own panel, the only link some shops have */
+export const onGoogle = (url?: string | null) => /\/\/(www\.)?google\./.test(url || "");
 
 export const storeName = (s: StoreRankingChoice) => retailerLabel(s.store_name || s.retailer);
 
@@ -56,15 +59,32 @@ export function PriceLink({ url, name, price, strong, muted, about }: { url: str
   );
 }
 
+/** Every way to pay less at one shop, folded under its row. */
+function Offers({ offers, about }: { offers?: StoreOfferSummary; about?: boolean }) {
+  const saved = mostSaved(offers);
+  if (!offers || !(saved > 0 || offers.ways_to_pay.emi.length > 0)) return <div className="h-4" />;
+  return (
+    <details className="group">
+      <summary className="flex min-h-[44px] cursor-pointer items-center gap-1 pb-1 pl-[74px] pr-4 text-[14px] font-semibold text-save sm:pl-[78px]">
+        {saved > 0 ? `Save up to ${about ? "~" : ""}${formatINR(saved)} with offers` : "EMI plans"}
+        <ChevronDown className="h-4 w-4 transition-transform duration-300 group-open:rotate-180" />
+      </summary>
+      <div className="bg-bg/70 px-4 py-5 sm:px-5"><WaysToPay summary={offers} /></div>
+    </details>
+  );
+}
+
+function PhotoTick() {
+  return <span className="inline-flex items-center gap-0.5 rounded-full bg-surface-2 px-2 py-0.5 text-[11px] font-semibold text-save"><Check className="h-3 w-3" />Same photo</span>;
+}
+
 export function StoreRow({ store: s, offers, badges, isPick, pincode, i, vendors }: {
   store: StoreRankingChoice; offers?: StoreOfferSummary; badges: string[]; isPick: boolean; pincode: string; i: number; vendors: VendorReports;
 }) {
   const name = storeName(s);
   const gone = s.in_stock === false;
   const unsure = s.stock_confirmed === false;
-  const saved = mostSaved(offers);
   const fee = offers?.ways_to_pay.best.fee;
-  const has = offers && (saved > 0 || offers.ways_to_pay.emi.length > 0);
   const where = gone ? s.stock_note || "Out of stock" : unsure ? "Check stock" : known(s.eta_label) || (s.pincode_confirmed && pincode ? `Delivers to ${pincode}` : "In stock");
   return (
     <div className="rise border-t border-border first:border-t-0" style={{ "--i": i } as React.CSSProperties}>
@@ -85,23 +105,14 @@ export function StoreRow({ store: s, offers, badges, isPick, pincode, i, vendors
             {hasSeller(s) ? `, sold by ${s.seller_name}` : ""}
           </p>
           <div className="mt-1.5 flex flex-wrap gap-1.5 empty:hidden">
+            {s.photo_match && <PhotoTick />}
             <VendorBadge report={vendors[storeKey(s)]} />
             {hasSeller(s) && <VendorBadge report={vendors[sellerKey(s)]} label="Seller" />}
           </div>
         </div>
         <PriceLink url={s.url} name={name} price={s.listed_price} strong={isPick} muted={gone} />
       </div>
-      {has ? (
-        <details className="group">
-          <summary className="flex min-h-[44px] cursor-pointer items-center gap-1 pb-1 pl-[74px] pr-4 text-[14px] font-semibold text-save sm:pl-[78px]">
-            {saved > 0 ? `Save up to ${formatINR(saved)} with offers` : "EMI plans"}
-            <ChevronDown className="h-4 w-4 transition-transform duration-300 group-open:rotate-180" />
-          </summary>
-          <div className="bg-bg/70 px-4 py-5 sm:px-5"><WaysToPay summary={offers} /></div>
-        </details>
-      ) : (
-        <div className="h-4" />
-      )}
+      <Offers offers={offers} />
     </div>
   );
 }
@@ -118,7 +129,7 @@ export const isAlsoSold = (s: StoreRankingChoice) =>
   (s.variant_diff_badges || []).every((b) => NOT_A_DIFFERENCE.test(b));
 
 /** A listing that is not confirmed as the same product. What differs comes first, in a few words. */
-export function OtherRow({ store: s, vendors = {} }: { store: StoreRankingChoice; vendors?: VendorReports }) {
+export function OtherRow({ store: s, vendors = {}, offers }: { store: StoreRankingChoice; vendors?: VendorReports; offers?: StoreOfferSummary }) {
   const name = storeName(s);
   const about = s.price_source === "google";
   const priced = s.listed_price > 0 && (about || !s.price_unconfirmed);
@@ -132,9 +143,10 @@ export function OtherRow({ store: s, vendors = {} }: { store: StoreRankingChoice
   ].filter(Boolean).slice(0, 2) as string[];
   // Google's panel is the link for some shops; the vendor check finds the shop's own address, and so its logo
   const domain = vendors[storeKey(s)]?.domain;
-  const mark = /\/\/(www\.)?google\./.test(s.url || "") ? (domain ? `https://${domain}` : undefined) : s.url;
+  const mark = onGoogle(s.url) ? (domain ? `https://${domain}` : undefined) : s.url;
   return (
-    <div className="flex items-center gap-3.5 border-t border-border px-4 py-3.5 first:border-t-0 sm:px-5">
+    <div className="border-t border-border first:border-t-0">
+      <div className="flex items-center gap-3.5 px-4 pt-3.5 sm:px-5">
       <BrandMark key={mark} name={name} url={mark} size="lg" />
       <div className="min-w-0 flex-1">
         <p className="text-[15px] font-semibold tracking-[-0.01em]">{name}</p>
@@ -142,9 +154,11 @@ export function OtherRow({ store: s, vendors = {} }: { store: StoreRankingChoice
           {(differs.length ? differs : ["Check version"]).map((d) => <span key={d} className="rounded-[10px] bg-warn-subtle px-2 py-0.5 text-[12px] font-medium text-warn">{d}</span>)}
           {s.unit_price_label && <span className="py-0.5 text-[12px] text-muted">{s.unit_price_label}</span>}
         </p>}
-        <div className="mt-1.5 flex empty:hidden"><VendorBadge report={vendors[storeKey(s)]} /></div>
+        <div className="mt-1.5 flex flex-wrap gap-1.5 empty:hidden">{s.photo_match && <PhotoTick />}<VendorBadge report={vendors[storeKey(s)]} /></div>
       </div>
       <PriceLink url={s.url} name={name} price={priced ? s.listed_price : null} about={about} muted={!listed} />
+      </div>
+      <Offers offers={priced && offers ? { ...offers, url: offers.url || s.url } : undefined} about={about} />
     </div>
   );
 }

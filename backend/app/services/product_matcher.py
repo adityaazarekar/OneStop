@@ -810,6 +810,10 @@ async def _upsert_listing(
     return listing
 
 
+# Short words that need their edges: "tee" is also in "steel"
+_CLOTHES = re.compile(r"\b(?:tees?|(?:tank|crop) top|polo|shorts|kurti|leggings?|skirt|sweater|cardigan|blazer|heels|boots|slippers?|flip[\s-]?flops|clogs|socks|lehenga|blouse|pyjamas?)\b")
+
+
 def _guess_category(title: str) -> str:
     t = (title or "").lower()
     if any(w in t for w in ("phone", "iphone", "galaxy s", "galaxy a", "galaxy m", "redmi", "oneplus", "pixel", "smartphone")):
@@ -826,7 +830,7 @@ def _guess_category(title: str) -> str:
         return "wearable"
     if any(w in t for w in ("refrigerator", "fridge", "washing machine", "air conditioner", "split ac", "window ac", "microwave", "dishwasher", "geyser", "purifier", "vacuum")):
         return "appliances"
-    if any(w in t for w in ("shirt", "t-shirt", "tshirt", "jeans", "trouser", "kurta", "saree", "dress", "jacket", "hoodie", "sneaker", "shoe", "sandal", "loafer", "denim", "jogger")):
+    if any(w in t for w in ("shirt", "t-shirt", "tshirt", "jeans", "trouser", "kurta", "saree", "dress", "jacket", "hoodie", "sneaker", "shoe", "sandal", "loafer", "denim", "jogger")) or _CLOTHES.search(t):
         return "fashion"
     if any(w in t for w in ("serum", "sunscreen", "moisturizer", "cleanser", "face wash", "shampoo", "conditioner", "lipstick", "foundation", "perfume", "eau de parfum", "lotion", "cream", "toner")):
         return "beauty"

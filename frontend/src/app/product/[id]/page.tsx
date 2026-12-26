@@ -7,7 +7,7 @@ import dynamic from "next/dynamic";
 import { BrandMark } from "@/components/BrandMark";
 import { useCardWallet } from "@/components/CardWalletProvider";
 import { CompareProgress, ComparePhase, StoreProgress } from "@/components/CompareProgress";
-import { deliveryMinutes, isAlsoSold, isExact, isTwin, OtherRow, PriceLink, storeName, StoreRow } from "@/components/StoreRow";
+import { deliveryMinutes, isAlsoSold, isExact, isTwin, onGoogle, OtherRow, PriceLink, storeName, StoreRow } from "@/components/StoreRow";
 import { shortLabel } from "@/components/WaysToPay";
 import { hasSeller, sellerKey, storeKey, useVendorReports, vendorRisk } from "@/components/VendorCheck";
 import { BuyerReviews, VerdictCard } from "@/components/Verdict";
@@ -41,6 +41,7 @@ import { formatINR, retailerLabel } from "@/lib/utils";
 
 // The chart draws on a canvas and is far down the page
 /** Stores that refuse servers. OneStop never contacts them: these are links for the shopper to open. */
+const OFFERS_KEPT_MS = 3 * 86_400_000; // bank offers seen on a shop page are not shown after three days
 const QUICK_APPS = [
   ["Blinkit", "https://blinkit.com/s/?q="],
   ["Zepto", "https://www.zepto.com/search?query="],
@@ -274,6 +275,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
           unit_price_label: q.unit_price_label || null,
           raw_bank_offers: q.raw_bank_offers || [],
           image_url: q.image_url || null,
+          photo_match: (q.match_reasons || []).includes("photo_match"),
         };
         // One row per store: a better page of the same store replaces the first one found
         setLiveStores((prev) => [...prev.filter((s) => s.url !== row.url && s.retailer !== row.retailer), row]);
@@ -349,7 +351,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
           // Only the page the user opened is this product for certain
           store_bucket: idx === 0 && (l.match_confidence ?? 0) >= 1 ? "exact_match" : "unverified",
         }));
-    const live = liveStores.map((q) => ({ ...q, store_name: storeProgress.find((p) => !p.quick && p.domain.includes(".") && q.url.includes(p.domain))?.label || q.store_name }));
+    const live = liveStores.map((q) => ({ ...q, store_name: (!onGoogle(q.url) && storeProgress.find((p) => !p.quick && p.domain.includes(".") && q.url.includes(p.domain))?.label) || q.store_name }));
     // A price far below what several shops ask for the same item was misread (a phone at ₹249): never call it the best
     const asked = live.filter((q) => isExact(q) && q.listed_price > 0).map((q) => q.listed_price).sort((a, b) => a - b);
     const usual = asked.length >= 2 ? asked[Math.floor(asked.length / 2)] : 0;
@@ -393,19 +395,26 @@ export default function ProductDecisionPage({ params }: PageProps) {
 
   const pageOffers = product?.variant_specs?.raw_bank_offers;
   const pageOffersStore = product?.variant_specs?.page_offers_store;
+  const offersByStore = (product?.variant_specs?.offers_by_store || {}) as Record<string, { at: string; texts: string[] }>;
+  const seenOffers = (store: string) => {
+    const kept = offersByStore[store];
+    if (kept) return Date.now() - new Date(kept.at).getTime() < OFFERS_KEPT_MS ? kept.texts : [];
+    return store === pageOffersStore && Array.isArray(pageOffers) ? pageOffers.map(String) : [];
+  };
   const offerInputs = JSON.stringify(
     allStores
-      .filter((s) => isExact(s) && s.in_stock !== false && s.listed_price > 0)
-      .slice(0, 12)
+      .filter((s) => s.in_stock !== false && s.listed_price > 0 && (!s.price_unconfirmed || s.price_source === "google"))
+      .sort((a, b) => Number(isExact(b)) - Number(isExact(a)) || Number(isAlsoSold(b)) - Number(isAlsoSold(a)))
+      .slice(0, 40)
       .map((s) => ({
         store: s.retailer,
-        url: s.url || "",
+        url: onGoogle(s.url) ? "" : s.url || "", // Google's own panel is no shop page to read offers from
         sticker_price_inr: s.listed_price,
-        raw_offer_texts: s.raw_bank_offers?.length ? s.raw_bank_offers : s.retailer === pageOffersStore && Array.isArray(pageOffers) ? pageOffers.map(String) : [],
+        raw_offer_texts: s.raw_bank_offers?.length ? s.raw_bank_offers : seenOffers(s.retailer),
       }))
   );
 
-  // Work out every way to pay at each store that has the exact product
+  // Work out every way to pay at each store on the page
   useEffect(() => {
     if (!product || offerInputs === "[]") return;
     let cancelled = false;
@@ -510,7 +519,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
   const summaries = new Map<string, StoreOfferSummary>();
   (ranking?.ranked_stores || []).forEach((u) => summaries.set(u.url || u.store, u));
   const offersOf = (s: StoreRankingChoice) => {
-    const u = summaries.get(s.url || s.retailer);
+    const u = summaries.get(onGoogle(s.url) ? s.retailer : s.url || s.retailer);
     // A summary worked out for an older price of this store is not reused
     return u && Math.abs(u.sticker_price_inr - s.listed_price) < 1 ? u : undefined;
   };
@@ -543,6 +552,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
   // The one thing to know about the pick. A warning goes before a reason to buy.
   const seller = pick && vendorRisk(pick, vendors) === 1 ? vendors[sellerKey(pick)] : undefined;
   const cheaper = pick && sortedExact.find((s) => finalOf(s) < finalOf(pick) && vendorRisk(s, vendors) > vendorRisk(pick, vendors));
+  const elsewhere = pick && listed.filter((s) => s.listed_price > 0 && vendorRisk(s, vendors) === 0 && finalOf(s) < finalOf(pick)).sort((a, b) => finalOf(a) - finalOf(b))[0];
   const pickSeller = pick && hasSeller(pick) ? vendors[sellerKey(pick)] : undefined;
   const alternative = pick && vendorRisk(pick, vendors) > 0
     ? sortedExact.filter((s) => s !== pick && vendorRisk(s, vendors) === 0 && vendors[storeKey(s)]).sort((a, b) => finalOf(a) - finalOf(b))[0] : undefined;
@@ -552,6 +562,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
     : vendorRisk(pick, vendors) >= 2 ? `${vendors[storeKey(pick)].headline}: read about this shop before you pay`
     : cheaper ? `${formatINR(finalOf(pick) - finalOf(cheaper))} less at ${storeName(cheaper)}, a shop to check first`
     : pick.stock_confirmed === false ? "Check stock before you pay"
+    : elsewhere ? `${elsewhere.price_source === "google" ? "About " : ""}${formatINR(finalOf(pick) - finalOf(elsewhere))} less at ${storeName(elsewhere)}, if it has yours`
     : pick.is_current_store && isOld ? `Price read ${readAt}`
     : pinOk && !pick.pincode_confirmed ? `Check delivery to ${pincode}`
     : lead > 0 && runnerUp ? `${formatINR(lead)} less than ${storeName(runnerUp)}${best?.saving ? ", with offers" : ""}`
@@ -688,7 +699,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
             <h2 className="text-[22px] font-semibold tracking-[-0.02em]">Also sold here</h2>
             <p className="text-[14px] text-muted">Every other shop we found for it. Prices marked ~ are from Google.</p>
           </div>
-          <Card className="overflow-hidden">{listed.filter((s) => s.listed_price > 0).map((s) => <OtherRow key={s.url || s.retailer} store={s} vendors={vendors} />)}</Card>
+          <Card className="overflow-hidden">{listed.filter((s) => s.listed_price > 0).map((s) => <OtherRow key={s.url || s.retailer} store={s} vendors={vendors} offers={offersOf(s)} />)}</Card>
           {listed.some((s) => !s.listed_price) && (
             <p className="px-1 text-[13px] text-muted">
               Price shown only in the shop:{" "}
@@ -734,14 +745,14 @@ export default function ProductDecisionPage({ params }: PageProps) {
             <h2 className="text-[22px] font-semibold tracking-[-0.02em]">Closest model</h2>
             <p className="text-[14px] text-muted">Only the end of the model number differs. Compare the specifications first.</p>
           </div>
-          <Card className="overflow-hidden">{twins.map((s) => <OtherRow key={s.url || s.retailer} store={s} vendors={vendors} />)}</Card>
+          <Card className="overflow-hidden">{twins.map((s) => <OtherRow key={s.url || s.retailer} store={s} vendors={vendors} offers={offersOf(s)} />)}</Card>
         </section>
       )}
 
       {near.length > 0 && (
         <section className="space-y-3">
           <h2 className="text-[22px] font-semibold tracking-[-0.02em]">Check before you buy</h2>
-          <Card className="overflow-hidden">{near.map((s) => <OtherRow key={s.url || s.retailer} store={s} vendors={vendors} />)}</Card>
+          <Card className="overflow-hidden">{near.map((s) => <OtherRow key={s.url || s.retailer} store={s} vendors={vendors} offers={offersOf(s)} />)}</Card>
         </section>
       )}
       {unverified.length > 0 && (
@@ -749,7 +760,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
           <summary className="inline-flex min-h-[36px] cursor-pointer items-center text-[14px] font-semibold text-muted hover:text-text">
             {unverified.length} smaller {unverified.length === 1 ? "shop" : "shops"}, not verified
           </summary>
-          <Card className="mt-2 overflow-hidden">{unverified.map((s) => <OtherRow key={s.url || s.retailer} store={s} />)}</Card>
+          <Card className="mt-2 overflow-hidden">{unverified.map((s) => <OtherRow key={s.url || s.retailer} store={s} offers={offersOf(s)} />)}</Card>
         </details>
       )}
 

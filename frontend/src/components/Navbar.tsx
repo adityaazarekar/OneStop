@@ -65,7 +65,7 @@ export function Navbar() {
             className="min-h-[44px] sm:min-h-[36px] px-2.5 sm:px-3 rounded-full bg-surface shadow-card ring-1 ring-border/70 text-[13px] sm:text-[14px] font-medium text-text hover:bg-surface-2 transition-colors duration-150 flex items-center gap-1.5 whitespace-nowrap"
           >
             <CreditCard strokeWidth={1.5} className="w-4 h-4 text-muted" />
-            <span>My cards</span>
+            <span className="max-[400px]:sr-only">My cards</span>
             {selectedIds.length > 0 && (
               <span className="money text-[12px] text-muted">
                 {selectedIds.length}

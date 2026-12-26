@@ -22,6 +22,7 @@ from urllib.parse import urlparse
 
 from app.matching.comparator import decide
 from app.matching.contracts import Attr, AttrDiff, AttrKind, Evidence, Source, VariantSpec, Verdict
+from app.matching.model_codes import colour_is_only_a_name
 from app.matching.normalize import normalize_gtin
 from app.matching.spec_builder import _build_typed_attr, build_variant_spec
 from app.matching.variant_comparison import _INCHES_RE, BIG_SCREEN_INCHES, QUANTITY_SIZE_RE, _screen, same_colour, title_names_colour
@@ -33,7 +34,7 @@ _STORE_LOCAL_ATTRS = frozenset({"asin", "fsn"})
 # nothing is new. Any other shop must state the condition itself.
 _STATES_NON_NEW_DOMAINS = (
     "amazon.in", "flipkart.com", "croma.com", "reliancedigital.in", "vijaysales.com",
-    "tatacliq.com", "jiomart.com", "myntra.com", "ajio.com", "nykaa.com",
+    "tatacliq.com", "jiomart.com", "myntra.com", "ajio.com", "nykaa.com", "nykaafashion.com", "firstcry.com",
     "poorvika.com", "sangeethamobiles.com", "paiinternational.in", "myg.in",
 )
 # These sellers deal in used and refurbished devices, and their titles often leave it out
@@ -70,6 +71,21 @@ _ATTR_LABELS = {
     "bundle": "In the box",
     "lens": "Lens",
 }
+
+
+def shopper_specs(specs: dict[str, Any] | None, title: str | None) -> dict[str, Any]:
+    """The saved details without two that nobody chose: a colour word out of the product's name ("Ice Cream Sandwich
+    Tee"), and for clothes the empty size picker. No size was picked, so no shop can have the wrong one."""
+    from app.services.product_matcher import _guess_category
+
+    out = dict(specs or {})
+    chosen = dict(out.get("selected_attrs") or {})
+    if not (chosen.get("color") or {}).get("value") and colour_is_only_a_name(title or "", str(out.get("color") or "")):
+        out.pop("color")
+    if "size" in chosen and not (chosen["size"] or {}).get("value") and not out.get("size") and _guess_category(title or "") == "fashion":
+        chosen.pop("size")
+        out["selected_attrs"] = chosen
+    return out
 
 
 @dataclass

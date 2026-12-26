@@ -15,7 +15,7 @@ from __future__ import annotations
 import statistics
 
 from app.schemas.extraction import CompetitorQuote, ListingSnapshot, StoreRankingChoice, VerifiedPaymentRule
-from app.matching.live_gate import gate_live_candidate
+from app.matching.live_gate import gate_live_candidate, shopper_specs
 from app.services.card_optimizer import CardLike
 from app.services.product_matcher import classify_store_candidate
 from app.services.rate_guard import extract_domain
@@ -224,7 +224,7 @@ def rank_stores_fairly(
 
             target = ClientPayload(
                 retailer=cur_ret_norm, url=current_url or "", title=target_title,
-                brand=target_brand, variant_specs=dict(target_specs or {}),
+                brand=target_brand, variant_specs=shopper_specs(target_specs, target_title),
             )
             if bucket in ("exact_match", "lesser_known_store"):
                 gate = gate_live_candidate(target, q, legacy_bucket=bucket, legacy_badges=diff_badges)

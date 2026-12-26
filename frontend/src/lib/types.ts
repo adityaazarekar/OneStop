@@ -191,6 +191,8 @@ export interface StoreRankingChoice {
   is_long_tail?: boolean;
   raw_bank_offers?: string[];
   image_url?: string | null;
+  /** The photo of this listing shows the product you picked */
+  photo_match?: boolean;
 }
 
 

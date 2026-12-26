@@ -9,7 +9,7 @@ from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field
 
-from app.matching.model_codes import relation, size_first_codes
+from app.matching.model_codes import colour_is_only_a_name, relation, size_first_codes, without_named_colours
 from app.matching.contracts import Verdict
 from app.matching.spec_builder import build_variant_spec, is_memory_text
 from app.schemas.extraction import ClientPayload, CompetitorQuote
@@ -152,8 +152,9 @@ def _extract_marketing_colour(title: str, specs: dict[str, Any] | None = None) -
     sel = s.get("selected_attrs") or {}
     if isinstance(sel.get("color"), dict) and sel["color"].get("value"):
         return str(sel["color"]["value"]).strip().title()
-    if s.get("color"):
+    if s.get("color") and not colour_is_only_a_name(title, str(s["color"])):
         return str(s["color"]).strip().title()
+    title = without_named_colours(title)
 
     # Check structured comma/pipe/parenthesis segments first (e.g. "Green Silk", "Black Velvet", "Pink Satin")
     segments = [seg.strip() for seg in re.split(r"[,|()\[\]]|\s+[-–—]\s+", title or "") if seg.strip()]
