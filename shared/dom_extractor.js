@@ -223,7 +223,8 @@
   function textFromTitle(length) {
     var all = document.body.innerText || document.body.textContent || "";
     var h1 = txt("h1");
-    var at = h1 ? all.replace(/[ \t]+/g, " ").indexOf(h1.slice(0, 60)) : -1;
+    // Headings set in capitals by the page's style come back in capitals here
+    var at = h1 ? all.replace(/[ \t]+/g, " ").toLowerCase().indexOf(h1.slice(0, 60).toLowerCase()) : -1;
     return at >= 0 ? all.replace(/[ \t]+/g, " ").substr(at, length) : "";
   }
 
@@ -237,6 +238,45 @@
       return parsePrice(m[1]);
     }
     return null;
+  }
+
+  // The version picked on this page, as the page prints it beside its buttons: "Series: R1", "COLOR — WHITE".
+  // Read between the heading and the buy button only; further down the same words describe the product.
+  var OPTION_LINE = /(?:^|\n)\s*((?:series|model|style|version|edition|variant|type|switch(?:es)?|layout|connectivity|colou?r|shade|finish|material|flavou?r|scent|size|storage|capacity|memory|ram|pack)(?: name)?)\s*[:—–]\s*([^\n:]{1,40})(?=\n|$)/gi;
+  function pickedOptions() {
+    var out = {}, m, t = textFromTitle(6000).split(/\n\s*(?:add to (?:cart|bag|basket)|buy (?:it )?now|pre-?order now)\b/i)[0];
+    OPTION_LINE.lastIndex = 0;
+    while ((m = OPTION_LINE.exec(t))) {
+      var name = m[1].replace(/ name$/i, "").toLowerCase(), value = m[2].trim();
+      if (/^(?:select|choose|please|pick)\b/i.test(value) || out[name]) continue;
+      out[name] = value.length > 3 && !/\d/.test(value) && value === value.toUpperCase() ? value.toLowerCase().replace(/\b[a-z]/g, function (c) { return c.toUpperCase(); }) : value;
+    }
+    qsa("fieldset input[type='radio']:checked, form[action*='/cart'] input[type='radio']:checked").forEach(function (el) {
+      var name = (((el.closest("fieldset") || document).querySelector("legend") || {}).textContent || el.name || "").replace(/^options?\[(.+)\]$/i, "$1").split(/[:—–\n]/)[0].trim().toLowerCase();
+      if (/^(?:series|model|style|version|edition|variant|type|switch(?:es)?|layout|connectivity|colou?r|shade|finish|material|flavou?r|scent|size|storage|capacity|memory|ram|pack)$/.test(name) && !out[name] && el.value && !/^\d{9,}$/.test(el.value)) out[name] = el.value.trim();
+    });
+    return out;
+  }
+
+  // The large product photo on screen: it follows the colour that is picked, og:image does not.
+  function onTop(el, r) { // slides of other colours lie behind it or outside the frame
+    var x = r.left + r.width / 2, y = r.top + r.height / 2, hit = document.elementFromPoint(x, y);
+    if (el.checkVisibility && !el.checkVisibility({ opacityProperty: true, visibilityProperty: true })) return false;
+    return !hit || hit === el || hit.contains(el) || hit.parentElement === el.parentElement;
+  }
+  function mainPhoto(colour) {
+    var best = null, size = 200 * 200, word = (colour || "").toLowerCase().replace(/[^a-z]+/g, "[^a-z]?");
+    // A file or description that names the picked colour ("R1_Black.jpg") is surer than what a moving gallery shows
+    var named = word && qsa("img").find(function (el) {
+      return /^https:/.test(el.currentSrc || el.src || "") && el.getBoundingClientRect().top + window.scrollY < 1400 && (el.naturalWidth || 0) >= 60 &&
+        new RegExp("(?:^|[^a-z])" + word + "(?:[^a-z]|$)", "i").test(decodeURIComponent((el.currentSrc || el.src).split("?")[0].split("/").pop()) + " | " + (el.alt || ""));
+    });
+    if (named) return named.currentSrc || named.src;
+    qsa("img").forEach(function (el) {
+      var r = el.getBoundingClientRect(), src = el.currentSrc || el.src || "";
+      if (r.top + window.scrollY < 1400 && r.width >= 200 && r.width * r.height > size && r.left < window.innerWidth && r.right > 0 && /^https:/.test(src) && onTop(el, r)) { best = src; size = r.width * r.height; }
+    });
+    return best;
   }
 
   // "450 g" or "3.2 kg" next to the heading. A network name (5G) and a memory size are not quantities.
@@ -1288,7 +1328,9 @@
       listedPrice = visiblePrice();
     }
     // One price per size or colour: take the one for the version on screen, not the cheapest
+    var picked = pickedOptions();
     if (pickedPrice) listedPrice = pickedPrice;
+    else if (Object.keys(picked).length && visiblePrice()) listedPrice = visiblePrice(); // the page's own data stays on its first version
     else if (new Set(offerPrices).size > 1) {
       var seenPrice = visiblePrice();
       if (offerPrices.indexOf(seenPrice) !== -1) listedPrice = seenPrice;
@@ -1386,6 +1428,7 @@
       delivery_fee: fees.deliveryFee,
       handling_fee: fees.handlingFee,
       variant_specs: {},
+      picked: picked,
     };
   }
 
@@ -1572,6 +1615,27 @@
     data.page_reviews = extractPageReviews(getJsonLd());
     data.recent_reviews = ((data.page_reviews && data.page_reviews.reviews) || []).slice(0, 8).map(function (r) { return r.text.slice(0, 400); });
 
+    // "R1 Series Mouse" with "Series: R1" picked is the R1: the name says so from here on
+    var picked = data.picked || {};
+    delete data.picked;
+    var said = " " + data.title.toLowerCase().replace(/[^a-z0-9+]+/g, " ") + " ";
+    var named = Object.keys(picked).filter(function (k) { return !/^(?:size|pack)$/.test(k) && !/colou?r|shade/.test(k); }).filter(function (k) {
+      var v = " " + picked[k].toLowerCase().replace(/[^a-z0-9+]+/g, " ").trim() + " ";
+      return said.indexOf(v) === -1 || /^(?:series|model|style|version|edition|variant)$/.test(k);
+    }).map(function (k) { return picked[k]; });
+    if (named.length) data.title = (data.title + " (" + named.join(" / ") + ")").substring(0, 300);
+    var attrs = (data.variant_specs.selected_attrs = data.variant_specs.selected_attrs || {});
+    [["color", picked.color || picked.colour || picked.shade], ["size", picked.size]].forEach(function (x) {
+      if (x[1] && !(attrs[x[0]] && attrs[x[0]].value)) {
+        attrs[x[0]] = { value: x[1], source: "dom_selected", span: x[1] };
+        data.variant_specs[x[0]] = x[1];
+      }
+    });
+
+    var amazonPhoto = retailer === "amazon_in" && qs("#landingImage, #imgTagWrapperId img, #imgBlkFront");
+    if (amazonPhoto) data.image_url = amazonPhoto.getAttribute("data-old-hires") || amazonPhoto.src;
+    else if (Object.keys(picked).length) data.image_url = mainPhoto(picked.color || picked.colour || picked.shade);
+    if (!/^https:/.test(data.image_url || "")) data.image_url = null;
     var ogImg = metaContent("og:image");
     if (ogImg && !data.image_url) {
       data.image_url = ogImg;

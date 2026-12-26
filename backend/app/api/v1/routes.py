@@ -240,6 +240,14 @@ async def _process_competitor_quotes(
     return valid_snaps
 
 
+def _name_in_address(product: CanonicalProduct, listings: list[RetailerListing]) -> dict[str, str]:
+    """Products saved before page titles were kept: "R1" is ATK-Dragonfly-R1-Wireless-Gaming in its shop's address."""
+    if len((product.model_name or "").split()) > 2:
+        return {}
+    return next(({"page_title": s.replace("-", " "), "page_title_store": l.retailer} for l in listings for s in urlparse(l.listing_url or "").path.split("/")
+                 if s.count("-") >= 3 and (product.brand or "").lower() in s.lower()), {})
+
+
 def _remember_page(specs: dict, payload: ClientPayload) -> dict:
     """The product's saved details plus what this store page showed.
 
@@ -256,6 +264,9 @@ def _remember_page(specs: dict, payload: ClientPayload) -> dict:
             out["volume"] = weight  # delivery apps leave the weight out of the title
     if (payload.image_url or "").startswith("https://"):
         out["image_url"] = payload.image_url
+    if len(payload.title or "") > 8:
+        # The short saved name ("R1") finds and proves too little. The page this name comes from is the product, by definition
+        out["page_title"], out["page_title_store"] = payload.title[:300], payload.retailer
     if payload.raw_bank_offers or payload.raw_coupons or out.get("page_offers_store") != payload.retailer:
         out["raw_bank_offers"] = list(dict.fromkeys(payload.raw_bank_offers))[:20]
         out["raw_coupons"] = list(dict.fromkeys(payload.raw_coupons))[:8]
@@ -1277,7 +1288,9 @@ async def get_product_details(
             current_url=cheapest_listing.listing_url or "",
             current_seller=seller_report.recommended_seller or cheapest_listing.seller_name,
             current_peace_of_mind=cheapest_listing.trust_score,
-            current_confirmed=_is_confirmed(cheapest_listing),
+            # The page the shopper opened gave the product its name, so it is that product
+            current_confirmed=_is_confirmed(cheapest_listing) or cheapest_listing.retailer == {
+                **_name_in_address(product, listings), **(product.variant_specs or {})}.get("page_title_store"),
             current_in_stock=cheapest_listing.in_stock is not False,
             competitors=[],
             existing_listings=listing_snaps,
@@ -1373,7 +1386,7 @@ async def get_product_details(
         "model_name": product.model_name,
         "mpn_or_ean": product.mpn_or_ean,
         "category": product.category,
-        "variant_specs": shopper_specs(product.variant_specs, product.model_name),
+        "variant_specs": {**_name_in_address(product, listings), **shopper_specs(product.variant_specs, product.model_name)},
         "created_at": str(product.created_at),
         "listings": [
             {

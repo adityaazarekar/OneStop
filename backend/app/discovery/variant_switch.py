@@ -13,6 +13,7 @@ from urllib.parse import parse_qs, urljoin, urlparse
 
 from selectolax.lexbor import LexborHTMLParser
 
+from app.discovery.versions import choose
 from app.matching.live_gate import title_variant_alignment
 
 MAX_OPTIONS = 60
@@ -34,10 +35,13 @@ def _json_after(text: str, marker: str) -> Any:
         return None
 
 
-def _amazon(page: str) -> list[dict[str, str]]:
+def _amazon(page: str) -> list[dict[str, Any]]:
     found = _json_after(page, '"dimensionValuesDisplayData"')
+    named = re.search(r'"dimensionsDisplay"\s*:\s*\[([^\]]*)\]', page)
+    names = re.findall(r'"([^"]+)"', named.group(1)) if named else []
     return [
-        {"url": f"https://www.amazon.in/dp/{asin}", "label": ", ".join(str(v) for v in values)}
+        {"url": f"https://www.amazon.in/dp/{asin}", "label": ", ".join(str(v) for v in values),
+         "options": {names[i] if i < len(names) else f"option {i + 1}": str(v) for i, v in enumerate(values)}}
         for asin, values in (found or {}).items()
         if re.fullmatch(r"[A-Z0-9]{10}", asin) and isinstance(values, list)
     ]
@@ -111,7 +115,7 @@ def variant_options(page: str, url: str, products: list[dict] | None = None) -> 
     for o in found:
         link = urljoin(url, o["url"])
         if (urlparse(link).hostname or "").lower().removeprefix("www.") == host and _key(link) != _key(url):
-            out.setdefault(_key(link), {"url": link, "label": o["label"][:200]})
+            out.setdefault(_key(link), {**o, "url": link, "label": o["label"][:200]})
     return list(out.values())[:MAX_OPTIONS]
 
 
@@ -126,6 +130,10 @@ def _key(url: str) -> str:
 
 def pick_variant(source_payload: Any, current_url: str, current_title: str, options: list[dict[str, str]]) -> str | None:
     """URL of the option whose own label confirms more of the shopper's choice than the open page does."""
+    if options and all("options" in o for o in options):  # named options also tell R1 from R1 SE+
+        choice = choose(source_payload, options)
+        if choice.version and not choice.open:
+            return choice.version["url"]
     here = title_variant_alignment(source_payload, current_url, current_title)
     best = max(((title_variant_alignment(source_payload, o["url"], o["label"]), -i, o["url"]) for i, o in enumerate(options)),
                default=None)

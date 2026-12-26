@@ -40,6 +40,7 @@ from app.discovery.store_adapters import (
 from app.discovery.availability import Availability, check_availability
 
 from app.discovery.variant_switch import pick_variant
+from app.discovery.versions import apply, choose, named_lists, other_version, same_series
 from app.matching.live_gate import USED_GOODS_SELLERS, gate_live_candidate, shopper_specs, title_variant_alignment
 from app.matching.spec_builder import build_variant_spec
 from app.matching.variant_comparison import BIG_SCREEN_INCHES, _extract_marketing_colour, compare_normalized_listings
@@ -78,6 +79,7 @@ from app.services.universal_scraper import (
     is_blocked_non_retailer_domain,
     parse_price_decimal,
     payload_to_competitor_quote,
+    shop_country,
 )
 
 logger = logging.getLogger(__name__)
@@ -393,6 +395,16 @@ def with_maker(title: str, url: str, brand: str | None) -> str:
     host = re.sub(r"[^a-z0-9]", "", (urlparse(url).hostname or "").lower())
     own = re.sub(r"[^a-z0-9]", "", (brand or "").lower())
     return f"{brand} {title}" if title and own and own in host and brand.lower() not in title.lower() else title
+
+
+def line_of_maker(title: str, brand: str | None, hits: list[dict[str, Any]]) -> bool:
+    """Is "VXE Dragonfly R1" made by ATK? Yes when two shops or more write "ATK VXE". Many shops leave the maker out."""
+    if not brand or brand == "Unknown" or re.search(rf"\b{re.escape(brand)}\b", title or "", re.I):
+        return False
+    for line in re.findall(r"[A-Za-z][A-Za-z0-9]+", re.sub(r"^\s*buy\s+", "", title or "", flags=re.I))[:1]:
+        written = re.compile(rf"\b{re.escape(brand)}\s+{re.escape(line)}\b", re.I)
+        return len({extract_root_domain(h["url"]) for h in hits if written.search(h.get("title") or "")}) >= 2
+    return False
 
 
 def other_pack(title: str, wanted: str) -> str | None:
@@ -746,7 +758,7 @@ async def discover_stores(
 
     # Pincode is in the key: store-search prices depend on where the order is delivered
     key_src = "|".join((query.lower(), payload.retailer, payload.title.lower(), payload.pincode or ""))
-    cache_key = f"discover:v37:{hashlib.sha256(key_src.encode()).hexdigest()}"
+    cache_key = f"discover:v44:{hashlib.sha256(key_src.encode()).hexdigest()}"
     r = redis_client or await _get_redis()
     if r is not None:
         try:
@@ -790,6 +802,7 @@ async def discover_stores(
     current_domain = extract_domain(payload.url)
     clean_brand = extract_clean_brand(payload.brand, payload.title, domain=payload.url)
     target_codes = extract_model_codes(payload.title)
+    my_colour = _extract_marketing_colour(payload.title, payload.variant_specs) or ""
     # The product's own name, read from the title by the model. Searches start without it.
     card_task = asyncio.create_task((await get_llm_parser()).product_card(payload.title or ""))
 
@@ -883,6 +896,16 @@ async def discover_stores(
             extracted, tier_info = None, "refused:shoppers_only"
         else:
             extracted, tier_info = await _extract_store_page(url, allow_tier2=idx < MAX_BROWSER_STORES, redis_client=r)
+        # A page opens on one of its versions, often the cheapest. Judge the shopper's own, with its own price and link
+        choice = None
+        if extracted is not None and (sold := (extracted.variant_specs.get("versions") or {}).get("list")):
+            choice = choose(payload, sold)
+            if choice.version:
+                extracted = apply(extracted, choice)
+                url = extracted.url
+            sold_lists[extracted.url.split("?")[0]] = (extracted.title, named_lists(sold))
+        if extracted is not None and line_of_maker(extracted.title, clean_brand, combined):
+            extracted = extracted.model_copy(update={"title": f"{clean_brand} {extracted.title}"[:300], "brand": clean_brand})
 
         if extracted is not None and str(extracted.variant_specs.get("volume") or "").endswith("g") and (
                 extracted.variant_specs.get("ram_gb") or extracted.variant_specs.get("storage_gb")):
@@ -1035,7 +1058,7 @@ async def discover_stores(
 
         # This page opened on another variant: open the shopper's own one if the page lists it
         all_sizes_read = extracted.variant_specs.get("read_from_page")
-        if gate.bucket not in ("exact_match", "lesser_known_store") and not cand.get("_switched") and not all_sizes_read:
+        if gate.bucket not in ("exact_match", "lesser_known_store") and not cand.get("_switched") and not all_sizes_read and not (choice and choice.version):
             options = (extracted.variant_specs or {}).get("variant_options") or []
             if not options and cand.get("_payload") is not None:  # a search result does not list the other versions
                 page, _ = await _extract_store_page(url, allow_tier2=False, redis_client=r)
@@ -1076,6 +1099,18 @@ async def discover_stores(
                     added := added_words(extracted.title, payload.title)):
                 final_bucket = "unverified"
                 badges.append(f"Name adds \"{' '.join(added)}\"")
+        if choice and choice.missing:
+            final_bucket = "variant_mismatch"
+            badges = [f"{choice.missing[0]} not sold here", *(b for b in badges if not re.search(r"not confirmed|instead of", b))]
+        elif choice and (doubts := [n for n in choice.open if not re.search(r"colou?r|shade", n, re.I) and not (qb.category == "fashion" and "size" in n.lower())]):
+            final_bucket = "unverified" if final_bucket in ("exact_match", "lesser_known_store") else final_bucket
+            badges += [f"{n} not confirmed on this page" for n in doubts[:2]]
+        if tier_info == "tier0_shopify_json" and (home := await shop_country(extracted.url)) not in ("", "IN"):
+            abroad = f"Ships from abroad ({home}), delivery and customs not included"
+            final_bucket = "unverified" if final_bucket in ("exact_match", "lesser_known_store") else final_bucket
+            badges.insert(0, "Ships from abroad, delivery and customs extra")
+        else:
+            abroad = ""
         if pack := other_pack(f"{extracted.title} {hit_title}", payload.title):
             final_bucket = "variant_mismatch"
             badges.insert(0, f"Sold as a {pack}")
@@ -1106,6 +1141,10 @@ async def discover_stores(
             update={"stock_confirmed": stock_confirmed, "stock_note": stock_note,
                     "price_source": "google" if tier_info == "tier_lead_unconfirmed" else None,
                     "unit_price_label": _unit_price(extracted, qb.category)})
+        if choice and choice.version and any(not re.search(r"colou?r|shade|size", n, re.I) for n in choice.settled):
+            quote = quote.model_copy(update={"match_reasons": [*quote.match_reasons, "picked_version"]})
+        if abroad:
+            quote = quote.model_copy(update={"is_grey_import": True, "grey_import_reason": abroad})
         if _other_screen(quote):
             rejected_count += 1
             await _done("not_same_model", "NOT_LISTED", "Sells another screen size")
@@ -1150,6 +1189,7 @@ async def discover_stores(
     started: dict[str, tuple[asyncio.Task, str]] = {}
     combined: list[dict[str, Any]] = []
     leads: list[dict[str, Any]] = []  # merchants in Google Shopping, with their prices
+    sold_lists: dict[str, tuple[str, list[list[str]]]] = {}  # page -> its name and the versions it sells
     looks: dict[tuple[str, str], photos.PhotoMatch] = {}  # what the photo of a shop page shows, by Google Images
     look_titles: dict[tuple[str, str], dict[str, str]] = {}
     adapter_outcomes: dict[str, Any] = {}
@@ -1175,7 +1215,7 @@ async def discover_stores(
             theirs = extract_model_codes(title) or codes_from_short_form(
                 target_codes, title, extract_variant_specs_from_title(title).get("screen_size_inches"))
             by_code = relation(target_codes, theirs)
-            if "_verdict" not in h and not by_code and not _has_brand(h, clean_brand):
+            if "_verdict" not in h and not by_code and not _has_brand(h, clean_brand) and not line_of_maker(h.get("title") or "", clean_brand, combined):
                 h["_verdict"] = ""
             elif by_code and "_verdict" not in h and not (h.get("_payload") and not _plausible(h["_payload"].listed_price, payload.listed_price)):
                 h["_verdict"] = {"same": "same", "twin": "variant"}.get(by_code, "")
@@ -1340,7 +1380,7 @@ async def discover_stores(
             if len(by_page.setdefault(_page_key(p["url"]), [])) < 2:
                 by_page[_page_key(p["url"])].append(p["image"])
                 look_titles.setdefault(_page_key(p["url"]), p)
-        seen = await photos.compare(payload.image_url, [u for urls in by_page.values() for u in urls], payload.title)
+        seen = await photos.compare(payload.image_url, [u for urls in by_page.values() for u in urls], payload.title, my_colour)
         looks.update({k: m for k, urls in by_page.items() if (m := photos.best([seen.get(u) for u in urls]))})
 
     async def _same_product_leads(leads: list[dict[str, Any]]) -> list[tuple[dict[str, Any], CompetitorQuote]]:
@@ -1363,7 +1403,7 @@ async def discover_stores(
             for i, lead in enumerate(unsure, 1):
                 lead["same"] = found.root.get(str(i)) == "S" if found is not None else _names_product({"title": lead["title"], "url": ""}, qb)
         likely = sorted((x for x in leads if x.get("image")), key=lambda x: not x.get("same"))
-        seen_as = await photos.compare(payload.image_url, [x["image"] for x in likely], payload.title) if payload.image_url and likely else {}
+        seen_as = await photos.compare(payload.image_url, [x["image"] for x in likely], payload.title, my_colour) if payload.image_url and likely else {}
         for lead in leads:
             match = seen_as.get(lead.get("image") or "")
             # Google puts one catalogue picture on several shops, whatever colour each sells: a difference then proves nothing
@@ -1454,7 +1494,7 @@ async def discover_stores(
         page, _ = await _extract_store_page(hit["url"], allow_tier2=False, redis_client=r)
         if page is None or not page.image_url:
             return
-        match = (await photos.compare(payload.image_url, [page.image_url], payload.title)).get(page.image_url)
+        match = (await photos.compare(payload.image_url, [page.image_url], payload.title, my_colour)).get(page.image_url)
         if match and match.verdict == "same":
             await _evaluate_candidate(MAX_BROWSER_STORES, {**hit, "title": title, "_payload": page.model_copy(update={"title": title})},
                                       {"domain": shop, "label": store_label(hit["url"])})
@@ -1565,7 +1605,7 @@ async def discover_stores(
     # The photo on each opened page settles colour and design where the words did not
     open_photos = [q.image_url for q in quotes if q.image_url and q.merchant is None and "photo_match" not in q.match_reasons]
     if payload.image_url and open_photos:
-        shown = await photos.compare(payload.image_url, open_photos, payload.title)
+        shown = await photos.compare(payload.image_url, open_photos, payload.title, my_colour)
     else:
         shown = {}
     if payload.image_url:
@@ -1580,6 +1620,20 @@ async def discover_stores(
                     quotes[i] = checked
                     await _emit_quote(checked)
     await _show_leads(merchants, last=True)
+
+    # One shop's list of versions tells what another shop's title means
+    every = [values for _, lists in sold_lists.values() for values in lists]
+    for i, q in enumerate(quotes):
+        _, own = sold_lists.get((q.url or "").split("?")[0], ("", []))
+        changed = q
+        if other := other_version(payload.title, q.title, every):
+            changed = q.model_copy(update={"store_bucket": "variant_mismatch", "variant_diff_badges": [f"{other}, another version", *(b for b in q.variant_diff_badges if not b.startswith("Name differs"))]})
+        elif "Name differs, check it is the same" in q.variant_diff_badges and "picked_version" in q.match_reasons and same_series(q.title, own, payload.title, list(sold_lists.values())):
+            left = [b for b in q.variant_diff_badges if not b.startswith("Name differs")]
+            changed = q.model_copy(update={"variant_diff_badges": left, "store_bucket": q.store_bucket if left or q.price_unconfirmed else "exact_match"})
+        if changed is not q:
+            quotes[i] = changed
+            await _emit_quote(changed)
 
     # Not naming the colour is only a doubt when the product comes in more than one
     if (colour := _only_colour(payload, combined)):

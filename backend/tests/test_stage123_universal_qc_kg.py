@@ -270,7 +270,7 @@ def test_universal_15_domain_discovery_and_shopify_woocommerce_tier0():
 
     # Shopify Tier 0
     s_url = "https://imagineonline.store/products/apple-iphone-17-256gb"
-    assert build_shopify_json_url(s_url) == "https://imagineonline.store/products/apple-iphone-17-256gb.json"
+    assert build_shopify_json_url(s_url) == "https://imagineonline.store/products/apple-iphone-17-256gb.js"
     sp = parse_shopify_product_json(
         {
             "product": {

@@ -522,7 +522,7 @@ def build_variant_spec(
                 _push(_build_typed_attr(k, str(val), src_enum, span=str(span or val)))
 
     for k, v in vspecs.items():
-        if k in ("selected_attrs", "extraction_tier", "shopify_variant_id", "is_quick_commerce", "eta", "unit_price_inr", "unit_price_label"):
+        if k in ("selected_attrs", "page_title", "page_title_store", "image_url", "extraction_tier", "shopify_variant_id", "is_quick_commerce", "eta", "unit_price_inr", "unit_price_label"):
             continue
         if v is None or isinstance(v, (dict, list)):
             continue

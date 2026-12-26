@@ -794,6 +794,10 @@ def parse_html_to_payload(
 
     if options := variant_options(html, final_url, products):
         specs["variant_options"] = options
+    from app.discovery.versions import versions_in
+
+    if versions := versions_in(html, final_url, price_float, products):
+        specs["versions"] = {"title": title.strip(), "list": versions}
 
     return ClientPayload(
         retailer=retailer,
@@ -829,13 +833,13 @@ def is_shopify_product_url(url: str) -> bool:
 
 
 def build_shopify_json_url(url: str) -> str | None:
-    """Convert `https://store.in/products/handle?foo=bar` -> `https://store.in/products/handle.json`."""
+    """Convert `https://store.in/products/handle?foo=bar` -> `https://store.in/products/handle.js`.
+    The .js file also says which versions are in stock; the .json file does not."""
     if not is_shopify_product_url(url):
         return None
     parsed = urlparse(url)
     path = parsed.path.rstrip("/")
-    if not path.lower().endswith(".json"):
-        path = f"{path}.json"
+    path = re.sub(r"\.(?:json|js)$", "", path, flags=re.I) + ".js"
     return f"{parsed.scheme}://{parsed.netloc}{path}"
 
 
@@ -857,6 +861,9 @@ def parse_shopify_product_json(
     if not title or not isinstance(variants, list) or not variants:
         return None
 
+    if isinstance(variants[0], dict) and isinstance(variants[0].get("price"), int):  # the .js file counts in paise
+        variants = [{**v, **{k: v[k] / 100 for k in ("price", "compare_at_price") if isinstance(v.get(k), int)}} for v in variants if isinstance(v, dict)]
+        prod = {**prod, "variants": variants}
     chosen: dict[str, Any] | None = None
     selected_source = "hydration"
     hint_low = (preferred_variant_hint or "").lower()
@@ -936,12 +943,18 @@ def parse_shopify_product_json(
             elif opt_val:
                 shopify_selected_attrs[canon_key] = {"value": str(opt_val), "source": selected_source, "span": str(opt_val)}
 
+    from app.discovery.versions import versions_from
+
+    images = [i if isinstance(i, dict) else {"src": i} for i in prod.get("images") or []]
+    picture = next((i.get("src") for i in images if i.get("id") and i["id"] == chosen.get("image_id")), None) or (
+        (chosen.get("featured_image") or {}).get("src")) or next((i.get("src") for i in images), None)
     return ClientPayload(
         retailer=retailer,
         url=original_url,
         title=full_title[:300],
         brand=brand,
         sku=sku,
+        image_url=f"https:{picture}" if (picture or "").startswith("//") else picture,
         listed_price=float(listed_dec),
         mrp=float(mrp_dec) if mrp_dec is not None else None,
         in_stock=in_stock,
@@ -951,10 +964,7 @@ def parse_shopify_product_json(
             "extraction_tier": "tier0_shopify_json",
             "shopify_variant_id": chosen.get("id"),
             "selected_attrs": shopify_selected_attrs,
-            "variant_options": [
-                {"url": f"{original_url.split('?')[0]}?variant={v['id']}", "label": str(v.get("title") or "")[:200]}
-                for v in variants if len(variants) > 1 and isinstance(v, dict) and v.get("id") and v is not chosen
-            ][:60],
+            "versions": {"title": title, "list": versions_from({"product": prod}, original_url, float(listed_dec))},
         },
         source="server",
     )
@@ -990,6 +1000,8 @@ def parse_woocommerce_store_api_json(
     title = str(prod.get("name") or "").strip()
     prices = prod.get("prices") or {}
     if not title or not isinstance(prices, dict):
+        return None
+    if prod.get("variations"):  # only the lowest price is here; the page itself has each version's own
         return None
 
     minor_unit = int(prices.get("currency_minor_unit") or 2)
@@ -1155,6 +1167,22 @@ async def extract_from_url(
         except RobotsDisallowedError:
             return None, "robots_disallowed"
     return None, ("extraction_failed" if read_any and page.error == "no_tier_available" else page.failure)
+
+
+_shop_homes: dict[str, str] = {}  # host -> the country a Shopify shop states for itself
+
+
+async def shop_country(url: str) -> str:
+    """"IN", "HK"... A shop abroad shows rupees too, but its price leaves out delivery and customs. "" when it does not say."""
+    host = (urlparse(url).hostname or "").lower()
+    if host not in _shop_homes:
+        try:
+            page = await get_orchestrator().fetch(f"https://{host}/meta.json", kind="json", use_browser=False)
+            _shop_homes[host] = str(json.loads(page.body or "{}").get("country") or "").upper() if page.ok else ""
+        except Exception as exc:
+            logger.debug("country of %s not read: %s", host, exc)
+            return ""
+    return _shop_homes[host]
 
 
 _TIER_LABELS = {Tier.HTTP: "tier1_http", Tier.SESSION: "tier1_session", Tier.BROWSER: "tier2_stealth",

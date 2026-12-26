@@ -38,7 +38,7 @@ _STATES_NON_NEW_DOMAINS = (
     "poorvika.com", "sangeethamobiles.com", "paiinternational.in", "myg.in",
 )
 # These sellers deal in used and refurbished devices, and their titles often leave it out
-USED_GOODS_SELLERS = ("cashify", "budli", "sahivalue", "2gud", "xtracover", "yaantra", "fonezone")
+USED_GOODS_SELLERS = ("cashify", "budli", "sahivalue", "2gud", "xtracover", "yaantra", "fonezone", "olx", "quikr")
 _NON_NEW_RE = re.compile(
     r"\b(?:refurb\w*|renewed|reconditioned|pre[\s\-_]?owned|second[\s\-_]?hand|used|open[\s\-_]?box|unboxed)\b", re.I
 )
@@ -144,7 +144,10 @@ def _assume_new_at_established_retailer(src: VariantSpec, cand: VariantSpec, pay
     # The maker's own store ("lg.com", "store.sony.com") names refurbished units as such too
     brand = re.sub(r"[^a-z0-9]", "", (getattr(payload, "brand", "") or "").lower())
     own_store = len(brand) >= 2 and brand in host.split(".")[:-1]
-    if not own_store and not any(host == d or host.endswith("." + d) for d in _STATES_NON_NEW_DOMAINS):
+    # An ordinary shop's own product page sells new goods unless it says otherwise; Google's one-line results prove nothing
+    opened = str((getattr(payload, "variant_specs", None) or {}).get("extraction_tier") or "").startswith(("tier0", "tier1", "tier2", "cached"))
+    known = any(host == d or host.endswith("." + d) for d in _STATES_NON_NEW_DOMAINS)
+    if not own_store and not known and not (opened and not any(u in host for u in USED_GOODS_SELLERS)):
         return cand
     text = f"{getattr(payload, 'title', '') or ''} {re.sub(r'[/_-]+', ' ', urlparse(url).path)}"
     if _NON_NEW_RE.search(text):

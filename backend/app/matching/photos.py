@@ -116,8 +116,9 @@ def _identical(a: bytes, b: bytes) -> bool:
     return distance(a, b) <= SAME_PHOTO and tint(a, b) <= SAME_TINT
 
 
-async def compare(ours: str, theirs: list[str], title: str) -> dict[str, PhotoMatch]:
-    """Address of each photo -> what it shows. Photos that cannot be loaded are left out."""
+async def compare(ours: str, theirs: list[str], title: str, picked: str = "") -> dict[str, PhotoMatch]:
+    """Address of each photo -> what it shows. Photos that cannot be loaded are left out. When our own photo is not in the
+    colour the shopper `picked`, the page showed another version and its photo proves nothing."""
     from app.services.llm_parser import get_llm_parser
 
     urls = list(dict.fromkeys(u for u in theirs if u and u != ours))[:MAX_PHOTOS]
@@ -132,6 +133,8 @@ async def compare(ours: str, theirs: list[str], title: str) -> dict[str, PhotoMa
     parser = await get_llm_parser()
     answers = await asyncio.gather(*(parser.compare_photos(title, [mine, *(d for _, d in g)]) for g in groups))
     our_colour = next((a.root["0"].c for a in answers if a and "0" in a.root), "")
+    if family(picked) and family(our_colour) and family(picked) != family(our_colour):
+        return {}
     for group, answer in zip(groups, answers):
         for i, (u, _) in enumerate(group, 1):
             v = answer.root.get(str(i)) if answer else None
@@ -155,8 +158,17 @@ def key_of(photos: list[bytes]) -> str:
 # ── What a photo changes about a result ──
 
 _COLOUR_DOUBT = re.compile(r"^(?:colou?r\b.*|[A-Za-z][A-Za-z /-]* instead of [A-Za-z][A-Za-z /-]*)$", re.I)
+_TWO_COLOURS = re.compile(r"(?:^|: )(.+?) (?:instead of|vs) (.+)$", re.I)
 _NAME_DOUBT = re.compile(r"^(?:Name differs|Name adds|Likely the same|Matched by model name)", re.I)
 _NOT_COLOUR = re.compile(r"instead of (?:new|used|refurbished|open box)$", re.I)
+
+
+def _plainly_differ(badge: str) -> bool:
+    """"White instead of Black" outweighs a photo, for a page can show one colour's photo while another is picked.
+    "Olive instead of Green" may be two names for one colour, so there the photo decides."""
+    two = _TWO_COLOURS.search(badge)
+    a, b = (family(two.group(1)), family(two.group(2))) if two else ("", "")
+    return bool(a and b and a != b)
 
 
 def with_photo(quote: CompetitorQuote, match: PhotoMatch | None, shelf: str | None) -> CompetitorQuote:
@@ -166,11 +178,14 @@ def with_photo(quote: CompetitorQuote, match: PhotoMatch | None, shelf: str | No
         return quote  # food packs change their print
     badges = list(quote.variant_diff_badges)
     if verdict == "same":
+        # The R1 and the R1 SE+ share one body: a photo tells which shirt it is, not which gadget. For those the page
+        # itself must have named the version, or the name must already fit.
+        by_look = shelf in ("fashion", "home") or "picked_version" in quote.match_reasons
         left = []
         for b in badges:
             if re.match(r"colou?r and size not confirmed", b, re.I):
                 left.append("Size not confirmed on this page")
-            elif not (_NAME_DOUBT.match(b) or _COLOUR_DOUBT.match(b) and not _NOT_COLOUR.search(b)):
+            elif not (_NAME_DOUBT.match(b) and by_look or _COLOUR_DOUBT.match(b) and not _NOT_COLOUR.search(b) and not _plainly_differ(b)):
                 left.append(b)
         changes = {"variant_diff_badges": left, "match_reasons": [*quote.match_reasons, "photo_match"]}
         if quote.store_bucket in ("unverified", "variant_mismatch"):

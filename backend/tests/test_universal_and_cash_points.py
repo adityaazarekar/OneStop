@@ -637,7 +637,7 @@ def test_discovery_blocks_aggregators_and_accepts_shopify_json_and_generic_d2c()
 
     # Tier 0: Shopify .json fast-path accepted
     s_url = "https://regionalshop.in/products/apple-iphone-17-256gb?variant=123"
-    assert build_shopify_json_url(s_url) == "https://regionalshop.in/products/apple-iphone-17-256gb.json"
+    assert build_shopify_json_url(s_url) == "https://regionalshop.in/products/apple-iphone-17-256gb.js"
     shopify_payload = parse_shopify_product_json(
         {
             "product": {

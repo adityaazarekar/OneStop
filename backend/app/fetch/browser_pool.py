@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import sys
 import threading
 from contextlib import suppress
@@ -16,6 +17,7 @@ from app.fetch.guards import check_server_fetch, guard_browser_route
 
 logger = logging.getLogger(__name__)
 
+_VERSIONS_RE = re.compile(r'"(?:variants|variations|skus|childSkus|productVariants|selectedOptions)"')
 _SKIP_TYPES = frozenset({"image", "font", "media"})
 _TRACKERS = (
     "google-analytics.com", "googletagmanager.com", "doubleclick.net", "googlesyndication.com",
@@ -95,12 +97,20 @@ class BrowserPool:
                     await page.close()
 
     async def _load(self, page: Any, url: str) -> tuple[int, str, str]:
+        answers: list[Any] = []
+        page.on("response", lambda r: answers.append(r) if r.request.resource_type in ("xhr", "fetch") and len(answers) < 40 else None)
         resp = await page.goto(url, wait_until="domcontentloaded", timeout=self._timeout_ms,
                                referer="https://www.google.com/")
         with suppress(Exception):
             await page.wait_for_load_state("networkidle", timeout=5_000)
         self.stats["pages"] += 1
-        return (resp.status if resp else 0), page.url, await page.content()
+        content = await page.content()
+        # Pages built in the browser load their versions and prices as JSON: hand that over with the page
+        for a in answers:
+            with suppress(Exception):
+                if a.ok and "json" in (a.headers.get("content-type") or "") and _VERSIONS_RE.search(text := await a.text()) and len(text) < 1_500_000:
+                    content += f'<script type="application/json" data-from="page-request">{text.replace("</", "<" + chr(92) + "/")}</script>'
+        return (resp.status if resp else 0), page.url, content
 
     async def _context(self, proxy: str | None) -> list:
         if self._browser is None or not self._browser.is_connected():

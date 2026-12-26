@@ -177,7 +177,8 @@ export default function ProductDecisionPage({ params }: PageProps) {
       });
 
     const brand = (product.brand || "").trim();
-    const model = (product.model_name || "").trim();
+    // The full name from the shop's page says more than the short saved one ("R1")
+    const model = String(product.variant_specs?.page_title || product.model_name || "").trim();
     const title =
       brand && !model.toLowerCase().startsWith(brand.toLowerCase()) ? `${brand} ${model}` : model;
 
@@ -349,7 +350,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
           rank_badge: "",
           is_overall_winner: false,
           // Only the page the user opened is this product for certain
-          store_bucket: idx === 0 && (l.match_confidence ?? 0) >= 1 ? "exact_match" : "unverified",
+          store_bucket: idx === 0 && ((l.match_confidence ?? 0) >= 1 || l.retailer === product.variant_specs?.page_title_store) ? "exact_match" : "unverified",
         }));
     const live = liveStores.map((q) => ({ ...q, store_name: (!onGoogle(q.url) && storeProgress.find((p) => !p.quick && p.domain.includes(".") && q.url.includes(p.domain))?.label) || q.store_name }));
     // A price far below what several shops ask for the same item was misread (a phone at ₹249): never call it the best
@@ -373,13 +374,14 @@ export default function ProductDecisionPage({ params }: PageProps) {
     product?.brand || ""
   );
   const [opinions, setOpinions] = useState<ProductOpinions | null>(null);
+  const fullName = String(product?.variant_specs?.page_title || product?.model_name || "");
   const grocery = !!product?.variant_specs?.volume || !!product?.variant_specs?.is_quick_commerce;
   useEffect(() => {
     if (!product?.model_name || !compared || grocery) return;
     let gone = false;
-    fetchOpinions(product.model_name, product.brand || "").then((o) => !gone && setOpinions(o), () => {});
+    fetchOpinions(fullName, product.brand || "").then((o) => !gone && setOpinions(o), () => {});
     return () => { gone = true; };
-  }, [product?.model_name, product?.brand, compared, grocery]);
+  }, [fullName, product?.model_name, product?.brand, compared, grocery]);
 
   // Reviews come from the pages of shops with this very product; a near model has its own
   const [study, setStudy] = useState<ProductStudy | null>(null);
@@ -389,9 +391,9 @@ export default function ProductDecisionPage({ params }: PageProps) {
   useEffect(() => {
     if (!product?.model_name || !compared || reviewPages === "[]") return;
     let gone = false;
-    fetchReviews(product.model_name, String(product.variant_specs?.size || ""), JSON.parse(reviewPages)).then((r) => !gone && setStudy(r), () => {});
+    fetchReviews(fullName, String(product.variant_specs?.size || ""), JSON.parse(reviewPages)).then((r) => !gone && setStudy(r), () => {});
     return () => { gone = true; };
-  }, [product?.model_name, product?.variant_specs?.size, compared, reviewPages]);
+  }, [fullName, product?.model_name, product?.variant_specs?.size, compared, reviewPages]);
 
   const pageOffers = product?.variant_specs?.raw_bank_offers;
   const pageOffersStore = product?.variant_specs?.page_offers_store;
@@ -507,6 +509,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
   const readAt = readTime?.toLocaleString("en-IN", { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" });
   const isOld = !!readTime && Date.now() - readTime.getTime() > 6 * 3600_000;
   const specs = product.variant_specs || {};
+  const shownName = product.model_name.trim().split(/\s+/).length > 2 || !specs.page_title ? product.model_name : String(specs.page_title).split(/[,|(]/)[0].trim();
   const gb = (v: unknown) => (Number(v) >= 1024 && Number(v) % 1024 === 0 ? `${Number(v) / 1024} TB` : `${v} GB`);
   const specChips = [
     specs.color,
@@ -601,7 +604,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
           {imageUrl ? <img src={imageUrl} alt="" className="h-full w-full object-contain p-3" /> : <Package strokeWidth={1.25} className="h-8 w-8 text-muted" />}
         </div>
         <div className="min-w-0 flex-1">
-          <h1 title={product.model_name} className="line-clamp-2 text-[20px] font-semibold leading-tight tracking-[-0.02em] sm:text-[28px]">{product.model_name}</h1>
+          <h1 title={shownName} className="line-clamp-2 text-[20px] font-semibold leading-tight tracking-[-0.02em] sm:text-[28px]">{shownName}</h1>
           <div className="mt-3 flex flex-wrap items-center gap-1.5 text-[13px]">
             {specChips.map((c) => <span key={c} className="rounded-full bg-surface-2 px-2.5 py-1 font-medium">{c}</span>)}
             <label className="inline-flex items-center gap-1 rounded-full bg-surface pl-2.5 shadow-card ring-1 ring-border/70 focus-within:ring-2 focus-within:ring-text">
@@ -716,7 +719,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
         {apps.map(([name, search], i) => (
           <span key={name}>
             {i > 0 && ", "}
-            <a href={search + encodeURIComponent(product.model_name.split(/[(,|]/)[0].trim())} target="_blank" rel="noreferrer" className="font-semibold text-text hover:underline">{name}</a>
+            <a href={search + encodeURIComponent(shownName)} target="_blank" rel="noreferrer" className="font-semibold text-text hover:underline">{name}</a>
           </span>
         ))}
       </p>}

@@ -112,7 +112,7 @@ async def test_shopify_page_is_read_from_its_json(fetch_engine):
         {"id": 7, "price": "499.00", "available": True, "title": "Default Title"}]}}
 
     async def http(url, proxy, kind):
-        assert url.endswith(".json") and kind == "json"
+        assert url.endswith(".js") and kind == "json"
         return 200, url, json.dumps(product), None
 
     fetch_engine._fetchers[Tier.HTTP] = http
