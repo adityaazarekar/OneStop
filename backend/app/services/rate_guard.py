@@ -19,6 +19,7 @@ import time
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from typing import TypeVar
 from urllib.parse import urlparse
 
@@ -48,7 +49,9 @@ _DOMAIN_LIMITERS: dict[str, AsyncLimiter] = {}
 CIRCUIT_BREAKER_TTL_SECONDS = 2 * 60 * 60
 MAX_BREAKER_TTL_SECONDS = 24 * 60 * 60
 MAX_VISITS_PER_HOUR = 80  # per site; a comparison needs one to four
+SHOPPER_EXTRA_VISITS = 40  # on top, only for a link a shopper pastes: our own checks must not lock them out
 MIN_GAP_SECONDS = 1.0       # between two visits to one site
+asked_by_shopper: ContextVar[bool] = ContextVar("asked_by_shopper", default=False)
 _visits: dict[str, list[float]] = {}  # planned times, so waiting visits queue up
 
 # In-memory fallback circuit breaker when Redis is unavailable
@@ -224,7 +227,7 @@ async def may_visit(url: str) -> bool:
         return False
     now = time.monotonic()
     recent = [t for t in _visits.get(domain, []) if now - t < 3600]
-    if len(recent) >= MAX_VISITS_PER_HOUR:
+    if len(recent) >= MAX_VISITS_PER_HOUR + (SHOPPER_EXTRA_VISITS if asked_by_shopper.get() else 0):
         logger.warning("%s had %d visits this hour; waiting", domain, len(recent))
         return False
     turn = max(now, recent[-1] + MIN_GAP_SECONDS * random.uniform(1, 1.5)) if recent else now

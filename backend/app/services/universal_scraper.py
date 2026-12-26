@@ -394,6 +394,28 @@ def page_barcode(html: str) -> str | None:
     return found.pop() if len(found) == 1 else None
 
 
+def running_discount(offers: Any) -> Decimal:
+    """Poorvika keeps the cut it takes off for every shopper apart from the price: [{discountAmount, startDate, endDate}]."""
+    now, total = datetime.now(timezone.utc), Decimal(0)
+    for o in offers if isinstance(offers, list) else []:
+        try:
+            start, end = (datetime.fromisoformat(str(o[k]).replace("Z", "+00:00")) for k in ("startDate", "endDate"))
+            if start <= now <= end:
+                total += Decimal(str(o["discountAmount"]))
+        except (KeyError, TypeError, ValueError, ArithmeticError):
+            continue
+    return total
+
+
+def _poorvika_page_discount(html: str) -> Decimal:
+    m = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', html, re.S)
+    try:
+        page = json.loads(m.group(1))["props"]["pageProps"]["pimData"] if m else {}
+        return running_discount(page.get("activation_offer"))
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return Decimal(0)
+
+
 def _flatten_jsonld_products(items: list[dict]) -> list[dict]:
     products: list[dict] = []
     for item in items or []:
@@ -401,8 +423,8 @@ def _flatten_jsonld_products(items: list[dict]) -> list[dict]:
             continue
         t = item.get("@type")
         types = [t] if isinstance(t, str) else (t if isinstance(t, list) else [])
-        # "Product" and the full form "http://schema.org/Product" (MyG and others) are the same type
-        if any(str(x).lower().rsplit("/", 1)[-1] == "product" for x in types):
+        # Also the full form "http://schema.org/Product" (MyG and others). Amazon Pharmacy types its products "Drug"
+        if any(str(x).lower().rsplit("/", 1)[-1] in ("product", "drug") for x in types):
             products.append(item)
         if "@graph" in item and isinstance(item["@graph"], list):
             products.extend(_flatten_jsonld_products(item["@graph"]))
@@ -663,6 +685,9 @@ def parse_html_to_payload(
                 rating_val = float(agg["ratingValue"])
             except Exception:
                 pass
+
+    if listed_price and domain.endswith("poorvika.com") and 0 < (cut := _poorvika_page_discount(html)) < listed_price:
+        listed_price -= cut
 
     # Microdata fallback
     for md in (meta.get("microdata") or []):

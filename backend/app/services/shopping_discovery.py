@@ -30,6 +30,7 @@ from app.discovery.google import STORE_LABELS, ask_google, compact, compares_pri
 from app.discovery.domain_reputation import learned_status, refresh_snapshot
 from app.discovery.quick_stores import added_words
 from app.fetch.guards import is_shopper_only
+from app.fetch.orchestrator import want_fresh
 from app.matching.model_codes import codes_from_short_form, relation
 from app.discovery.store_adapters import (
     AdapterOutcome,
@@ -83,6 +84,8 @@ from app.services.universal_scraper import (
 logger = logging.getLogger(__name__)
 
 DISCOVERY_CACHE_TTL_SECONDS = 6 * 60 * 60  # 6 hours
+JUDGE_HEAD_START_SECONDS = 3.0
+INCOMPLETE_CACHE_TTL_SECONDS = 5 * 60  # a store could not be reached: it may answer soon
 DISCOVERY_BUDGET_SECONDS = 40.0
 # One slow store must not hold its progress chip until the whole budget runs out
 PER_STORE_TIMEOUT_SECONDS = 25.0
@@ -201,7 +204,7 @@ def _candidate_quality_score(
     # Same store often has several variants: prefer the URL whose title states our variant
     score += {"same": 200, "variant": 80, "pack": 40}.get(cand.get("_verdict") or "", 0)
     align = cand.get("_variant_align", 0)
-    score += -60 if align < 0 else min(align, 3) * 15
+    score += -60 if align < 0 else min(align, 3) * 30  # more than any bonus for where the link came from
 
     if brand and len(brand) >= 2:
         b_slug = re.sub(r"[^a-z0-9]", "", brand.lower())
@@ -602,7 +605,9 @@ def select_diverse_candidates(
                     continue
         if source_payload is not None and "_variant_align" not in hit:
             try:
-                hit["_variant_align"] = title_variant_alignment(source_payload, u, hit.get("title") or "")
+                # The address finishes a title that a search engine cut short ("...-sky-blue-mobile-phone")
+                address = re.sub(r"[^A-Za-z0-9]+", " ", urlparse(u).path)
+                hit["_variant_align"] = title_variant_alignment(source_payload, u, f"{hit.get('title') or ''} {address}")
             except Exception:
                 hit["_variant_align"] = 0
         if dom not in best_by_domain:
@@ -715,6 +720,7 @@ async def discover_stores(
     on_quote_callback=None,
     redis_client: aioredis.Redis | None = None,
     progress_callback=None,
+    fresh: bool = False,
 ) -> DiscoverStoresResponse:
     """
     4-Angle Universal Multi-Store Discovery Pipeline (6h Redis cache, bounded concurrency):
@@ -725,6 +731,7 @@ async def discover_stores(
          dynamically bucketing into `exact_match`, `lesser_known_store`, or `variant_mismatch`.
     Calls `on_quote_callback(quote)` the millisecond each verified store resolves for real-time SSE streaming.
     `progress_callback(event, data)` reports which store is being checked and how it ended.
+    `fresh` opens every store again instead of repeating a saved result.
     """
     query = build_normalized_query(payload)
     if len(query) < 3:
@@ -746,9 +753,10 @@ async def discover_stores(
 
     # Pincode is in the key: store-search prices depend on where the order is delivered
     key_src = "|".join((query.lower(), payload.retailer, payload.title.lower(), payload.pincode or ""))
-    cache_key = f"discover:v37:{hashlib.sha256(key_src.encode()).hexdigest()}"
+    cache_key = f"discover:v44:{hashlib.sha256(key_src.encode()).hexdigest()}"
     r = redis_client or await _get_redis()
-    if r is not None:
+    want_fresh.set(fresh)
+    if r is not None and not fresh:
         try:
             cached_raw = await r.get(cache_key)
             if cached_raw:
@@ -819,6 +827,8 @@ async def discover_stores(
     rejected_count = 0
     errors: list[str] = []
 
+    unreached: set[str] = set()  # stores that did not answer or are left alone for now
+
     def _record_domain_status(
         domain: str,
         label: str,
@@ -875,6 +885,7 @@ async def discover_stores(
                 },
             )
 
+        unread = ""  # why the store's own page could not be read, when only Google's result is shown
         if earlier is None:
             await _emit("store_checking", store)
         if cand.get("_payload") is not None:  # the store's own search already gave title, price and stock
@@ -926,6 +937,9 @@ async def discover_stores(
                 source="server",
             )
             unconfirmed_configurator = True
+            unread = tier_info
+            if tier_info.startswith(("blocked:", "circuit_open:", "error:")):
+                unreached.add(dom)
             tier_info = "tier_lead_unconfirmed"
 
         if not (
@@ -941,7 +955,7 @@ async def discover_stores(
                 await _done("not_a_store", "NOT_LISTED", "Page is an aggregator/directory, not a direct store")
             elif tier_info.startswith(("circuit_open:", "blocked:", "robots_disallowed")):
                 errors.append(f"{extract_domain(url)}: {tier_info}")
-                await _done("blocked", "BLOCKED", f"Couldn't check {store['label']} ({tier_info})", retryable=True)
+                await _done("blocked", "BLOCKED", f"Couldn't check {store['label']} ({tier_info})", retryable=tier_info != "robots_disallowed")
             else:
                 await _done("no_price", "PARSE_ERROR", f"Couldn't read price on {store['label']} ({tier_info})", retryable=True)
             return
@@ -979,6 +993,9 @@ async def discover_stores(
                     decision, by_name = again, True
         # The rules misread many titles ("NU870 139.7 cm (55 inch)" names no television). When the model recognised the
         # product, show it as unconfirmed, unless the model numbers say otherwise. It still cannot win that way.
+        if cand.get("_by_name") and not (_names_model({"title": extracted.title, "url": url}, qb, payload)
+                                         and _plausible(extracted.listed_price, payload.listed_price)):
+            cand.update(_verdict="", _by_name="")  # the page itself does not bear the name out
         if cand.get("_verdict") and (not decision.accepted or decision.bucket == "rejected") and relation(
                 target_codes, set(extracted.variant_specs.get("model_codes") or []) | _codes_in(extracted.title) | url_codes) != "different":
             decision = decision.model_copy(update={"accepted": True, "bucket": "unverified", "reject_reason": "", "match_score": 70.0})
@@ -1123,7 +1140,9 @@ async def discover_stores(
         quotes.append(quote)
         quote_by_domain[dom] = quote
         await _emit_quote(quote)
-        if not extracted.in_stock:
+        if unread and not quote.listed_price:  # shown to open by hand, but its price is unknown to us
+            await _done("blocked", "BLOCKED", f"Couldn't check {store['label']} ({unread})", retryable=dom in unreached)
+        elif not extracted.in_stock:
             await _done("out_of_stock", "OUT_OF_STOCK", stock_note or "Listed, but out of stock right now", quote.listed_price)
         elif quote.store_bucket in ("variant_mismatch", "unverified") or quote.price_unconfirmed:
             reason_txt = ", ".join(quote.variant_diff_badges[:2]) or "Closest variant match"
@@ -1164,7 +1183,8 @@ async def discover_stores(
             align = title_variant_alignment(payload, h.get("url", ""), h.get("title") or "")
         except Exception:
             align = 0
-        return -(len(words & wanted_words) / (len(words) + 4) + align * 0.5)
+        # The model number counts most: a store's long title must not lose its place to five sibling models
+        return -(len(words & wanted_words) / (len(words) + 4) + align * 0.5 + 2 * _names_numbers(h.get("title") or "", qb.core_model))
 
     async def _judge() -> None:
         """Mark every found listing as the same product, another version, or neither."""
@@ -1190,13 +1210,29 @@ async def discover_stores(
         details = [str(v) for v in (qb.full_variant.replace(qb.core_model, "").strip(), payload.variant_specs.get("volume")) if v]
         wanted = f"{payload.title}" + (f" ({', '.join(details)})" if details else "") + (
             f", ₹{payload.listed_price:,.0f}" if payload.listed_price else "")
-        found = await (await get_llm_parser()).judge_listings(wanted, [_listing_line(h, clean_brand) for h in listed])
+        asked = asyncio.create_task((await get_llm_parser()).judge_listings(wanted, [_listing_line(h, clean_brand) for h in listed]))
+        try:
+            done, _ = await asyncio.wait({asked}, timeout=JUDGE_HEAD_START_SECONDS)
+            if not done:  # a slow model must not hold up the pages that carry our model's name: the page rules check them anyway
+                named = [h for h in listed if _names_model(h, qb, payload)]
+                for h in named:
+                    h["_verdict"] = h["_by_name"] = "same"
+                _start(named)
+                await _announce()
+            found = await asked
+        finally:
+            asked.cancel()
+        if found is None:
+            unreached.add("the model that sorts listings")
         for i, h in enumerate(listed, 1):
             if found is not None:
+                h.pop("_by_name", None)
                 h["_verdict"] = {"S": "same", "V": "variant"}.get(found.root.get(str(i), "X"), "")
                 if h["_verdict"] and other_pack(h.get("title") or "", payload.title):
                     h["_verdict"] = "pack"
-            elif not _names_product(h, qb):  # no answer: be strict, a missing store is better than a wrong product
+            elif _names_model(h, qb, payload):  # no answer: go by the product's name
+                h["_verdict"] = h["_by_name"] = "same"
+            elif not _names_product(h, qb):
                 h["_verdict"] = ""
 
     def _pick(limit: int, hits: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1615,9 +1651,11 @@ async def discover_stores(
         errors=errors,
     )
 
+    incomplete = bool(unreached) or any(
+        st.retryable and "extraction_failed" not in st.reason for st in response.store_statuses)
     if r is not None and (quotes or confirm_links):
         try:
-            await r.set(cache_key, response.model_dump_json(), ex=DISCOVERY_CACHE_TTL_SECONDS)
+            await r.set(cache_key, response.model_dump_json(), ex=INCOMPLETE_CACHE_TTL_SECONDS if incomplete else DISCOVERY_CACHE_TTL_SECONDS)
         except Exception:
             pass
 
@@ -1682,6 +1720,13 @@ def _judgeable(hits: list[dict[str, Any]], current_domain: str, rank, per_store:
     return out
 
 
+def _names_numbers(title: str, model: str) -> float:
+    """Share of the model's words with a digit ("770NC", "S26") that the title names, also when split ("770 NC")."""
+    numbers = {w for w in re.findall(r"[a-z0-9]+", model.lower()) if re.search(r"\d", w)}
+    words = re.findall(r"[a-z0-9]+", title.lower())
+    return len(numbers & {*words, *(a + b for a, b in zip(words, words[1:]))}) / len(numbers) if numbers else 0.0
+
+
 def _hit_words(hit: dict[str, Any]) -> str:
     return re.sub(r"[^a-z0-9]+", " ", f"{hit.get('title') or ''} {urlparse(hit.get('url', '')).path} {urlparse(hit.get('url', '')).hostname}".lower())
 
@@ -1698,6 +1743,23 @@ def _names_product(hit: dict[str, Any], qb: QueryBundle) -> bool:
         return re.sub(r"\b(?:t[\s-]*shirts?|tees?)\b", "tshirt", text.lower())
     wanted = set(re.findall(r"[a-z0-9]+", tee(qb.core_model)))
     return bool(wanted) and len(wanted & set(tee(_hit_words(hit)).split())) >= 0.85 * len(wanted)
+
+
+_UNIT = r"(?:gb|tb|ml|l|ltr|litres?|kg|g|gm|w|watts?|v|mm|cm|inch|hz|mp|mah|pcs|star|ton)"
+
+
+def _names_model(hit: dict[str, Any], qb: QueryBundle, payload: ClientPayload) -> bool:
+    """The maker, line and model number are all there ("JBL Tune 770NC"), whatever else the store's title says,
+    and nothing in it names another model or an accessory."""
+    words = re.findall(r"[a-z0-9]+", qb.core_model.lower())
+    number = lambda i, w: (re.search(r"\d", w) and re.search("[a-z]", w) and not re.fullmatch(rf"\d+{_UNIT}|[45]g", w)) or (  # noqa: E731
+        i > 1 and w.isdigit() and not re.fullmatch(_UNIT, (words + [""])[i + 1]))  # "iPhone 17", not "Cooker 5 litre"
+    at = next((i for i, w in enumerate(words) if i and number(i, w)), None)
+    title = hit.get("title") or ""
+    if re.search(r"\b(?:for|compatible with)\s+(?:\w+\s+){0,3}" + re.escape(words[at or 0]), title, re.I):
+        return False  # "Ear pads for JBL Tune 770NC"
+    return at is not None and set(words[: at + 1]) <= set(_hit_words(hit).split()) and not title_conflicts(
+        payload, hit.get("url", ""), title)
 
 
 def _listing_line(hit: dict[str, Any], brand: str | None = None) -> str:

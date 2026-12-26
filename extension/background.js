@@ -150,11 +150,14 @@ async function handleStageOnePayload(payload, tabId, requestUrl) {
   }
 }
 
+const BIG_STORES = ["amazon.in", "flipkart.com", "croma.com", "reliancedigital.in", "vijaysales.com", "tatacliq.com", "jiomart.com", "myntra.com", "ajio.com", "nykaa.com"];
+
 // Stage 2: backend store discovery
 async function handleStageTwoCompare(payload, tabId, requestUrl) {
   try {
     let discoveredQuotes = [];
     let confirmLinks = [];
+    let missed = []; // big stores that could not be read, so the panel does not claim a best price
     // 1. Primary: Backend SearXNG + 3-Tier Scrapling + RapidFuzz discovery
     try {
       const discResp = await fetch(`${API_BASE}/discover-stores`, {
@@ -167,6 +170,9 @@ async function handleStageTwoCompare(payload, tabId, requestUrl) {
         const discData = await discResp.json();
         discoveredQuotes = discData.quotes || [];
         confirmLinks = discData.confirm_links || [];
+        missed = (discData.store_statuses || [])
+          .filter((s) => ["BLOCKED", "TIMEOUT", "PARSE_ERROR"].includes(s.status) && BIG_STORES.includes(s.domain))
+          .map((s) => s.store_name);
       }
     } catch (discErr) {
       console.warn("[OneStop] Backend discover-stores unavailable, unavailable:", discErr.message);
@@ -199,7 +205,7 @@ async function handleStageTwoCompare(payload, tabId, requestUrl) {
 
     const updatedAnalysis = resp.ok ? await resp.json() : null;
     if (updatedAnalysis) updatedAnalysis.ranking = await rankStores(updatedAnalysis, payload);
-    const result = { success: true, quotes: mergedQuotes, confirm_links: confirmLinks, analysis: updatedAnalysis };
+    const result = { success: true, quotes: mergedQuotes, confirm_links: confirmLinks, missed, analysis: updatedAnalysis };
     if (tabId) chrome.tabs.sendMessage(tabId, { type: "ONESTOP_COMPETITOR_RESULTS", data: result, requestUrl });
     if (updatedAnalysis && tabId) {  // prices are on screen already; the shops' background follows
       [updatedAnalysis.vendors, updatedAnalysis.reviews] = await Promise.all([checkVendors(updatedAnalysis, payload), readReviews(updatedAnalysis, payload)]);

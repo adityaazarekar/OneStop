@@ -13,6 +13,7 @@ import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from enum import IntEnum
 from urllib.parse import urlparse
@@ -79,6 +80,8 @@ class Page:
         return "extraction_failed"
 
 
+want_fresh: ContextVar[bool] = ContextVar("want_fresh", default=False)  # "Check again": open the pages anew
+
 # (url, proxy or None, kind) -> (status, final_url, body, Retry-After header)
 TierFetcher = Callable[[str, str | None, str], Awaitable[tuple[int, str, str, str | None]]]
 
@@ -111,6 +114,8 @@ class FetchOrchestrator:
         Raises RobotsDisallowedError when robots.txt forbids the address."""
         if reason := server_fetch_refusal(url):
             return Page(url, None, Outcome.NETWORK_ERROR, error=f"refused:{reason}")
+        if after is None and (hit := await self._cached(url, kind)) is not None:
+            return hit  # no request is made, so it does not count as a visit
         await ensure_allowed(url)
         domain = extract_domain(url)
         is_open, why = await is_circuit_open(domain)
@@ -121,8 +126,6 @@ class FetchOrchestrator:
             # a page read but not parsed needs JavaScript run, which only the browser does
             start = Tier.BROWSER if after < Tier.BROWSER else Tier.PAID
         else:
-            if (hit := await self._cached(url, kind)) is not None:
-                return hit
             start = Tier(min(await self.memory.remembered_tier(domain) or Tier.HTTP, Tier.BROWSER))
             if start is Tier.BROWSER and (not use_browser or kind == "json"):
                 start = Tier.SESSION
@@ -192,6 +195,10 @@ class FetchOrchestrator:
         if page.tier is None or page.from_cache:
             return
         await self.memory.remember_tier(extract_domain(page.url), min(page.tier, Tier.BROWSER))
+        await self.keep(page)
+
+    async def keep(self, page: Page) -> None:
+        """Cache a page that was read, so the next step (offers, missing details) does not visit the store again."""
         if self._cache_ttl > 0 and (r := await self.memory.redis()) is not None:
             with suppress(Exception):
                 await r.set(f"fetchcache:{url_hash(page.url)}", json.dumps({
@@ -206,8 +213,12 @@ class FetchOrchestrator:
         logger.warning(json.dumps({"event": "parser_drift", "domain": domain, "url": page.url,
                                    "tier": page.tier.name.lower() if page.tier else None}))
 
+    async def cached_html(self, url: str) -> str | None:
+        page = await self._cached(url, "html")
+        return page.body if page else None
+
     async def _cached(self, url: str, kind: str) -> Page | None:
-        if self._cache_ttl <= 0 or kind != "html" or (r := await self.memory.redis()) is None:
+        if want_fresh.get() or self._cache_ttl <= 0 or kind != "html" or (r := await self.memory.redis()) is None:
             return None
         try:
             raw = await r.get(f"fetchcache:{url_hash(url)}")

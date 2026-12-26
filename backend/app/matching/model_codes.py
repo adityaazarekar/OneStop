@@ -68,6 +68,16 @@ def relation(mine: set[str], theirs: set[str]) -> Relation | None:
     return best
 
 
+def same_line_and_number(mine: str, theirs: str) -> bool:
+    """Both titles name the same line and number ("Tune 770NC"). Shops write the maker's code in their own ways
+    ("JBLT770NCBLK", "TUNE770NC"), so two differing codes from specification tables prove nothing then."""
+    def pairs(title: str) -> set[tuple[str, str]]:
+        words = re.findall(r"[a-z0-9]+", (title or "").lower())
+        return {(a, b) for a, b in zip(words, words[1:]) if a.isalpha() and len(a) > 2
+                and re.fullmatch(r"\d{3,4}[a-z]{1,3}", b) and not _NOT_A_CODE.fullmatch(b)}
+    return bool(pairs(mine) & pairs(theirs))
+
+
 def as_written(code: str, text: str) -> str:
     """The number as the text spells it: "75s30b" -> "K-75S30B"."""
     m = re.search(r"(?:\b[A-Za-z]{1,4}-?)?" + r"[\s./_-]?".join(map(re.escape, code)) + r"\b", text or "", re.I)

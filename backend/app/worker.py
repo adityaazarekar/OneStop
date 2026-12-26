@@ -167,6 +167,7 @@ async def run_universal_store_discovery(
     job_id: str,
     product_payload: dict[str, Any],
     location: dict[str, Any] | None = None,
+    fresh: bool = False,
 ) -> list[dict[str, Any]]:
     """ARQ job: discover & verify up to 15 universal stores, streaming each verified store via SSE."""
     from app.services.shopping_discovery import discover_stores
@@ -194,6 +195,7 @@ async def run_universal_store_discovery(
         on_quote_callback=_on_store,
         progress_callback=_progress_publisher(job_id, r),
         redis_client=r,
+        fresh=fresh,
     )
     return {
         "quotes": [q.model_dump() for q in res.quotes],
@@ -279,6 +281,7 @@ async def launch_compare_all_stores_job(
     job_id: str,
     payload: ClientPayload,
     pincode: str | None = None,
+    fresh: bool = False,
 ) -> None:
     """
     Zero-Friction Orchestrator: runs Universal Store Discovery and Quick Commerce Compare
@@ -294,7 +297,7 @@ async def launch_compare_all_stores_job(
         r = await _get_redis()
         try:
             stores_res, qc_res = await asyncio.gather(
-                run_universal_store_discovery({}, job_id, payload_dict, loc),
+                run_universal_store_discovery({}, job_id, payload_dict, loc, fresh=fresh),
                 run_quick_commerce_compare({}, job_id, payload_dict, loc),
                 return_exceptions=True,
             )

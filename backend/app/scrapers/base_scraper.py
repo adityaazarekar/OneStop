@@ -28,7 +28,7 @@ from app.fetch.guards import (
 )
 from app.config import settings
 from app.schemas.extraction import ClientPayload, ScraperResult, SearchHit
-from app.fetch.validator import Outcome, validate
+from app.fetch.validator import BLOCKED, Outcome, validate
 from app.fetch.robots import ensure_allowed
 from app.services.rate_guard import (
     acquire_domain_rate_limit,
@@ -397,9 +397,13 @@ class BaseScraper(ABC):
                 await _async_jitter(0.3, 0.8)
         if is_block_page(html, self.retailer, url):
             await self._discard_pooled_session()
-            await trip_circuit_breaker(domain, "Bot check")
+            if validate(200, html, url) in BLOCKED:  # an empty or cut-off page is a fault, not a refusal
+                await trip_circuit_breaker(domain, "Bot check")
             raise ScraperBlockedError(url, 200)
 
+        from app.fetch.orchestrator import Page, Tier, get_orchestrator
+
+        await get_orchestrator().keep(Page(url, Tier.HTTP, Outcome.SUCCESS, status=200, final_url=url, body=html))
         if auto_cache:
             await self.cache_page(url, html)
         return html

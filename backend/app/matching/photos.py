@@ -182,6 +182,8 @@ def with_photo(quote: CompetitorQuote, match: PhotoMatch | None, shelf: str | No
         # The page opens on one colour and may sell ours too: a doubt, not a difference
         return quote.model_copy(update={"store_bucket": "variant_mismatch" if quote.store_bucket == "variant_mismatch" else "unverified", "variant_diff_badges": [
             f"Photo shows {match.colour.lower()}", *(b for b in badges if not _COLOUR_DOUBT.match(b))]})
+    if verdict == "colour" and match.our_colour and match.our_colour.lower() in (_extract_marketing_colour(quote.title) or "").lower():
+        return quote  # the shop names our colour; a banner or a stock photo does not outweigh that
     if verdict == "colour":
         said = f"{match.colour.capitalize()}, not {match.our_colour}"
     elif shelf == "fashion":

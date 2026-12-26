@@ -18,7 +18,8 @@ export const API_BASE = process.env.NEXT_PUBLIC_API_BASE || "http://localhost:80
 export async function startCompareAllStores(
   payload: Record<string, any>,
   pincode = "",
-  userCardIds: string[] = []
+  userCardIds: string[] = [],
+  fresh = false
 ): Promise<{ job_id: string; pincode: string | null }> {
   const res = await fetch(`${API_BASE}/compare-all-stores`, {
     method: "POST",
@@ -27,6 +28,7 @@ export async function startCompareAllStores(
       payload,
       pincode: pincode || null,
       user_card_ids: userCardIds,
+      fresh,
     }),
   });
   if (!res.ok) throw new Error("Failed to start store comparison stream");

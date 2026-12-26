@@ -164,7 +164,7 @@ summary::-webkit-details-marker {
 .ember {
   position: relative;
   isolation: isolate;
-  overflow: hidden;
+  overflow: clip; /* not "hidden": focusing a button inside would scroll the card */
   background: #121214;
   color: #fff;
 }
