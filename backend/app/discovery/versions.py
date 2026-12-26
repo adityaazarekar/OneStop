@@ -258,6 +258,8 @@ def choose(shopper: ClientPayload, versions: list[dict[str, Any]]) -> Choice:
     for name in dict.fromkeys(k for v in versions for k in v["options"]):
         values = list(dict.fromkeys(v["options"][name] for v in versions if name in v["options"]))
         if len(values) < 2:
+            if _COLOUR.search(name) and _COLOR_TOKEN_RE.search(values[0]) and (only := _fits(name, values, shopper, words)) and not only[0] and only[1]:
+                out.missing.append(only[1])  # made in one colour, and it is not theirs
             continue
         mine, picked = _fits(name, values, shopper, words)
         if mine:

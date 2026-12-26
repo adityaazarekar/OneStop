@@ -561,7 +561,8 @@ export default function ProductDecisionPage({ params }: PageProps) {
   // The one thing to know about the pick. A warning goes before a reason to buy.
   const seller = pick && vendorRisk(pick, vendors) === 1 ? vendors[sellerKey(pick)] : undefined;
   const cheaper = pick && sortedExact.find((s) => finalOf(s) < finalOf(pick) && vendorRisk(s, vendors) > vendorRisk(pick, vendors));
-  const elsewhere = pick && [...listed, ...near.filter((s) => s.store_bucket === "unverified" && s.in_stock !== false && !s.is_grey_import && !s.title_spec_conflict && (s.variant_diff_badges || []).every((b) => /not (stated|confirmed)/i.test(b)))].filter((s) => s.listed_price > 0 && vendorRisk(s, vendors) === 0 && finalOf(s) < finalOf(pick)).sort((a, b) => finalOf(a) - finalOf(b))[0];
+  // A lower price with an unknown memory or model is most likely the smaller one
+  const elsewhere = pick && [...listed, ...near.filter((s) => s.store_bucket === "unverified" && s.in_stock !== false && !s.is_grey_import && !s.title_spec_conflict && (s.variant_diff_badges || []).every((b) => /not (stated|confirmed)/i.test(b) && !/\b(ram|storage|model|quantity|pack|screen)\b/i.test(b)))].filter((s) => s.listed_price > 0 && vendorRisk(s, vendors) === 0 && finalOf(s) < finalOf(pick)).sort((a, b) => finalOf(a) - finalOf(b))[0];
   const pickSeller = pick && hasSeller(pick) ? vendors[sellerKey(pick)] : undefined;
   const alternative = pick && vendorRisk(pick, vendors) > 0
     ? sortedExact.filter((s) => s !== pick && vendorRisk(s, vendors) === 0 && vendors[storeKey(s)]).sort((a, b) => finalOf(a) - finalOf(b))[0] : undefined;

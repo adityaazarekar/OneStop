@@ -765,7 +765,7 @@ async def discover_stores(
 
     # Pincode is in the key: store-search prices depend on where the order is delivered
     key_src = "|".join((query.lower(), payload.retailer, payload.title.lower(), payload.pincode or ""))
-    cache_key = f"discover:v45:{hashlib.sha256(key_src.encode()).hexdigest()}"
+    cache_key = f"discover:v46:{hashlib.sha256(key_src.encode()).hexdigest()}"
     r = redis_client or await _get_redis()
     want_fresh.set(fresh)
     if r is not None and not fresh:

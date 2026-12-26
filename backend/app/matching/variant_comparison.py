@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 
 from app.matching.model_codes import colour_is_only_a_name, relation, same_line_and_number, size_first_codes, without_named_colours
 from app.matching.contracts import Verdict
+from app.matching.normalize import normalize_size
 from app.matching.spec_builder import build_variant_spec, is_memory_text
 from app.schemas.extraction import ClientPayload, CompetitorQuote
 from app.services.product_identity import extract_model_codes, model_codes_match, sibling_model_tier
@@ -435,7 +436,8 @@ def compare_normalized_listings(source_payload: ClientPayload, cand_payload: Cli
             penalty += 8
     elif src.size and not (shelf in ("grocery", "beauty")
                            and re.search(rf"\b{re.escape(src.size)}\b", cand_payload.title or "", re.I)):
-        if cand.size and cand.size.lower() != src.size.lower():
+        written = normalize_size(src.size)[2]  # "UK-10" is "10 UK"
+        if cand.size and cand.size.lower() != src.size.lower() and not (written and written == normalize_size(cand.size)[2]):
             chips.append(f"Size {cand.size} instead of {src.size}")
             penalty += 15
         elif not cand.size:

@@ -9,6 +9,7 @@ from app.api.v1.routes import _name_in_address
 from app.discovery.variant_switch import pick_variant
 from app.discovery.versions import apply, choose, other_version, same_series, versions_from, versions_in
 from app.matching import photos
+from app.matching.variant_comparison import compare_normalized_listings
 from app.schemas.extraction import ClientPayload, CompetitorQuote
 from app.services.shopping_discovery import line_of_maker
 from app.services.universal_scraper import parse_shopify_product_json, parse_woocommerce_store_api_json
@@ -108,3 +109,16 @@ def test_one_shops_list_explains_another_shops_title():
     assert same_series("ATK VXE R1 Series", [short], "ATK Dragonfly R1", pages)
     assert not same_series("ATK VXE R1 Series", [["R1", "R2"]], "ATK Dragonfly R1", pages)
     assert not same_series("ATK VXE R1 Series", [short], "ATK Dragonfly R1", pages[1:])
+
+
+def test_one_size_has_many_spellings_and_a_single_colour_still_counts():
+    def shoe(title, **specs):
+        return ClientPayload(retailer="shop_in", url="https://shop.in/p/1", title=title, brand="Bacca Bucci", variant_specs=specs)
+
+    mine = shoe("Bacca Bucci Ironman Running Shoes", size="10 UK", color="White")
+    assert not [c for c in compare_normalized_listings(mine, shoe("Bacca Bucci Ironman Running Shoes", size="UK-10", color="White")).diff_chips if "Size" in c]
+    assert "Size UK-9 instead of 10 UK" in compare_normalized_listings(mine, shoe("Bacca Bucci Ironman Running Shoes", size="UK-9", color="White")).diff_chips
+    sold = [{"options": {"Color": "BLUE", "Size": s}, "price": 2199, "in_stock": True, "url": "https://shop.in/p/1"} for s in ("UK-09", "UK-10")]
+    assert choose(mine, sold).missing == ["White"]
+    blue = choose(shoe("Bacca Bucci Ironman Running Shoes", size="10 UK", color="Blue"), sold)
+    assert blue.version["options"]["Size"] == "UK-10" and not blue.missing
