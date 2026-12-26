@@ -222,3 +222,9 @@ async def test_a_wrong_product_is_never_opened_or_shown(monkeypatch):
     assert got["flipkart"] == ("exact_match", 440, None)
     assert next(v for k, v in got.items() if "zepto" in k) == ("unverified", 433, "google")  # shown, cannot win
     assert len(got) == 2
+
+
+def test_a_pack_size_beside_the_title_is_remembered():
+    from app.api.v1.routes import _remember_page
+    page = ClientPayload(retailer="zepto", url="https://www.zepto.com/pn/x", title="Tide Power Gel", variant_specs={"pack_size": "2 kg"})
+    assert _remember_page({}, page)["volume"] == "2000g"

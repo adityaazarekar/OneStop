@@ -248,6 +248,8 @@ def _remember_page(specs: dict, payload: ClientPayload) -> dict:
     if payload.page_pincode:
         out["page_pincode"] = payload.page_pincode
     if (pack := (payload.variant_specs or {}).get("pack_size")) and not out.get("volume"):
+        from app.services.product_matcher import extract_variant_specs_from_title
+
         if weight := extract_variant_specs_from_title(str(pack)).get("volume"):
             out["volume"] = weight  # delivery apps leave the weight out of the title
     if (payload.image_url or "").startswith("https://"):
