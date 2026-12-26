@@ -4,6 +4,7 @@ HTTP 200 does not mean the page is usable: bot walls and login walls are served 
 from __future__ import annotations
 
 import json
+import re
 from enum import Enum
 from urllib.parse import urlparse
 
@@ -41,6 +42,12 @@ _SMALL_PAGE_BYTES = 120_000  # big JS bundles mention "captcha" in code, so only
 _MIN_BODY_CHARS = 500
 
 
+def _sells_own_asin(path: str, text: str) -> bool:
+    """Amazon Pharmacy has another layout, but its structured data still prices the product of this address."""
+    asin = re.search(r"/dp/([A-Z0-9]{10})", path)
+    return bool(asin and re.search(rf'"asin"\s*:\s*"{asin[1]}"\s*,\s*"price"\s*:\s*\d', text))
+
+
 def validate(status: int, body: str | None, url: str, *, kind: str = "html", error: str | None = None) -> Outcome:
     if error:
         return Outcome.NETWORK_ERROR
@@ -75,6 +82,7 @@ def validate(status: int, body: str | None, url: str, *, kind: str = "html", err
     parsed = urlparse(url)
     host = (parsed.hostname or "").lower()
     for anchor_host, path_part, anchor in _PAGE_ANCHORS:
-        if (host == anchor_host or host.endswith("." + anchor_host)) and path_part in parsed.path and anchor not in text:
+        if (host == anchor_host or host.endswith("." + anchor_host)) and path_part in parsed.path and anchor not in text \
+                and not _sells_own_asin(parsed.path, text):
             return Outcome.SOFT_BAN
     return Outcome.SUCCESS

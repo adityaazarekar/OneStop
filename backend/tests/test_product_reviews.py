@@ -11,7 +11,7 @@ SHOTS = "tests/fixtures/live_snapshots/"
 
 
 def _read(pattern, url="https://www.flipkart.com/x"):
-    return r.read_reviews(open(glob.glob(SHOTS + pattern)[0], encoding="utf-8", errors="ignore").read(), url)
+    return r.read_reviews(open(glob.glob(SHOTS + pattern + ".html")[0], encoding="utf-8", errors="ignore").read(), url)
 
 
 def test_ratings_on_real_pages():

@@ -42,6 +42,7 @@ import { formatINR, retailerLabel } from "@/lib/utils";
 // The chart draws on a canvas and is far down the page
 /** Stores that refuse servers. OneStop never contacts them: these are links for the shopper to open. */
 const OFFERS_KEPT_MS = 3 * 86_400_000; // bank offers seen on a shop page are not shown after three days
+const BIG_STORES = ["amazon.in", "flipkart.com", "croma.com", "reliancedigital.in", "vijaysales.com", "tatacliq.com", "jiomart.com", "myntra.com", "ajio.com", "nykaa.com"];
 const QUICK_APPS = [
   ["Blinkit", "https://blinkit.com/s/?q="],
   ["Zepto", "https://www.zepto.com/search?query="],
@@ -144,7 +145,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
     };
   }, [productId, historyDays]);
 
-  const handleStreamAllStores = async () => {
+  const handleStreamAllStores = async (fresh = false) => {
     if (!product) return;
     const primaryListing = product.listings?.[0];
     const cleanPin = pinOk ? pincode : "";
@@ -194,7 +195,8 @@ export default function ProductDecisionPage({ params }: PageProps) {
           pincode: cleanPin || null,
         },
         cleanPin,
-        selectedIds
+        selectedIds,
+        fresh
       );
       if (runId !== runRef.current) return;
 
@@ -310,7 +312,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
   // Re-check when the delivery pincode changes
   useEffect(() => {
     if (!pinOk || lastPinRef.current === null || pincode === lastPinRef.current) return;
-    const t = setTimeout(handleStreamAllStores, 700);
+    const t = setTimeout(() => handleStreamAllStores(), 700);
     return () => clearTimeout(t);
   }, [pincode]);
 
@@ -543,6 +545,10 @@ export default function ProductDecisionPage({ params }: PageProps) {
     .sort((a, b) => Number(a.in_stock === false) - Number(b.in_stock === false) || doubts(a) - doubts(b) || a.listed_price - b.listed_price);
   const unverified = others.filter((s) => s.is_long_tail && !isAlsoSold(s) && !isTwin(s));
   const failed = storeProgress.filter((s) => ["blocked", "timeout", "no_price"].includes(s.status));
+  // A big store we could not read may well be cheaper: name it, and do not call the pick the best price
+  const missed = storePhase === "done" || storePhase === "error"
+    ? failed.filter((s) => BIG_STORES.includes(s.domain) && s.terminal_status !== "NOT_DELIVERABLE_TO_PINCODE" && !allStores.some((x) => isExact(x) && (x.url || "").includes(s.domain))) : [];
+  const missedText = missed.map((s) => s.label).join(", ").replace(/, ([^,]*)$/, " and $1");
 
   const pick = sortedExact[0];
   const best = pick && offersOf(pick)?.ways_to_pay.best;
@@ -555,7 +561,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
   // The one thing to know about the pick. A warning goes before a reason to buy.
   const seller = pick && vendorRisk(pick, vendors) === 1 ? vendors[sellerKey(pick)] : undefined;
   const cheaper = pick && sortedExact.find((s) => finalOf(s) < finalOf(pick) && vendorRisk(s, vendors) > vendorRisk(pick, vendors));
-  const elsewhere = pick && listed.filter((s) => s.listed_price > 0 && vendorRisk(s, vendors) === 0 && finalOf(s) < finalOf(pick)).sort((a, b) => finalOf(a) - finalOf(b))[0];
+  const elsewhere = pick && [...listed, ...near.filter((s) => s.store_bucket === "unverified" && s.in_stock !== false && !s.is_grey_import && !s.title_spec_conflict && (s.variant_diff_badges || []).every((b) => /not (stated|confirmed)/i.test(b)))].filter((s) => s.listed_price > 0 && vendorRisk(s, vendors) === 0 && finalOf(s) < finalOf(pick)).sort((a, b) => finalOf(a) - finalOf(b))[0];
   const pickSeller = pick && hasSeller(pick) ? vendors[sellerKey(pick)] : undefined;
   const alternative = pick && vendorRisk(pick, vendors) > 0
     ? sortedExact.filter((s) => s !== pick && vendorRisk(s, vendors) === 0 && vendors[storeKey(s)]).sort((a, b) => finalOf(a) - finalOf(b))[0] : undefined;
@@ -629,7 +635,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
           <div className="flex flex-col gap-7 sm:flex-row sm:items-end sm:justify-between">
             <div className="min-w-0">
               <p className="flex items-center gap-2.5 text-[15px] font-medium text-white/85">
-                <BrandMark key={pick.url} name={pickName} url={pick.url} size="sm" /> {searching ? "Best so far" : "Best price"} on {pickName}
+                <BrandMark key={pick.url} name={pickName} url={pick.url} size="sm" /> {searching || storePhase === "late" ? "Best so far" : missed.length || storePhase === "error" ? "Lowest price we found" : "Best price"} on {pickName}
               </p>
               <p key={pick.listed_price} className="money rise mt-3 text-[46px] font-semibold leading-none tracking-[-0.04em] sm:text-[64px]">{formatINR(pick.listed_price)}</p>
               {best && best.saving > 0 && (
@@ -639,6 +645,12 @@ export default function ProductDecisionPage({ params }: PageProps) {
                 </p>
               )}
               {note && <p className="mt-3 text-[14px] text-white/80">{note}</p>}
+              {missedText && (
+                <p className="mt-2 text-[14px] text-white/80">
+                  We could not check {missedText}.{" "}
+                  <button type="button" onClick={() => handleStreamAllStores(true)} className="min-h-[36px] font-semibold text-white underline underline-offset-4">Check again</button>
+                </p>
+              )}
             </div>
             <div className="flex shrink-0 flex-col items-stretch gap-2 sm:items-end">
               <a href={pick.url} target="_blank" rel="noreferrer" className="press inline-flex min-h-[54px] items-center justify-center gap-1.5 rounded-full bg-white px-7 text-[16px] font-semibold text-[#111]">
@@ -675,7 +687,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
             <Toggle ariaLabel="Sort stores" value={sortBy} onChange={setSortBy} options={[{ value: "price", label: "Cheapest" }, { value: "speed", label: "Fastest" }]} />
           )}
         </div>
-        <CompareProgress phase={storePhase} stores={storeProgress} elapsedMs={elapsedMs} onRetry={handleStreamAllStores} />
+        <CompareProgress phase={storePhase} stores={storeProgress} elapsedMs={elapsedMs} onRetry={() => handleStreamAllStores(true)} />
         {sortedExact.length + unavailable.length > 0 && (
           <Card className="overflow-hidden">
             {[...shownStores, ...unavailable].map((s, i) => (

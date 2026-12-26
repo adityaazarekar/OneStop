@@ -23,7 +23,7 @@ from urllib.parse import quote, quote_plus, urljoin, urlparse
 from selectolax.lexbor import LexborHTMLParser as HTMLParser
 
 from app.fetch.guards import server_fetch_refusal
-from app.fetch.robots import RobotsDisallowedError, ensure_allowed
+from app.fetch.robots import RobotsDisallowedError, SitePausedError, ensure_allowed
 from app.services.rate_guard import note_refusal
 from app.schemas.extraction import ClientPayload, ProductCard, StoreCheckStatus, StoreTerminalStatus
 from app.services.product_identity import extract_model_codes, induce_product_identity_sync
@@ -33,7 +33,7 @@ from app.services.product_matcher import (
     extract_variant_specs_from_title,
 )
 from app.services.quick_commerce_engine import sanitize_pincode
-from app.services.universal_scraper import detect_retailer_key, extract_from_url, parse_price_decimal
+from app.services.universal_scraper import detect_retailer_key, extract_from_url, parse_price_decimal, running_discount
 
 logger = logging.getLogger(__name__)
 
@@ -275,6 +275,8 @@ async def _http_get(
     if check_robots:
         try:
             await ensure_allowed(url)
+        except SitePausedError:
+            return -1, "", "paused"
         except RobotsDisallowedError:
             return -1, "", "robots_disallowed"
     try:
@@ -488,6 +490,8 @@ def parse_poorvika_next_data(html: str, pincode: str | None = None) -> list[dict
             name = " ".join(str(doc.get("name") or "").split())
             slug = str(doc.get("slug") or "").strip().strip("/")
             price_dec = parse_price_decimal(doc.get("special_price") or doc.get("price"))
+            if price_dec and 0 < (cut := running_discount(doc.get("activation_offer"))) < price_dec:
+                price_dec -= cut  # the shop shows the price after this cut
             mrp_raw = doc.get("price")
             mrp_dec = parse_price_decimal(mrp_raw) if isinstance(mrp_raw, (int, float, str)) else None
             if not name or not slug or not price_dec or price_dec <= 0:
@@ -524,6 +528,38 @@ def parse_poorvika_next_data(html: str, pincode: str | None = None) -> list[dict
                 source="server",
             )
             hits.append(_make_hit(payload))
+    return hits
+
+
+_SAMSUNG_NAME_RE = re.compile(r"^(Galaxy .+?)\s+(\d+\s?[GT]B)\s*[|\uff5c]\s*(\d+\s?GB)\s+(.+)$")
+
+
+def parse_samsung_buy_page(html: str, pincode: str | None = None) -> list[dict[str, Any]]:
+    """Samsung's phone page lists every memory and colour, each with its own price and stock."""
+    hits: list[dict[str, Any]] = []
+    for raw in re.findall(r"<script[^>]*application/ld\+json[^>]*>(.*?)</script>", html or "", re.S):
+        if '"hasVariant"' not in raw:
+            continue
+        try:
+            groups = json.loads(raw)
+        except ValueError:
+            continue
+        for v in (v for g in (groups if isinstance(groups, list) else [groups]) for v in g.get("hasVariant") or []):
+            offer, name = v.get("offers") or {}, _SAMSUNG_NAME_RE.match(str(v.get("name") or ""))
+            price = parse_price_decimal(offer.get("price")) if isinstance(offer, dict) else None
+            if not name or not price or price <= 0 or offer.get("priceCurrency") != "INR":
+                continue
+            model, storage, ram, colour = name.groups()
+            title = f"Samsung {model} ({ram} RAM, {storage}, {colour})"
+            image = str(v.get("image") or "")
+            hits.append(_make_hit(ClientPayload(
+                retailer="samsung_official", url=offer.get("url") or v.get("@id"), title=title, brand="Samsung",
+                sku=str(v.get("sku") or "")[:64], listed_price=float(price), pincode=pincode,
+                in_stock=str(offer.get("availability") or "").endswith("InStock"), seller_name="Samsung India",
+                image_url=f"https:{image}" if image.startswith("//") else image or None,
+                variant_specs={**extract_variant_specs_from_title(title), "color": colour,
+                               "extraction_tier": TIER_DIRECT, "read_from_page": True},
+                source="server")))
     return hits
 
 
@@ -748,8 +784,8 @@ class StoreAdapter:
         filtered = _filter_accessory_hits(hits, is_accessory)
         if err == "timeout":
             return AdapterOutcome(self.store_id, self.store_name, self.domain, "TIMEOUT", "Timed out waiting for store response", search_url=search_url, retryable=True, ms=ms)
-        if err in ("robots_disallowed", "challenge_detected") or status_code in (403, 429, 503):
-            reason = "Disallowed by store robots.txt" if err == "robots_disallowed" else f"Blocked by anti-bot challenge ({err or status_code})"
+        if err in ("robots_disallowed", "paused", "challenge_detected") or status_code in (403, 429, 503):
+            reason = "Disallowed by store robots.txt" if err == "robots_disallowed" else "Left alone for now" if err == "paused" else f"Blocked by anti-bot challenge ({err or status_code})"
             return AdapterOutcome(self.store_id, self.store_name, self.domain, "BLOCKED", reason, search_url=search_url, retryable=(err != "robots_disallowed"), ms=ms)
         if err.startswith("network:") or status_code >= 500 or status_code == 0:
             return AdapterOutcome(self.store_id, self.store_name, self.domain, "PARSE_ERROR", f"Store unreachable ({err or status_code})", search_url=search_url, retryable=True, ms=ms)
@@ -941,6 +977,24 @@ class PoorvikaAdapter(StoreAdapter):
         url = f"https://www.poorvika.com/s?q={quote_plus(qb.core_model)}"
         code, body, err = await _http_get(url)
         hits = parse_poorvika_next_data(body, pin) if code == 200 and not err else []
+        return self._outcome_from_http(status_code=code, err=err, hits=hits, search_url=url, t0=t0, is_accessory=qb.is_accessory)
+
+
+class SamsungAdapter(StoreAdapter):
+    store_id, store_name, domain = "samsung_official", "Samsung India", "samsung.com"
+    categories = ("smartphone",)
+
+    async def search(self, query: str | QueryBundle, pincode: str | None = None) -> AdapterOutcome:
+        qb = self._coerce_bundle(query)
+        t0 = time.perf_counter()
+        # The S26, S26+ and S26 FE share one page
+        name = re.sub(r"^samsung\s+|\s*\+|\b(?:plus|fe|5g|4g)\b", " ", qb.core_model.lower())
+        slug = "-".join(re.findall(r"[a-z0-9]+", name))
+        url = f"https://www.samsung.com/in/smartphones/{slug}/buy/"
+        code, body, err = await _http_get(url)
+        if code == 404:
+            return AdapterOutcome(self.store_id, self.store_name, self.domain, "NOT_LISTED", f"No page for {qb.core_model}", search_url=url)
+        hits = parse_samsung_buy_page(body, sanitize_pincode(pincode)) if code == 200 and not err else []
         return self._outcome_from_http(status_code=code, err=err, hits=hits, search_url=url, t0=t0, is_accessory=qb.is_accessory)
 
 
@@ -1146,7 +1200,8 @@ def active_direct_adapters(qb: QueryBundle, exclude_domain: str = "") -> list[St
         MyntraAdapter(),
     ]
     if qb.brand:
-        brand_adapter = OfficialBrandStoreAdapter(qb.brand)
+        samsung_phone = qb.brand.lower() == "samsung" and cat == "smartphone"
+        brand_adapter = SamsungAdapter() if samsung_phone else OfficialBrandStoreAdapter(qb.brand)
         if brand_adapter.domain and all(a.domain != brand_adapter.domain for a in roster):
             roster.insert(4, brand_adapter)
 

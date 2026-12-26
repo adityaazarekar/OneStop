@@ -189,6 +189,7 @@
   let currentAnalysis = null;
   let competitorQuotes = null;
   let confirmLinks = [];
+  let missedStores = [];
   let isComparing = false;
   let streamProgressMsg = "";
   let userPincode = "";
@@ -573,10 +574,10 @@
     const lead = elsewhere && here && here.in_stock !== false ? finalOf(here) - finalOf(pick) : 0;
     const shown = elsewhere || compared ? pick : here;
     const best = shown && shown.in_stock !== false ? offersOf(shown)?.ways_to_pay.best : null;
-    const label = elsewhere ? `Best price on ${storeOf(pick)}` : compared && pick ? "Best price, right here" : hereName;
+    const label = elsewhere ? `${missedStores.length ? "Lowest price we found" : "Best price"} on ${storeOf(pick)}` : compared && pick ? (missedStores.length ? "Lowest price we found, right here" : "Best price, right here") : hereName;
     const seller = shown && vendorRisk(shown) === 1 ? vendorOf("seller", shown.seller_name) : null;
     const tip = seller ? `Check the seller first: ${seller.bad[0] || seller.headline}` : elsewhere && pick.stock_confirmed === false ? "Check stock before you pay" : lead > 0 ? `${fmt(lead)} less than here${best?.saving > 0 ? ", with offers" : ""}` : "";
-    pillText.textContent = lead > 0 ? `Save ${fmt(lead)} at ${storeOf(pick)}` : compared && pick?.is_current_store ? "Best price here" : best?.saving > 0 ? `${saves(best)} here` : "Compare prices";
+    pillText.textContent = lead > 0 ? `Save ${fmt(lead)} at ${storeOf(pick)}` : compared && pick?.is_current_store && !missedStores.length ? "Best price here" : best?.saving > 0 ? `${saves(best)} here` : "Compare prices";
 
     const others = stores.filter((s) => !exact.includes(s)).sort((x, y) => Number(isExact(y)) - Number(isExact(x)) || (x.variant_diff_badges || []).length - (y.variant_diff_badges || []).length);
     const dashUrl = a.canonical_product_id
@@ -594,6 +595,7 @@
             : `<p>${esc(label)}</p><div class="os-price">${fmt(shown?.listed_price || pagePrice)}</div>`}
           ${best?.saving > 0 ? `<span class="os-off"><b>${saves(best)}</b> with ${esc(payName(best))}</span>` : ""}
           ${tip ? `<p class="os-tip">${esc(tip)}</p>` : ""}
+          ${compared && missedStores.length ? `<p class="os-tip">${esc(`We could not check ${missedStores.join(", ")}`)}</p>` : ""}
           ${elsewhere && safeHref(pick.url) ? `<a class="os-btn" href="${safeHref(pick.url)}" target="_blank" rel="noopener noreferrer">Continue to ${esc(storeOf(pick))}</a>` : ""}
           ${compared ? "" : `<button class="os-btn" id="osBtnCompare" ${isComparing ? "disabled" : ""}>${isComparing ? "Checking stores" : "Check other stores"}</button>`}
           ${streamProgressMsg ? `<p class="os-tip" role="status">${esc(streamProgressMsg)}</p>` : ""}
@@ -701,6 +703,7 @@
     currentPayload = null;
     currentAnalysis = null;
     competitorQuotes = null;
+    missedStores = [];
     isComparing = false;
 
     if (!isProductPage()) {
@@ -768,6 +771,7 @@
       if (message.data?.analysis) currentAnalysis = message.data.analysis;
       competitorQuotes = message.data?.quotes || [];
       confirmLinks = message.data?.confirm_links || [];
+      missedStores = message.data?.missed || [];
       if (currentAnalysis) {
         renderResult({ success: true, analysis: currentAnalysis, payload: currentPayload });
       }

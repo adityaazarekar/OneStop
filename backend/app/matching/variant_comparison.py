@@ -9,7 +9,7 @@ from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field
 
-from app.matching.model_codes import colour_is_only_a_name, relation, size_first_codes, without_named_colours
+from app.matching.model_codes import colour_is_only_a_name, relation, same_line_and_number, size_first_codes, without_named_colours
 from app.matching.contracts import Verdict
 from app.matching.spec_builder import build_variant_spec, is_memory_text
 from app.schemas.extraction import ClientPayload, CompetitorQuote
@@ -351,6 +351,8 @@ def compare_normalized_listings(source_payload: ClientPayload, cand_payload: Cli
     chips: list[str] = []
     penalty = 0
     by_code = relation(_stated_codes(source_payload), _stated_codes(cand_payload))
+    if by_code == "different" and same_line_and_number(source_payload.title, cand_payload.title):
+        by_code = None
 
     s_screen, c_screen = _screen(source_payload), _screen(cand_payload)
     if s_screen and s_screen >= BIG_SCREEN_INCHES and by_code in ("same", "twin"):

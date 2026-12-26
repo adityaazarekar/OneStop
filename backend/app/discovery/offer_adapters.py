@@ -26,6 +26,7 @@ from selectolax.lexbor import LexborHTMLParser
 from app.discovery import availability
 from app.discovery.offer_readers import check_against_terms, read_added_fee, read_flipkart_offers, read_reliance_offers
 from app.fetch.guards import server_fetch_refusal
+from app.fetch.orchestrator import get_orchestrator
 from app.fetch.robots import ensure_allowed
 from app.services.rate_guard import note_refusal
 from app.pricing.offer_eligibility import OfferStatus, UniversalOffer
@@ -93,6 +94,8 @@ async def _default_curl_fetch(url: str, timeout: int = 12) -> tuple[int, str]:
     if server_fetch_refusal(url):
         return 0, ""
     try:
+        if html := await get_orchestrator().cached_html(url):
+            return 200, html  # the comparison read this page moments ago
         await ensure_allowed(url)
         from curl_cffi.requests import AsyncSession
         async with AsyncSession(impersonate="chrome") as session:

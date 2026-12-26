@@ -40,7 +40,7 @@ async def _default_fetcher(robots_url: str) -> tuple[int, str]:
 
 
 class SitePausedError(RobotsDisallowedError):
-    """The site refused us lately, or had enough visits this hour. Same handling as robots.txt: do not ask."""
+    """The site refused us lately, had enough visits this hour, or cannot be reached. Do not ask it now; later is fine."""
 
 
 class RobotsPolicy:
@@ -83,6 +83,11 @@ class RobotsPolicy:
             return rules
         return rules.can_fetch(USER_AGENT, url)
 
+    def unreachable(self, url: str) -> bool:
+        """True when robots.txt could not be read just now, which is a fault on the way and not a rule of the site."""
+        p = urlparse(url)
+        return self._cache.get(f"{p.scheme}://{p.netloc}", (0.0, True))[1] is False
+
 
 _policy = RobotsPolicy()
 
@@ -97,4 +102,6 @@ async def ensure_allowed(url: str) -> None:
         raise SitePausedError(url)
 
     if settings.respect_robots_txt and not await _policy.allowed(url):
+        if _policy.unreachable(url):
+            raise SitePausedError(url)
         raise RobotsDisallowedError(url)

@@ -29,6 +29,7 @@ logger = logging.getLogger(__name__)
 
 from app.config import settings
 from app.fetch.guards import check_server_fetch, server_fetch_refusal
+from app.services.rate_guard import asked_by_shopper
 from app.db.session import get_db
 from app.models.bank_offer_rule import BankOfferRule as BankOfferRuleModel
 from app.models.canonical_product import CanonicalProduct
@@ -846,7 +847,7 @@ async def compare_all_stores_endpoint(req: CompareAllStoresRequest):
     """
     job_id = uuid.uuid4().hex
     pin = sanitize_pincode(req.pincode or req.payload.pincode)
-    await launch_compare_all_stores_job(job_id, req.payload, pincode=pin)
+    await launch_compare_all_stores_job(job_id, req.payload, pincode=pin, fresh=req.fresh)
     return CompareAllStoresResponse(
         job_id=job_id,
         pincode=pin,
@@ -917,6 +918,7 @@ async def analyze_url(
     from app.scrapers.base_scraper import detect_retailer, resolve_url_redirects
 
     check_server_fetch(url)
+    asked_by_shopper.set(True)
     t_redir0 = time.perf_counter()
     canonical_url = await resolve_url_redirects(url)
     redirect_ms = (time.perf_counter() - t_redir0) * 1000

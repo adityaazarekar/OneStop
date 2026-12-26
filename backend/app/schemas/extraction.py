@@ -691,6 +691,7 @@ class DiscoverStoresResponse(BaseModel):
 class CompareAllStoresRequest(BaseModel):
     payload: ClientPayload
     pincode: str | None = None
+    fresh: bool = False  # "Check again": ask the stores instead of repeating the saved result
     user_card_ids: list[str] = Field(default_factory=list)
 
 
