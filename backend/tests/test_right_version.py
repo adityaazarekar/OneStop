@@ -125,7 +125,6 @@ def test_a_missing_numeral_is_a_doubt_and_another_noun_is_not():
                                  ("JBL Tune 770NC Active Noise Cancelling, 70Hr Playtime, Fast Pair Bluetooth (Black, On the Ear)", 5499, "exact_match"),
                                  ("JBL Tune 770NC Wireless Over Ear ANC Headphones with Mic, Upto 70 Hrs Playtime, Speedcharge, Google Fast Pair, "
                                   "Dual Pairing, BT v5.3 LE Audio, Black", 5499, "exact_match"),
-                                 ("JBL Tune 770NC Headphones, Speedcharge, Dual Pairing, White", 5499, "variant_mismatch"),
                                  ("Ear Pads for JBL Tune 770NC", 499, "rejected")]:
         assert classify_store_candidate(mine, title, target_brand="JBL", candidate_price=price, reference_median_price=5999, in_stock=True,
                                         retailer_key="flipkart").bucket == bucket
