@@ -33,7 +33,7 @@ from price_parser import Price
 
 from app.fetch.guards import server_fetch_refusal
 from app.schemas.extraction import ClientPayload, CompetitorQuote, LiveOfferRaw
-from app.matching.model_codes import page_model
+from app.matching.model_codes import page_colour, page_model
 from app.services.product_identity import extract_model_codes
 from app.services.product_matcher import (
     brand_from_own_store,
@@ -809,6 +809,8 @@ def parse_html_to_payload(
         model_codes = sorted({*model_codes, *extract_model_codes(re.sub(r"[()/_.]", " ", stated))})
     if model_codes:
         specs["model_codes"] = model_codes
+    if colour := page_colour(html, products[0] if products else None):
+        specs["page_colour"] = colour
     # The page's own barcode; the matcher validates it before use
     barcode = next((products[0].get(k) for k in ("gtin13", "gtin", "gtin12", "gtin14", "gtin8") if products and products[0].get(k)), None)
     if barcode:

@@ -27,7 +27,7 @@ from pydantic import BaseModel, Field
 from rapidfuzz import fuzz
 
 from app.config import settings
-from app.matching.model_codes import as_written, codes_from_short_form, relation, size_first_codes, tier_text, without_apertures
+from app.matching.model_codes import as_written, codes_from_short_form, relation, same_line_and_number, size_first_codes, tier_text, without_apertures
 
 logger = logging.getLogger(__name__)
 
@@ -87,6 +87,7 @@ _INTERNAL_SPEC_KEYS = {
     "page_barcode",
     "shelf",
     "page_model",
+    "page_colour",
 }
 
 # Known major multi-category marketplaces & national chains (non-niche)
@@ -820,6 +821,19 @@ def _has_phrase(title: str, phrase: str) -> bool:
     return bool(re.search(rf"\b{re.escape(phrase)}s?\b", title or "", re.I))
 
 
+def _same_words(text: str) -> str:
+    """"Black & Brass Color" and "black and brass" say the same."""
+    return re.sub(r"\s+colou?r$", "", re.sub(r"\s*(?:&|/|\+|\band\b)\s*", " and ", " ".join((text or "").lower().split())))
+
+
+def _is_feature(phrase: str, title: str) -> bool:
+    """One item of a long comma list, not an option in brackets ("(Wired, Black)") and not a colour."""
+    from app.matching.variant_comparison import _COLOR_TOKEN_RE
+
+    plain = re.sub(r"[(\[][^)\]]*[)\]]", " ", title or "")
+    return len(plain.split(",")) >= 4 and _has_phrase(plain, phrase) and not _COLOR_TOKEN_RE.search(phrase)
+
+
 def _format_diff_badge(attr_key: str, cand_val: str) -> str:
     """Format an auto-generated human-readable variant diff badge from `(attr_key, cand_val)`."""
     v_clean = cand_val.strip()
@@ -840,7 +854,50 @@ _TIER_AFTER_NUMBER = r"(?:\.0)?\b[\s\-)]*((?:(?:pro|max|xl|plus|mini|lite|ultra|
 
 
 # "S26+" is the S26 Plus. A spaced "+" ("S26 + Charger") or one joining two values ("12GB+512GB") is not.
-_PLUS_SIGN_RE = re.compile(r"\b((?!\d+(?:gb|tb|w|mp|hz|mah)\+)[a-z]*\d{1,4}[a-z]?)\+(?![\w+])", re.I)
+_PLUS_SIGN_RE = re.compile(r"\b((?!\d+(?:gb|tb|w|mp|hz|mah)\+)[a-z]*\d{1,4}[a-z]?)\+(?![\w+])(?!\s*(?:hours?|hrs?|days?|months?|years?|mins?|minutes?|modes?|colou?rs?)\b)", re.I)
+
+
+_ROMAN = {"ii": "2", "iii": "3", "iv": "4", "v": "5", "vi": "6", "vii": "7", "viii": "8"}
+# A short number with letters in front ("G502", "R50", "A7"), not a radio, a port or a console the item works with
+_SHORT_CODE = re.compile(r"\b(?!(?:bt|usb|ip|hdr|wifi|ps)\d)[a-z]{1,3}\d{1,3}\b")
+_VERSION_WORD = (r"(?:(?:mark|mk)[\s-]?(?:i{2,3}|iv|v|\d)|i{2,3}|iv|vi{1,3}|[b-fhjkn-rt-z]|se|pro|max|xl|plus|mini|lite|ultra|neo|fe)"
+                 r"\b(?!\s*[\d/'’&])")
+_VERSION_AFTER = rf"\b((?:[\s-](?:[45]g\b|{_VERSION_WORD}))*)"
+_NUMERAL = re.compile(r"\b([a-z]{3,})[\s-]+(ii|iii|iv|v|vi|vii|viii)\b(?!\s*[\d/])")
+
+
+def other_version_of_line(target_title: str, candidate_title: str) -> str | None:
+    """"G502 X" when the shopper picked the G502, "Major V" for a Major IV. Makers reuse a short number or a name for the
+    next model and add a letter, a numeral or a word, so the shared number alone does not make two listings the same."""
+    mine, theirs = (_PLUS_SIGN_RE.sub(r"\1 plus", t or "").lower() for t in (target_title, candidate_title))
+    code = next((c for c in _SHORT_CODE.findall(mine) if re.search(rf"\b{c}\b", theirs)), None)
+    if code:
+        def versions(title: str) -> list[set[str]]:
+            runs = [re.sub(r"\b(?:mark|mk)[\s-]?|\b[45]g\b", "", r) for r in re.findall(rf"\b{code}{_VERSION_AFTER}", title)]
+            found = [{_ROMAN.get(w, w) for w in re.findall(_VERSION_WORD, r)} for r in runs]
+            lists_several = re.search(rf"\b{code}{_VERSION_AFTER}\+?\s*[,/|&]\s*(?:[a-z]+\s+)?{code}\b", title)  # "R1 SE+, R1, R1 Pro"
+            return found if lists_several else [set().union(*found)]
+
+        # "C920 HD Pro" and "C920 Pro HD" are one webcam: a word that stands elsewhere in the other title is no difference
+        stated = lambda words, title: {w for w in words if len(w) == 1 or not re.search(rf"\b{w}\b", title)}  # noqa: E731
+        if all(stated(a - b, theirs) or stated(b - a, mine) for a in versions(mine) for b in versions(theirs)):
+            return " ".join([code, *re.findall(r"[a-z0-9]+", re.search(rf"\b{code}{_VERSION_AFTER}", theirs).group(1))]).upper()
+    for word, numeral in _NUMERAL.findall(theirs):
+        if word in _NOT_A_LINE_WORD or not (at := re.search(rf"\b{word}\b(?:[\s-]+(\d|[iv]+)\b)?", mine)):
+            continue
+        ours = _ROMAN.get(at.group(1) or "", at.group(1))
+        if ours != _ROMAN[numeral] and (ours or numeral != "v"):
+            return f"{word.title()} {numeral.upper()}"
+    return None
+
+
+def numeral_left_out(target_title: str, candidate_title: str) -> str | None:
+    """"Willen II" when the other title says only "Willen": the first model, or a shop that was brief. Nobody can tell."""
+    theirs = (candidate_title or "").lower()
+    for word, numeral in _NUMERAL.findall((target_title or "").lower()):
+        if word not in _NOT_A_LINE_WORD and re.search(rf"\b{word}\b", theirs) and not re.search(rf"\b(?:{numeral}|{_ROMAN[numeral]})\b", theirs):
+            return f"{word.title()} {numeral.upper()}"
+    return None
 
 
 def sibling_model_tier(target_title: str, candidate_title: str) -> str | None:
@@ -873,7 +930,7 @@ def sibling_model_tier(target_title: str, candidate_title: str) -> str | None:
             if f"{m_t.group(1)}{m_t.group(2)}" not in ("4g", "5g") and f"{m_c.group(1)}{m_c.group(2)}" not in ("4g", "5g"):
                 c_mod = f"{m_c.group(1)}{m_c.group(2).upper()}"
                 return c_mod
-    return None
+    return other_version_of_line(target_title, candidate_title)
 
 
 def compare_product_identities(
@@ -923,7 +980,7 @@ def compare_product_identities(
 
     # Sibling models of the same line are offered as labelled variants, never as the same product
     tier = sibling_model_tier(t_title, c_title)
-    if tier and relation(_codes_anywhere(t_title), _codes_anywhere(c_title)) != "same" and not (
+    if tier and (relation(_codes_anywhere(t_title), _codes_anywhere(c_title)) != "same" or other_version_of_line(t_title, c_title)) and not (
         target.product_type.startswith("accessory_or_part:")
         or candidate.product_type.startswith("accessory_or_part:")
     ):
@@ -952,6 +1009,9 @@ def compare_product_identities(
         or _names_whole_model(target, candidate, t_title, c_title)
         or _same_object_priced_alike(target, candidate, t_title, c_title, candidate_price, reference_median_price)
         or _unnamed_object_with_same_words(candidate, t_title, c_title, candidate_price, reference_median_price)
+        # "Tune 770NC Bluetooth Headset" and "Tune 770NC Headphones": one line, one number, one price
+        or (not is_part and candidate_price and reference_median_price and 0.5 <= candidate_price / reference_median_price <= 2.0
+            and same_line_and_number(t_title, c_title))
     ):
         return StoreBucketDecision(
             accepted=False,
@@ -1006,17 +1066,20 @@ def compare_product_identities(
 
     all_keys = list(dict.fromkeys(list(t_attrs.keys()) + list(c_attrs.keys())))
     for k in all_keys:
-        if k == "model_tier" and by_code == "same":
-            continue
+        if k == "model_tier" and relation({c for c in _codes_anywhere(t_title) if len(c) > 4}, _codes_anywhere(c_title)) == "same":
+            continue  # a long number names one model; "G502" is shared by the G502 and the G502 Plus
         tv = t_attrs.get(k)
         cv = c_attrs.get(k)
         if tv is not None and cv is not None:
-            tv_norm = tv.strip().lower()
-            cv_norm = cv.strip().lower()
+            tv_norm, cv_norm = _same_words(tv), _same_words(cv)
             if tv_norm == cv_norm:
                 continue
             if tv_norm in cv_norm.split() or cv_norm in tv_norm.split():
                 continue
+            if k == "variant_option" and _has_phrase(_same_words(t_title), cv_norm):
+                continue  # "(RGB Lighting, Black)" and "RGB, ... - Black" name the same two things in another order
+            if k == "variant_option" and _has_phrase(_same_words(c_title), tv_norm) and _is_feature(cv_norm, c_title):
+                continue  # "..., Speedcharge, Dual Pairing, Black" names our option after a list of features
             # A title can hold two phrases ending in one noun ("AI Phone, ..., Mobile Phone"); one that also
             # carries the other page's phrase agrees with it
             if k not in _NAMED_ATTRS and (_has_phrase(c_title, f"{tv_norm} {k}") or _has_phrase(t_title, f"{cv_norm} {k}")):
@@ -1041,6 +1104,10 @@ def compare_product_identities(
             variant_diff_badges=diff_badges,
             match_score=round(max(50.0, rf_score - 20.0), 1),
         )
+
+    if lacking := numeral_left_out(t_title, c_title):
+        return StoreBucketDecision(accepted=True, bucket="unverified", match_score=round(max(50.0, rf_score - 20.0), 1),
+                                   variant_diff_badges=[*diff_badges, f"Model name not confirmed ({lacking})"])
 
     # The other way round: your page names no model at all, so this one cannot be confirmed as it.
     c_named = _codes_anywhere(c_title)

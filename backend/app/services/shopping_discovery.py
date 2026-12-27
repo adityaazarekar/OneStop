@@ -63,6 +63,7 @@ from app.services.product_identity import (
     extract_model_codes,
     induce_product_identity_sync,
     model_codes_match,
+    other_version_of_line,
     sibling_model_tier,
 )
 from app.services.product_matcher import (
@@ -532,6 +533,8 @@ def title_conflicts(payload: ClientPayload, url: str, title: str) -> bool:
         return False
     if _generations(title) and _generations(title) != _generations(payload.title):
         return True
+    if other_version_of_line(payload.title, title):
+        return True
     target_codes = extract_model_codes(payload.title)
     if target_codes and model_codes_match(target_codes, _codes_in(urlparse(url).path, title)):
         return False
@@ -718,7 +721,7 @@ async def _fill_missing_specs(payload: ClientPayload, redis_client) -> None:
     page, _ = await _extract_store_page(payload.url, allow_tier2=False, redis_client=redis_client)
     if page is None:
         return
-    page_specs = {**extract_variant_specs_from_title(page.title), **(page.variant_specs or {})}
+    page_specs = {"color": page.variant_specs.get("page_colour"), **extract_variant_specs_from_title(page.title), **(page.variant_specs or {})}
     ours = {**extract_variant_specs_from_title(payload.title), **payload.variant_specs}
     if any(ours.get(k) and page_specs.get(k) and str(ours[k]).lower() != str(page_specs[k]).lower() for k in SPEC_KEYS):
         return  # the server was shown another version of the page
@@ -765,7 +768,7 @@ async def discover_stores(
 
     # Pincode is in the key: store-search prices depend on where the order is delivered
     key_src = "|".join((query.lower(), payload.retailer, payload.title.lower(), payload.pincode or ""))
-    cache_key = f"discover:v46:{hashlib.sha256(key_src.encode()).hexdigest()}"
+    cache_key = f"discover:v47:{hashlib.sha256(key_src.encode()).hexdigest()}"
     r = redis_client or await _get_redis()
     want_fresh.set(fresh)
     if r is not None and not fresh:
@@ -917,6 +920,11 @@ async def discover_stores(
             sold_lists[extracted.url.split("?")[0]] = (extracted.title, named_lists(sold))
         if extracted is not None and line_of_maker(extracted.title, clean_brand, combined):
             extracted = extracted.model_copy(update={"title": f"{clean_brand} {extracted.title}"[:300], "brand": clean_brand})
+
+        # A title without a colour is no doubt when the page itself states one
+        if extracted is not None and choice is None and (seen := extracted.variant_specs.get("page_colour")) and (
+                _extract_marketing_colour(payload.title, payload.variant_specs) and not _extract_marketing_colour(extracted.title, extracted.variant_specs)):
+            extracted = extracted.model_copy(update={"variant_specs": {**extracted.variant_specs, "color": seen}})
 
         if extracted is not None and str(extracted.variant_specs.get("volume") or "").endswith("g") and (
                 extracted.variant_specs.get("ram_gb") or extracted.variant_specs.get("storage_gb")):
@@ -1235,6 +1243,8 @@ async def discover_stores(
             theirs = extract_model_codes(title) or codes_from_short_form(
                 target_codes, title, extract_variant_specs_from_title(title).get("screen_size_inches"))
             by_code = relation(target_codes, theirs)
+            if by_code == "same" and other_version_of_line(payload.title, title):
+                by_code = "different"
             if "_verdict" not in h and not by_code and not _has_brand(h, clean_brand) and not line_of_maker(h.get("title") or "", clean_brand, combined):
                 h["_verdict"] = ""
             elif by_code and "_verdict" not in h and not (h.get("_payload") and not _plausible(h["_payload"].listed_price, payload.listed_price)):
@@ -1423,6 +1433,7 @@ async def discover_stores(
         """Merchants whose Google Shopping title is this product, by the same rules and the same judge as pages."""
         first: dict[str, dict[str, Any]] = {}
         unsure = []
+        leads = [x for x in leads if not other_version_of_line(payload.title, x["title"])]  # it may look the same in a photo
         for lead in leads:
             hit = {"title": lead["title"], "url": ""}
             by_code = relation(target_codes, _codes_in(lead["title"]))
@@ -1471,6 +1482,9 @@ async def discover_stores(
             if gate.bucket in ("rejected", "variant_mismatch") and not (lead.get("seen") and gate.bucket != "rejected"):
                 continue
             badges = [b for b in gate.badges if not b.startswith("The store does not say")]  # used goods were left out above
+            # Google turned another currency into rupees: "₹11,086.84" at Play-Asia, with no word on delivery to India
+            if lead["price"] % 1 and not lead["delivery"] and lead["merchant"] not in STORE_LABELS.values():
+                badges.insert(0, "May ship from abroad")
             quote = payload_to_competitor_quote(
                 found_p, match_score=decision.match_score, extraction_tier="google_shopping", source="serper", store_bucket="unverified",
                 variant_diff_badges=badges, price_unconfirmed=True)
@@ -1561,9 +1575,12 @@ async def discover_stores(
                 _arrive(arrived.get_nowait())
             await _announce()
         # Everything is in: let the model sort the rest, then open one page per store
-        _, merchants, _ = await asyncio.gather(_judge(), _same_product_leads(leads), _look_at_pages())
-        _start(combined)
-        await _announce()
+        async def _judge_and_open() -> None:
+            await _judge()
+            _start(combined)  # comparing Google's photos takes a while: the pages need not wait for it
+            await _announce()
+
+        _, merchants, _ = await asyncio.gather(_judge_and_open(), _same_product_leads(leads), _look_at_pages())
         await _show_leads(merchants, last=False)
     except BaseException:
         for t in filter(None, (*searches, *tasks, ready_task, card_task, own_page_task)):

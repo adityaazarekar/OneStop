@@ -280,8 +280,8 @@ export default function ProductDecisionPage({ params }: PageProps) {
           image_url: q.image_url || null,
           photo_match: (q.match_reasons || []).includes("photo_match"),
         };
-        // One row per store: a better page of the same store replaces the first one found
-        setLiveStores((prev) => [...prev.filter((s) => s.url !== row.url && s.retailer !== row.retailer), row]);
+        // One row per store: a better page of the same store replaces the first one found. Several shops can share one Google panel.
+        setLiveStores((prev) => [...prev.filter((s) => (s.url !== row.url || onGoogle(row.url)) && s.retailer !== row.retailer), row]);
       });
 
       on("quick_commerce_quote", (d) => {
@@ -293,9 +293,13 @@ export default function ProductDecisionPage({ params }: PageProps) {
       });
 
       on("complete", () => finish("done"));
+      on("expired", () => finish("error"));
 
+      // The browser reconnects by itself and the server repeats what was missed, so one dropped connection loses nothing
+      let drops = 0;
+      es.onopen = () => { drops = 0; };
       es.onerror = () => {
-        if (runId === runRef.current) finish("error");
+        if (runId === runRef.current && (es.readyState === EventSource.CLOSED || ++drops > 5)) finish("error");
       };
     } catch {
       if (runId === runRef.current) finish("error");
@@ -354,7 +358,9 @@ export default function ProductDecisionPage({ params }: PageProps) {
           // Only the page the user opened is this product for certain
           store_bucket: idx === 0 && ((l.match_confidence ?? 0) >= 1 || l.retailer === product.variant_specs?.page_title_store) ? "exact_match" : "unverified",
         }));
-    const live = liveStores.map((q) => ({ ...q, store_name: (!onGoogle(q.url) && storeProgress.find((p) => !p.quick && p.domain.includes(".") && q.url.includes(p.domain))?.label) || q.store_name }));
+    const named = liveStores.map((q) => ({ ...q, store_name: (!onGoogle(q.url) && storeProgress.find((p) => !p.quick && p.domain.includes(".") && q.url.includes(p.domain))?.label) || q.store_name }));
+    // Google's line about a shop says nothing new once the shop's own page confirmed the product
+    const live = named.filter((q) => q.price_source !== "google" || !named.some((x) => x !== q && isExact(x) && storeName(x).toLowerCase() === storeName(q).toLowerCase()));
     // A price far below what several shops ask for the same item was misread (a phone at ₹249): never call it the best
     const asked = live.filter((q) => isExact(q) && q.listed_price > 0).map((q) => q.listed_price).sort((a, b) => a - b);
     const usual = asked.length >= 2 ? asked[Math.floor(asked.length / 2)] : 0;
@@ -715,7 +721,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
             <h2 className="text-[22px] font-semibold tracking-[-0.02em]">Also sold here</h2>
             <p className="text-[14px] text-muted">Every other shop we found for it. Prices marked ~ are from Google.</p>
           </div>
-          <Card className="overflow-hidden">{listed.filter((s) => s.listed_price > 0).map((s) => <OtherRow key={s.url || s.retailer} store={s} vendors={vendors} offers={offersOf(s)} />)}</Card>
+          <Card className="overflow-hidden">{listed.filter((s) => s.listed_price > 0).map((s) => <OtherRow key={`${s.retailer}-${s.url}`} store={s} vendors={vendors} offers={offersOf(s)} />)}</Card>
           {listed.some((s) => !s.listed_price) && (
             <p className="px-1 text-[13px] text-muted">
               Price shown only in the shop:{" "}
@@ -761,14 +767,14 @@ export default function ProductDecisionPage({ params }: PageProps) {
             <h2 className="text-[22px] font-semibold tracking-[-0.02em]">Closest model</h2>
             <p className="text-[14px] text-muted">Only the end of the model number differs. Compare the specifications first.</p>
           </div>
-          <Card className="overflow-hidden">{twins.map((s) => <OtherRow key={s.url || s.retailer} store={s} vendors={vendors} offers={offersOf(s)} />)}</Card>
+          <Card className="overflow-hidden">{twins.map((s) => <OtherRow key={`${s.retailer}-${s.url}`} store={s} vendors={vendors} offers={offersOf(s)} />)}</Card>
         </section>
       )}
 
       {near.length > 0 && (
         <section className="space-y-3">
           <h2 className="text-[22px] font-semibold tracking-[-0.02em]">Check before you buy</h2>
-          <Card className="overflow-hidden">{near.map((s) => <OtherRow key={s.url || s.retailer} store={s} vendors={vendors} offers={offersOf(s)} />)}</Card>
+          <Card className="overflow-hidden">{near.map((s) => <OtherRow key={`${s.retailer}-${s.url}`} store={s} vendors={vendors} offers={offersOf(s)} />)}</Card>
         </section>
       )}
       {unverified.length > 0 && (
@@ -776,7 +782,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
           <summary className="inline-flex min-h-[36px] cursor-pointer items-center text-[14px] font-semibold text-muted hover:text-text">
             {unverified.length} smaller {unverified.length === 1 ? "shop" : "shops"}, not verified
           </summary>
-          <Card className="mt-2 overflow-hidden">{unverified.map((s) => <OtherRow key={s.url || s.retailer} store={s} offers={offersOf(s)} />)}</Card>
+          <Card className="mt-2 overflow-hidden">{unverified.map((s) => <OtherRow key={`${s.retailer}-${s.url}`} store={s} offers={offersOf(s)} />)}</Card>
         </details>
       )}
 

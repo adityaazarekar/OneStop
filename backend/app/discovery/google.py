@@ -70,7 +70,7 @@ async def ask_google(kind: str, query: str, *, ttl: timedelta = timedelta(hours=
             resp = await client.post(f"https://google.serper.dev/{kind}", json={"q": query, "gl": "in", "hl": "en", "num": num},
                                      headers={"X-API-KEY": settings.serper_api_key, "Content-Type": "application/json"})
         if resp.status_code != 200:
-            logger.warning("Serper %s returned %s", kind, resp.status_code)
+            logger.warning("Serper %s returned %s: %s", kind, resp.status_code, resp.text[:200])
             return {}
         answer = resp.json()
     except Exception as exc:

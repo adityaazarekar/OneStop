@@ -86,7 +86,7 @@ def as_written(code: str, text: str) -> str:
 
 _LABEL = r"(?:item\s+)?model\s*(?:number|name|no\.?|id|code)|manufacturer\s+part\s+number"
 _PAGE_MODEL_RES = (
-    re.compile(rf">\s*(?:{_LABEL})\s*:?\s*(?:<[^>]*>\s*:?\s*)+([a-z0-9][a-z0-9 ()./_+-]{{2,48}}?)\s*<", re.I),
+    re.compile(rf">\s*(?:{_LABEL})[\s:]*(?:<[^>]*>[\s:]*){{1,12}}([a-z0-9][a-z0-9 ()./_+-]{{2,48}})\s*<", re.I),
     # Flipkart and Croma keep the specification table as JSON
     re.compile(r'"value":\{"text":"model (?:name|number)"', re.I),
     re.compile(r'"value":"([^"]{3,48})"\}\],"name":"model (?:name|number)"', re.I),
@@ -106,6 +106,25 @@ def page_model(html: str) -> str | None:
             if re.search(r"\d", value) and re.search(r"[a-z]", value, re.I):
                 return value
     return None
+
+
+_PAGE_COLOUR_RES = (
+    re.compile(r">\s*(?:brand\s+)?colou?r(?:\s+name)?[\s:]*(?:<[^>]*>[\s:]*){1,12}([a-z][a-z ()/-]{2,30})\s*<", re.I),
+    re.compile(r'"value":"([a-z][a-z ()/-]{2,30})"\}\],"name":"(?:brand )?colou?r(?: name)?"', re.I),
+)
+
+
+def page_colour(html: str, product: dict | None = None) -> str | None:
+    """The colour a page states for its product: in its structured data, else in its specification table.
+    A page that states several (a comparison table, a list of choices) settles nothing."""
+    from app.matching.normalize import normalize_color
+
+    stated = (product or {}).get("color")
+    if isinstance(stated, str) and stated.strip() and not re.search(r"[,|;]", stated):
+        return " ".join(stated.split())
+    found = {canon: " ".join(raw.split()) for pattern in _PAGE_COLOUR_RES for raw in pattern.findall(html or "")
+             if (canon := normalize_color(raw)[0])}
+    return next(iter(found.values())) if len(found) == 1 else None
 
 
 # "Ultra HD", "Ultra Slim" and "Triluminos Pro" describe a feature, not the model's tier

@@ -97,12 +97,12 @@ async def publish_sse_event(
 async def stream_job_events(
     job_id: str,
     *,
-    timeout_seconds: float = 60.0,
+    timeout_seconds: float = 180.0,
 ) -> AsyncIterator[str]:
     """
     Yield Server-Sent Events (`event: <type>\\ndata: <json>\\n\\n`) for `job_id`.
     Replays any events already emitted before the client connected, then streams live events
-    until `complete` or `timeout_seconds`.
+    until `complete`, or `expired` after `timeout_seconds` (far longer than a comparison takes, about 60 s at worst).
     """
     q: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
     _JOB_SUBSCRIBERS.setdefault(job_id, []).append(q)
@@ -147,6 +147,7 @@ async def stream_job_events(
                     return
                 # Send SSE keep-alive heartbeat
                 yield ": heartbeat\n\n"
+        yield "event: expired\ndata: {}\n\n"  # the job died: the page must not reconnect for ever
     finally:
         subs = _JOB_SUBSCRIBERS.get(job_id, [])
         if q in subs:

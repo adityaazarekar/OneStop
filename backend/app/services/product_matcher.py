@@ -164,7 +164,7 @@ def extract_clean_brand(
     Resolve the real product brand without ever returning 'Generic' when a genuine
     brand exists in raw_brand, jsonld_brand, or title.
     """
-    invalid = {"", "generic", "unknown", "none", "null", "n/a", "unbranded", "other", "brand"}
+    invalid = {"", "generic", "unknown", "none", "null", "n/a", "unbranded", "other", "brand", "my"}  # "My Store": Shopify's own placeholder
 
     # 1. Explicit JSON-LD or payload brand (cleaned)
     for candidate in (jsonld_brand, raw_brand):
@@ -248,7 +248,7 @@ def sanitize_seller_name(raw_seller: str | None, url: str | None = None, retaile
             or len(cleaned) < 2
             or len(cleaned) > 80
             or any(bad in low for bad in BAD_SELLER_STRINGS)
-            or low in {"seller", "store", "home", "menu", "search", "account", "offers"}
+            or low in {"seller", "store", "my store", "home", "menu", "search", "account", "offers"}
         )
         if not is_junk:
             return cleaned
@@ -814,26 +814,31 @@ async def _upsert_listing(
 _CLOTHES = re.compile(r"\b(?:tees?|(?:tank|crop) top|polo|shorts|kurti|leggings?|skirt|sweater|cardigan|blazer|heels|boots|slippers?|flip[\s-]?flops|clogs|socks|lehenga|blouse|pyjamas?)\b")
 
 
+def _names_any(text: str, words: tuple[str, ...]) -> bool:
+    """At the start of a word: "Adjustable" is no table and a headphone no phone."""
+    return any(re.search(rf"(?<![a-z]){re.escape(w.strip())}", text) for w in words)
+
+
 def _guess_category(title: str) -> str:
     t = (title or "").lower()
-    if any(w in t for w in ("phone", "iphone", "galaxy s", "galaxy a", "galaxy m", "redmi", "oneplus", "pixel", "smartphone")):
+    if _names_any(t, ("phone", "iphone", "galaxy s", "galaxy a", "galaxy m", "redmi", "oneplus", "pixel", "smartphone")):
         return "smartphone"
-    if any(w in t for w in ("laptop", "macbook", "thinkpad", "ideapad", "vivobook", "zenbook", "inspiron", "pavilion", "victus")):
+    if _names_any(t, ("laptop", "macbook", "thinkpad", "ideapad", "vivobook", "zenbook", "inspiron", "pavilion", "victus")):
         return "laptop"
-    if any(w in t for w in ("headphone", "earbuds", "earphone", "airpods", "wh-1000", "buds", "speaker", "soundbar")):
+    if _names_any(t, ("headphone", "earbuds", "earphone", "airpods", "wh-1000", "buds", "speaker", "soundbar")):
         return "audio"
-    if any(w in t for w in (" tv", "oled", "qled", "bravia", "smart tv", "uhd tv", "led tv", "monitor")):
+    if _names_any(t, (" tv", "oled", "qled", "bravia", "smart tv", "uhd tv", "led tv", "monitor")):
         return "tv"
-    if any(w in t for w in ("tablet", "ipad", "tab s")):
+    if _names_any(t, ("tablet", "ipad", "tab s")):
         return "tablet"
-    if any(w in t for w in ("watch", "band", "smartwatch")):
+    if _names_any(t, ("watch", "band", "smartwatch")):
         return "wearable"
-    if any(w in t for w in ("refrigerator", "fridge", "washing machine", "air conditioner", "split ac", "window ac", "microwave", "dishwasher", "geyser", "purifier", "vacuum")):
+    if _names_any(t, ("refrigerator", "fridge", "washing machine", "air conditioner", "split ac", "window ac", "microwave", "dishwasher", "geyser", "purifier", "vacuum")):
         return "appliances"
-    if any(w in t for w in ("shirt", "t-shirt", "tshirt", "jeans", "trouser", "kurta", "saree", "dress", "jacket", "hoodie", "sneaker", "shoe", "sandal", "loafer", "denim", "jogger")) or _CLOTHES.search(t):
+    if _names_any(t, ("shirt", "t-shirt", "sweatshirt", "tshirt", "jeans", "trouser", "kurta", "saree", "dress", "jacket", "hoodie", "sneaker", "shoe", "sandal", "loafer", "denim", "jogger")) or _CLOTHES.search(t):
         return "fashion"
-    if any(w in t for w in ("serum", "sunscreen", "moisturizer", "cleanser", "face wash", "shampoo", "conditioner", "lipstick", "foundation", "perfume", "eau de parfum", "lotion", "cream", "toner")):
+    if _names_any(t, ("serum", "sunscreen", "moisturizer", "cleanser", "face wash", "shampoo", "conditioner", "lipstick", "foundation", "perfume", "eau de parfum", "lotion", "cream", "toner")):
         return "beauty"
-    if any(w in t for w in ("mattress", "sofa", "chair", "table", "bedsheet", "pillow", "curtain", "cookware", "mixer", "grinder")):
+    if _names_any(t, ("mattress", "sofa", "chair", "table", "bedsheet", "pillow", "curtain", "cookware", "mixer", "grinder")):
         return "home"
     return "electronics"
