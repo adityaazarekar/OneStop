@@ -646,7 +646,7 @@ class LLMParser:
         )
         try:
             found = await self._call([{"type": "text", "text": ask}, *({"type": "image_url", "image_url": {"url": data_url(p)}} for p in photos)],
-                                     PhotoVerdicts, timeout=15.0)
+                                     PhotoVerdicts, timeout=8.0)
         except Exception as exc:
             logger.warning("compare_photos failed: %s", exc)
             return None

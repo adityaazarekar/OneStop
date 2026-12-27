@@ -27,7 +27,7 @@ from pydantic import BaseModel, Field
 from rapidfuzz import fuzz
 
 from app.config import settings
-from app.matching.model_codes import as_written, codes_from_short_form, relation, size_first_codes, tier_text, without_apertures
+from app.matching.model_codes import as_written, codes_from_short_form, relation, same_line_and_number, size_first_codes, tier_text, without_apertures
 
 logger = logging.getLogger(__name__)
 
@@ -945,9 +945,15 @@ def compare_product_identities(
         return StoreBucketDecision(accepted=True, bucket="variant_mismatch", match_score=85.0,
                                    variant_diff_badges=[f"Model: {theirs} (you picked {mine})"])
 
+    # "Tune 770NC Headphone" and "Tune 770NC Headset": one maker, line and number at about one price is one object, whatever
+    # word each store calls it by. The other version checks below still apply.
+    same_name = not is_part and same_line_and_number(t_title, c_title) and bool(
+        candidate_price and reference_median_price and 0.5 <= candidate_price / reference_median_price <= 2.0)
+
     # 2. Product Type / Object Class check (universally rejects accessories/parts/unrelated items)
     if not (
         by_code == "same"
+        or same_name
         or _product_types_compatible(target.product_type, candidate.product_type, t_title, c_title)
         or _names_whole_model(target, candidate, t_title, c_title)
         or _same_object_priced_alike(target, candidate, t_title, c_title, candidate_price, reference_median_price)
@@ -989,7 +995,7 @@ def compare_product_identities(
 
     # Lexical core similarity floor
     rf_score = float(fuzz.token_set_ratio(target.core_model_query.lower(), c_title.lower()))
-    if by_code == "same":
+    if by_code == "same" or same_name:
         rf_score = max(rf_score, 90.0)
     if rf_score < 48.0:
         return StoreBucketDecision(
@@ -1008,6 +1014,8 @@ def compare_product_identities(
     for k in all_keys:
         if k == "model_tier" and by_code == "same":
             continue
+        if same_name and (k == "variant_option" or k not in _NAMED_ATTRS):
+            continue  # a guess from the words around the name ("On the Ear", "Speedcharge"); colour, size and memory are compared below
         tv = t_attrs.get(k)
         cv = c_attrs.get(k)
         if tv is not None and cv is not None:

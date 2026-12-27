@@ -116,6 +116,11 @@ def _identical(a: bytes, b: bytes) -> bool:
     return distance(a, b) <= SAME_PHOTO and tint(a, b) <= SAME_TINT
 
 
+async def is_same_photo(ours: str, theirs: str) -> bool:
+    a, b = await asyncio.gather(load(ours), load(theirs))
+    return ours == theirs or bool(a and b) and await asyncio.to_thread(_identical, a, b)
+
+
 async def compare(ours: str, theirs: list[str], title: str, picked: str = "") -> dict[str, PhotoMatch]:
     """Address of each photo -> what it shows. Photos that cannot be loaded are left out. When our own photo is not in the
     colour the shopper `picked`, the page showed another version and its photo proves nothing."""
@@ -161,6 +166,10 @@ _COLOUR_DOUBT = re.compile(r"^(?:colou?r\b.*|[A-Za-z][A-Za-z /-]* instead of [A-
 _TWO_COLOURS = re.compile(r"(?:^|: )(.+?) (?:instead of|vs) (.+)$", re.I)
 _NAME_DOUBT = re.compile(r"^(?:Name differs|Name adds|Likely the same|Matched by model name)", re.I)
 _NOT_COLOUR = re.compile(r"instead of (?:new|used|refurbished|open box)$", re.I)
+
+
+def only_name_doubted(quote: CompetitorQuote) -> bool:
+    return bool(quote.variant_diff_badges) and all(_NAME_DOUBT.match(b) for b in quote.variant_diff_badges)
 
 
 def _plainly_differ(badge: str) -> bool:

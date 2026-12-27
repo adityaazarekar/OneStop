@@ -87,6 +87,9 @@ logger = logging.getLogger(__name__)
 
 DISCOVERY_CACHE_TTL_SECONDS = 6 * 60 * 60  # 6 hours
 JUDGE_HEAD_START_SECONDS = 3.0
+LIVE_CHECK_SECONDS = 6.0
+LATE_CHECK_SECONDS = 5.0  # for what only refines results that are already on the page
+SMALL_SHOP_GRACE_SECONDS = 3.0  # once the known stores have answered; the maker's own store gets twice this
 INCOMPLETE_CACHE_TTL_SECONDS = 5 * 60  # a store could not be reached: it may answer soon
 DISCOVERY_BUDGET_SECONDS = 40.0
 # One slow store must not hold its progress chip until the whole budget runs out
@@ -674,6 +677,13 @@ async def _nothing() -> tuple[None, str]:
     return None, ""
 
 
+async def _within(seconds: float, work, otherwise):
+    try:
+        return await asyncio.wait_for(work, seconds)
+    except asyncio.TimeoutError:
+        return otherwise
+
+
 def _plausible(price: float | None, source: float | None, slack: float = 1.0) -> bool:
     """False when a price is far from the shopper's own: another currency, a monthly instalment or an accessory."""
     return not price or not source or 0.45 / slack <= price / source <= 2.25 * slack
@@ -765,7 +775,7 @@ async def discover_stores(
 
     # Pincode is in the key: store-search prices depend on where the order is delivered
     key_src = "|".join((query.lower(), payload.retailer, payload.title.lower(), payload.pincode or ""))
-    cache_key = f"discover:v46:{hashlib.sha256(key_src.encode()).hexdigest()}"
+    cache_key = f"discover:v47:{hashlib.sha256(key_src.encode()).hexdigest()}"
     r = redis_client or await _get_redis()
     want_fresh.set(fresh)
     if r is not None and not fresh:
@@ -1094,7 +1104,8 @@ async def discover_stores(
             listed, live = cand.get("_payload"), None
             if listed is not None and listed.variant_specs.get("read_from_page"):
                 listed = None  # already the store's own page, opened for this pincode
-            page_check = _extract_store_page(url, allow_tier2=False, redis_client=r) if listed is not None else _nothing()
+            # A store whose own search gave us the price is not lost because its page is slow just now
+            page_check = _within(LIVE_CHECK_SECONDS, _extract_store_page(url, allow_tier2=False, redis_client=r), (None, "")) if listed is not None else _nothing()
             (live, _), avail = await asyncio.gather(
                 page_check, check_availability(extracted.url, extracted.sku, payload.pincode))
             extracted, stock_confirmed, stock_note = _with_live_stock(extracted, live, avail, from_search=listed is not None)
@@ -1171,6 +1182,10 @@ async def discover_stores(
             other_models.append((quote, store))
             await _done("not_same_model", "NOT_LISTED", "Sells another model, not yours")
             return
+        # Only the name is in doubt and the shop uses the very same photo: settled here, without asking the model
+        if payload.image_url and quote.image_url and quote.store_bucket == "unverified" and photos.only_name_doubted(quote) and (
+                await photos.is_same_photo(payload.image_url, quote.image_url)):
+            quote = photos.with_photo(quote, photos.PhotoMatch(same_photo=True), qb.category)
         # Appended here (not after gather) so a slow store cannot discard the finished ones
         if earlier is not None:
             if _quote_rank(quote) <= _quote_rank(earlier):
@@ -1312,6 +1327,14 @@ async def discover_stores(
             return False
         return gate_live_candidate(payload, found, legacy_bucket=decision.bucket).bucket in ("exact_match", "lesser_known_store")
 
+    def _plainly_ours(hit: dict[str, Any]) -> bool:
+        """Maker, line, model number and every version detail the shopper picked are in the title, at a likely price."""
+        details = [name for name in build_variant_spec(payload).attrs if name != "condition"]  # new goods seldom say so
+        price = hit["_payload"].listed_price if hit.get("_payload") else hit.get("price_hint")
+        return (bool(details) and _names_model(hit, qb, payload) and _plausible(float(price) if price else None, payload.listed_price)
+                and title_variant_alignment(payload, hit.get("url", ""), hit.get("title") or "") >= len(details)
+                and _is_candidate_shopping_url(hit.get("url", ""), current_domain) and not other_pack(hit.get("title") or "", payload.title))
+
     def _start(hits: list[dict[str, Any]]) -> None:
         if _card_title():
             for h in hits:
@@ -1329,7 +1352,10 @@ async def discover_stores(
 
     def _arrive(hits: list[dict[str, Any]]) -> None:
         _collect(hits)
-        _start([h for h in hits if _certain(h)])  # the others wait until the model has sorted them
+        for h in hits:
+            if "_verdict" not in h and _plainly_ours(h):
+                h["_verdict"] = h["_by_name"] = "same"
+        _start([h for h in hits if h.get("_by_name") or _certain(h)])  # the others wait until the model has sorted them
 
     async def _announce() -> None:
         if announced:
@@ -1535,6 +1561,20 @@ async def discover_stores(
             await _evaluate_candidate(MAX_BROWSER_STORES, {**hit, "title": title, "_payload": page.model_copy(update={"title": title})},
                                       {"domain": shop, "label": store_label(hit["url"])})
 
+    async def _wait_for_stores() -> tuple[set[asyncio.Task], set[asyncio.Task]]:
+        """Every known store gets the whole budget. When two of them have answered with a price, a small shop with a slow
+        page must not keep the shopper waiting."""
+        known = {t for t, (_, s) in tasks.items() if s["domain"] in STORE_LABELS}
+        if known:
+            await asyncio.wait(known, timeout=DISCOVERY_BUDGET_SECONDS)
+        if sum(bool(q.listed_price) and dom in STORE_LABELS for dom, q in quote_by_domain.items()) < 2:
+            return await asyncio.wait(tasks, timeout=DISCOVERY_BUDGET_SECONDS)
+        makers_own = {t for t, (_, s) in tasks.items() if clean_brand and compact(clean_brand) in compact(s["domain"])}
+        await asyncio.wait(tasks, timeout=SMALL_SHOP_GRACE_SECONDS)
+        if any(not t.done() for t in makers_own):
+            await asyncio.wait(makers_own, timeout=SMALL_SHOP_GRACE_SECONDS)
+        return {t for t in tasks if t.done()}, {t for t in tasks if not t.done()}
+
     searches = {
         asyncio.create_task(_source(c))
         for c in (
@@ -1544,6 +1584,7 @@ async def discover_stores(
             _search_by_name(),
         )
     }
+    side_work: asyncio.Future | None = None
     try:
         while searches or not arrived.empty():
             if arrived.empty():
@@ -1561,12 +1602,15 @@ async def discover_stores(
                 _arrive(arrived.get_nowait())
             await _announce()
         # Everything is in: let the model sort the rest, then open one page per store
-        _, merchants, _ = await asyncio.gather(_judge(), _same_product_leads(leads), _look_at_pages())
+        # (the photos of Google's listings are judged meanwhile: pages do not wait for them)
+        side_work = asyncio.gather(_same_product_leads(leads), _look_at_pages())
+        await _judge()
         _start(combined)
         await _announce()
+        merchants, _ = await side_work
         await _show_leads(merchants, last=False)
     except BaseException:
-        for t in filter(None, (*searches, *tasks, ready_task, card_task, own_page_task)):
+        for t in filter(None, (*searches, *tasks, ready_task, card_task, own_page_task, side_work)):
             t.cancel()
         raise
 
@@ -1605,16 +1649,16 @@ async def discover_stores(
         await _emit("stores_found", {"stores": []})
 
     if tasks:
-        done, pending = await asyncio.wait(tasks, timeout=DISCOVERY_BUDGET_SECONDS)
+        done, pending = await _wait_for_stores()
         for task in pending:
             task.cancel()
             cand_p, st_p = tasks[task]
             if st_p["domain"] in quote_by_domain:
                 continue
-            _record_domain_status(st_p["domain"], st_p["label"], "TIMEOUT", f"Timed out within {DISCOVERY_BUDGET_SECONDS:.0f}s budget", url=cand_p.get("url"), retryable=True)
+            _record_domain_status(st_p["domain"], st_p["label"], "TIMEOUT", "Took too long to answer", url=cand_p.get("url"), retryable=st_p["domain"] in STORE_LABELS)
             await _emit("store_done", {**st_p, "status": "timeout", "terminal_status": "TIMEOUT", "reason": "Timed out", "retryable": True, "price": None})
         if pending:
-            errors.append(f"Some store lookups timed out within {DISCOVERY_BUDGET_SECONDS:.0f}s budget")
+            errors.append("Some stores took too long to answer")
         for task in done:
             if task.exception() is not None:
                 cand_d, st_d = tasks[task]
@@ -1629,7 +1673,7 @@ async def discover_stores(
     if silent:
         again = [x for x in await _merchants_on_google(payload, qb, " ".join(silent)) if _plausible(x["price"], payload.listed_price)
                  and any(same_shop(x["merchant"], s) for s in silent)]
-        merchants += await _same_product_leads(again)
+        merchants += await _within(LATE_CHECK_SECONDS, _same_product_leads(again), [])
     by_shop = {extract_root_domain(h["url"]): (h, lead["title"]) for lead, _ in merchants if lead.get("photo") and (h := _page_of(lead))}
     for k, m in looks.items():
         if m.same_photo or m.verdict == "same" and _names_product(look_titles[k], qb):
@@ -1641,7 +1685,7 @@ async def discover_stores(
     # The photo on each opened page settles colour and design where the words did not
     open_photos = [q.image_url for q in quotes if q.image_url and q.merchant is None and "photo_match" not in q.match_reasons]
     if payload.image_url and open_photos:
-        shown = await photos.compare(payload.image_url, open_photos, payload.title, my_colour)
+        shown = await _within(LATE_CHECK_SECONDS, photos.compare(payload.image_url, open_photos, payload.title, my_colour), {})
     else:
         shown = {}
     if payload.image_url:
