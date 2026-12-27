@@ -438,26 +438,31 @@ class BaseScraper(ABC):
             return resp.text
 
     async def _fetch_playwright(self, url: str) -> str:
-        from playwright.async_api import async_playwright
+        from playwright.async_api import TimeoutError as PlaywrightTimeout
+
+        try:
+            return await self._render_page(url, blood=False)
+        except PlaywrightTimeout:
+            await ensure_allowed(url)
+            return await self._render_page(url, blood=True)
+
+    async def _render_page(self, url: str, *, blood: bool) -> str:
+        from app.fetch.blood import blood_context
 
         proxy_url = (getattr(settings, "scraper_proxy_url", "") or "").strip()
-        launch_kwargs: dict = {"headless": True}
-        if proxy_url:
-            launch_kwargs["proxy"] = {"server": proxy_url}
-
-        async with async_playwright() as pw:
-            browser = await pw.chromium.launch(**launch_kwargs)
+        async with blood_context(
+            blood=blood,
+            proxy={"server": proxy_url} if proxy_url else None,
+            locale="en-IN",
+            user_agent=(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/131.0.0.0 Safari/537.36"
+            ),
+        ) as ctx:
+            await ctx.route("**/*", guard_browser_route)
+            page = await ctx.new_page()
             try:
-                ctx = await browser.new_context(
-                    locale="en-IN",
-                    user_agent=(
-                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                        "AppleWebKit/537.36 (KHTML, like Gecko) "
-                        "Chrome/131.0.0.0 Safari/537.36"
-                    ),
-                )
-                await ctx.route("**/*", guard_browser_route)
-                page = await ctx.new_page()
                 resp = await page.goto(url, wait_until="domcontentloaded", timeout=25000)
                 if resp and resp.status in (403, 429, 503):
                     raise ScraperBlockedError(url, resp.status)
@@ -466,7 +471,7 @@ class BaseScraper(ABC):
                 html = await page.content()
                 return html
             finally:
-                await browser.close()
+                await page.close()
 
     def _soup(self, html: str) -> BeautifulSoup:
         return BeautifulSoup(html, "lxml")

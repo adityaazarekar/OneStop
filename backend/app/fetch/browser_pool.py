@@ -1,4 +1,4 @@
-"""One long-lived stealth Chromium (patchright) with reusable contexts, instead of a cold browser per page.
+"""One long-lived Blood Browser CDP connection with reusable contexts.
 
 Runs on its own thread and event loop, so it works whatever loop the web server uses on Windows.
 Images, fonts, media and trackers are never downloaded. No captcha solving."""
@@ -13,6 +13,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from app.fetch.guards import check_server_fetch, guard_browser_route
+from app.fetch.blood import BloodBrowserError, connect_blood
 
 logger = logging.getLogger(__name__)
 
@@ -47,7 +48,8 @@ def _proxy_option(proxy: str | None) -> dict[str, str] | None:
 
 
 class BrowserPool:
-    def __init__(self, size: int = 2, pages_per_context: int = 25, page_timeout_ms: int = 20_000) -> None:
+    def __init__(self, size: int = 2, pages_per_context: int = 25, page_timeout_ms: int = 20_000, *, blood: bool = False) -> None:
+        self._blood = blood
         self._size = size
         self._ppc = pages_per_context
         self._timeout_ms = page_timeout_ms
@@ -74,7 +76,12 @@ class BrowserPool:
     async def fetch(self, url: str, proxy: str | None = None) -> tuple[int, str, str]:
         check_server_fetch(url)  # before any browser starts; redirects are checked by the route guard
         fut = asyncio.run_coroutine_threadsafe(self._fetch(url, proxy), self._ensure_loop())
-        return await asyncio.wrap_future(fut)
+        try:
+            return await asyncio.wrap_future(fut)
+        except Exception as exc:
+            if not self._blood:
+                raise
+            raise BloodBrowserError(f"Blood Browser page load failed: {exc}") from exc
 
     async def _fetch(self, url: str, proxy: str | None) -> tuple[int, str, str]:
         if self._sem is None:
@@ -113,7 +120,8 @@ class BrowserPool:
             entry = None
         if entry is None:
             ctx = await self._browser.new_context(
-                locale="en-IN", timezone_id="Asia/Kolkata", viewport={"width": 1920, "height": 1080},
+                locale="en-IN", viewport={"width": 1920, "height": 1080},
+                **({} if self._blood else {"timezone_id": "Asia/Kolkata"}),
                 screen={"width": 1920, "height": 1080}, color_scheme="dark", user_agent=self._ua,
                 extra_http_headers={"Accept-Language": "en-IN,en;q=0.9"}, proxy=_proxy_option(proxy),
             )
@@ -131,14 +139,23 @@ class BrowserPool:
         await guard_browser_route(route)
 
     async def _launch(self) -> None:
-        from patchright.async_api import async_playwright
+        if self._blood:
+            from playwright.async_api import async_playwright
+        else:
+            from patchright.async_api import async_playwright
 
         if self._pw is None:
             self._pw = await async_playwright().start()
         args, ignore, self._ua = _stealth_settings()
-        # channel "chromium" runs full Chromium in new headless mode; the default headless shell is easy to spot
-        self._browser = await self._pw.chromium.launch(headless=True, channel="chromium", args=args,
-                                                       ignore_default_args=ignore)
+        try:
+            if self._blood:
+                self._browser = await connect_blood(self._pw)
+            else:
+                self._browser = await self._pw.chromium.launch(
+                    headless=True, channel="chromium", args=args, ignore_default_args=ignore)
+        except BaseException:
+            await self._shutdown()
+            raise
         self._contexts.clear()
         self.stats["launches"] += 1
 

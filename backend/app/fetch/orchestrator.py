@@ -20,6 +20,7 @@ from urllib.parse import urlparse
 
 from app.config import settings
 from app.fetch.browser_pool import BrowserPool
+from app.fetch.blood import BloodBrowserError
 from app.fetch.domain_memory import DomainMemory
 from app.fetch.guards import ServerFetchRefused, check_server_fetch, follow_checked_async, server_fetch_refusal
 from app.fetch.proxies import ProxyPoolManager, _label
@@ -99,6 +100,7 @@ class FetchOrchestrator:
         self.memory = memory or DomainMemory(_get_redis)
         self.proxies = proxies or ProxyPoolManager.from_settings()
         self.browser = browser or BrowserPool(size=settings.browser_pool_size)
+        self.blood = BrowserPool(size=settings.browser_pool_size, blood=True)
         self._cache_ttl = settings.fetch_cache_ttl_s if cache_ttl_s is None else cache_ttl_s
         self._timeout = http_timeout
         self._max_sessions = max_sessions
@@ -167,14 +169,30 @@ class FetchOrchestrator:
                 domain, f"{last.tier.name.lower()} {last.outcome.value}",
                 ttl_seconds=breaker_ttl_seconds(last.status if last.status in (429, 503) else None, None),
             )
+        if (last and last.tier is Tier.BROWSER and kind == "html" and use_browser
+                and last.outcome in (Outcome.NETWORK_ERROR, Outcome.PARSE_EMPTY)
+                and last.status not in (404, 410, 503)):
+            await ensure_allowed(url)
+            if not (await is_circuit_open(domain))[0]:
+                logger.info("Blood Browser fallback for %s after %s", domain, last.outcome.value)
+                last = await self._attempt(Tier.BROWSER, url, domain, proxy, kind, blood=True)
+                if last.outcome in BLOCKED or last.outcome is Outcome.RATE_LIMITED:
+                    await trip_circuit_breaker(domain, "Blood Browser " + last.outcome.value,
+                                               ttl_seconds=breaker_ttl_seconds(last.status, last.retry_after))
         return last or Page(url, None, Outcome.NETWORK_ERROR, error="no_tier_available")
 
-    async def _attempt(self, tier: Tier, url: str, domain: str, proxy: str | None, kind: str) -> Page:
+    async def _attempt(self, tier: Tier, url: str, domain: str, proxy: str | None, kind: str, *, blood: bool = False) -> Page:
         status, final, body, retry_after, err = 0, url, "", None, None
         t0 = time.perf_counter()
         try:
             async with self.memory.slot(domain):
-                status, final, body, retry_after = await self._fetchers[tier](url, proxy, kind)
+                if blood:
+                    status, final, body = await self.blood.fetch(url, proxy)
+                else:
+                    status, final, body, retry_after = await self._fetchers[tier](url, proxy, kind)
+        except BloodBrowserError:
+            logger.exception("Blood Browser failed for %s", domain)
+            raise
         except ServerFetchRefused as exc:
             err = f"refused:{exc}"
         except Exception as exc:  # network layer: classify, never raise
@@ -301,6 +319,7 @@ class FetchOrchestrator:
                 await s.close()
         self._sessions.clear()
         await self.browser.close()
+        await self.blood.close()
 
 
 _ORCH: FetchOrchestrator | None = None

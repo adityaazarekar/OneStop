@@ -39,6 +39,14 @@ services:
       - SEARXNG_BASE_URL=http://localhost:8080/
     restart: unless-stopped
 
+  blood-browser:
+    environment:
+      BLOOD_BROWSER_TOKEN: ${BLOOD_BROWSER_TOKEN:?Set BLOOD_BROWSER_TOKEN in .env}
+    build: ./blood-browser
+    platform: linux/amd64
+    init: true
+    restart: unless-stopped
+
   backend:
     build:
       context: ./backend
@@ -51,9 +59,11 @@ services:
       REDIS_URL: redis://redis:6379/0
       ENV: ${ENV:-development}
       SCRAPER_MODE: ${SCRAPER_MODE:-live}
+      BLOOD_BROWSER_URL: ws://blood-browser:9222
+      BLOOD_BROWSER_TOKEN: ${BLOOD_BROWSER_TOKEN:?Set BLOOD_BROWSER_TOKEN in .env}
       SCRAPER_PROXY_URL: ${SCRAPER_PROXY_URL:-}
       OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
-      OPENROUTER_MODEL: ${OPENROUTER_MODEL:-google/gemini-3.5-flash-lite}
+      OPENROUTER_MODEL: ${OPENROUTER_MODEL:-nvidia/nemotron-3.5-lightning}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       SEARXNG_URL: http://searxng:8080
       SERPER_API_KEY: ${SERPER_API_KEY:-}

@@ -26,7 +26,7 @@ class Settings(BaseSettings):
     fetch_cache_ttl_s: int = 120  # a confirmed page is reused this long; 0 turns the cache off
     gemini_api_key: str = ""
     openrouter_api_key: str = ""
-    openrouter_model: str = "google/gemini-3.5-flash-lite"
+    openrouter_model: str = "nvidia/nemotron-3.5-lightning"
     llm_model: str = "google/gemini-3.5-flash-lite"
     searxng_url: str = "http://localhost:8080"
     serper_api_key: str = ""

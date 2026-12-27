@@ -284,31 +284,25 @@ async def _crawl_fit_markdown(url: str, redis_client=None) -> str:
         logger.debug("Fast HTTP T&C fetch skipped for %s: %s", url, exc)
 
     async def _do_crawl() -> str:
-        from crawl4ai import AsyncWebCrawler, BrowserConfig, CrawlerRunConfig
+        from app.fetch.blood import blood_context
+        from bs4 import BeautifulSoup
         from crawl4ai.content_filter_strategy import PruningContentFilter
         from crawl4ai.markdown_generation_strategy import DefaultMarkdownGenerator
 
         md_gen = DefaultMarkdownGenerator(
             content_filter=PruningContentFilter(threshold=0.45)
         )
-        browser_cfg = BrowserConfig(headless=True, verbose=False)
-        run_cfg = CrawlerRunConfig(
-            markdown_generator=md_gen,
-            excluded_tags=["nav", "header", "footer", "aside", "script", "style"],
-            page_timeout=12000,
-            verbose=False,
-        )
-        async def _guard_context(page, context, **_):
+        async with blood_context(blood=False) as context:
             await context.route("**/*", guard_browser_route)
-            return page
-
-        async with AsyncWebCrawler(config=browser_cfg) as crawler:
-            crawler.crawler_strategy.set_hook("on_page_context_created", _guard_context)
-            res = await crawler.arun(url=url, config=run_cfg)
-            if not res or not res.success:
-                logger.warning("Crawl4AI unsuccessful for %s (status=%s)", url, getattr(res, "status_code", "unknown"))
+            page = await context.new_page()
+            response = await page.goto(url, wait_until="domcontentloaded", timeout=12000)
+            if response is None or not response.ok:
+                logger.warning("Blood Browser terms fetch failed for %s (status=%s)", url, getattr(response, "status", "unknown"))
                 return ""
-            md_obj = getattr(res, "markdown", None)
+            soup = BeautifulSoup(await page.content(), "lxml")
+            for tag in soup.find_all(["nav", "header", "footer", "aside", "script", "style"]):
+                tag.decompose()
+            md_obj = md_gen.generate_markdown(cleaned_html=str(soup), base_url=page.url)
             return extract_markdown_with_fallback(md_obj, max_chars=7000)
 
     try:
@@ -323,8 +317,7 @@ async def _crawl_fit_markdown(url: str, redis_client=None) -> str:
             timeout=13.0,
         )
     except Exception as exc:
-        logger.warning("Crawl4AI fit_markdown/raw_markdown crawl failed for %s: %s", url, exc)
-        return ""
+        raise RuntimeError(f"Blood Browser terms crawl failed for {url}: {exc}") from exc
 
 
 def _deterministic_tc_parse(
