@@ -77,6 +77,27 @@ def test_store_is_checked_before_the_slow_search_returns(discover):
     assert [q.store_bucket for q in res.quotes] == ["exact_match"]
 
 
+def test_live_storage_beats_the_search_card(discover):
+    hit = _hit(RIGHT, SRC.title)
+    hit["_payload"] = _page(RIGHT, SRC.title)
+    result, _ = discover([hit], [], {RIGHT: _page(RIGHT, "Apple iPhone 16 Pro 256GB Desert Titanium")})
+    assert result.quotes
+    assert result.quotes[0].store_bucket == "variant_mismatch"
+    assert "256GB" in result.quotes[0].title
+
+
+def test_search_colour_does_not_confirm_missing_page_colour(discover):
+    result, _ = discover([_hit(WRONG, SRC.title)], [], {WRONG: _page(WRONG, "Apple iPhone 16 Pro 1TB")})
+    assert result.quotes
+    assert result.quotes[0].store_bucket == "unverified"
+
+
+def test_strong_model_name_starts_before_search_finishes(discover):
+    _, events = discover([_hit(WRONG, "Apple iPhone 16 Pro")], [],
+                         {WRONG: _page(RIGHT, SRC.title)}, slow_by=0.5)
+    assert any(t < 0.45 and e == "store_checking" for t, e, _ in events)
+
+
 def test_better_page_from_a_later_search_replaces_the_first(discover):
     pages = {WRONG: _page(WRONG, "Apple iPhone 16 Pro 256GB Desert Titanium"), RIGHT: _page(RIGHT, "Apple iPhone 16 Pro 1TB Desert Titanium")}
     res, _ = discover([_hit(WRONG)], [_hit(RIGHT, "Apple iPhone 16 Pro 1TB Desert Titanium")], pages)

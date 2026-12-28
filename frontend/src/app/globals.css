@@ -2,6 +2,36 @@
 @tailwind components;
 @tailwind utilities;
 
+@property --search-angle {
+  syntax: "<angle>";
+  inherits: true;
+  initial-value: 0deg;
+}
+
+.search-ring {
+  background: conic-gradient(from var(--search-angle), #ff67ae, #ff912c 19%, #ff169d 34%, #955aff 51%, #456aff 66%, #21dbff 75%, #955aff 85%, #ff67ae);
+}
+
+.search-ring::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: inherit;
+  filter: blur(14px);
+  opacity: 0.65;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .search-ring {
+    animation: search-orbit 3s linear infinite;
+  }
+}
+
+@keyframes search-orbit {
+  to { --search-angle: 360deg; }
+}
+
 :root {
   --bg: #F5F5F7;
   --surface: #FFFFFF;

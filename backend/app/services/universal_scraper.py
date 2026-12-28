@@ -601,6 +601,56 @@ def _extract_mandatory_fees_and_offers(soup: BeautifulSoup) -> tuple[float, floa
     return delivery_fee, handling_fee, bank_offers[:8], coupons[:4], live_offers
 
 
+def _selected_specs(soup: BeautifulSoup, products: list[dict]) -> dict:
+    """Read labelled facts from one product, never from a list of available options."""
+    if len(products) > 1:
+        return {}
+    fields = {
+        "ram": "ram_gb", "installed ram": "ram_gb", "system memory": "ram_gb",
+        "ram size": "ram_gb", "memory size (ram)": "ram_gb",
+        "screen size": "screen_size_inches", "display size": "screen_size_inches",
+        "screen diagonal": "screen_size_inches", "color": "color", "colour": "color",
+        "internal storage": "storage_gb", "ssd capacity": "storage_gb",
+    }
+    values = {}
+
+    def add(label, raw):
+        key = fields.get(str(label).strip().lower().rstrip(":"))
+        if not key or not isinstance(raw, str):
+            return
+        raw = " ".join(raw.split())
+        if key == "color":
+            if not re.fullmatch(r"[a-zA-Z -]{3,32}", raw) or raw.lower() in ("unknown", "assorted", "varies"):
+                return
+            value = raw.lower()
+        elif key == "screen_size_inches":
+            match = re.fullmatch(r'(\d+(?:\.\d+)?)\s*(mm|cm|inches|inch|in|")', raw, re.I)
+            if not match:
+                return
+            value = round(float(match[1]) / {"mm": 25.4, "cm": 2.54}.get(match[2].lower(), 1), 2)
+            if not 1 <= value <= 120:
+                return
+        else:
+            match = re.fullmatch(r"(\d+)\s*(GB|TB)(?:\s+(?:DDR\dX?|RAM|SSD))?", raw, re.I)
+            if not match or not int(match[1]):
+                return
+            value = int(match[1]) * (1024 if match[2].lower() == "tb" else 1)
+        values.setdefault(key, set()).add(value)
+
+    if products:
+        product = products[0]
+        add("color", product.get("color"))
+        props = product.get("additionalProperty") or []
+        for prop in props if isinstance(props, list) else [props]:
+            if isinstance(prop, dict):
+                add(prop.get("name"), prop.get("value"))
+    for row in soup.select("tr"):
+        cells = row.find_all(["th", "td"], recursive=False)
+        if len(cells) == 2:
+            add(*(cell.get_text(" ", strip=True) for cell in cells))
+    return {key: next(iter(options)) for key, options in values.items() if len(options) == 1}
+
+
 def parse_html_to_payload(
     html: str,
     final_url: str,
@@ -819,6 +869,10 @@ def parse_html_to_payload(
 
     if options := variant_options(html, final_url, products):
         specs["variant_options"] = options
+    else:
+        for key, value in _selected_specs(soup, products).items():
+            if not specs.get(key):
+                specs[key] = value
 
     return ClientPayload(
         retailer=retailer,

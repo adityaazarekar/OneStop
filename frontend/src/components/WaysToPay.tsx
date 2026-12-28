@@ -38,6 +38,7 @@ const TOP = "bg-mark ring-2 ring-save";
 
 /** The same link on every tile: the store, or the site that sells the gift card. */
 function Go({ href, label }: { href: string; label: string }) {
+  if (!href) return null;
   return (
     <a href={href} target="_blank" rel="noreferrer" className="inline-flex min-h-[38px] shrink-0 items-center gap-0.5 font-semibold text-text">
       {label} <ArrowUpRight className="h-3.5 w-3.5" />
@@ -159,9 +160,9 @@ function OfferDetails({ way, price, store, storeUrl }: { way: WayToPay; price: n
           </p>
         )}
       </details>
-      <a href={gift ? way.terms_url || storeUrl : storeUrl} target="_blank" rel="noreferrer" className="press flex min-h-[52px] items-center justify-center gap-1.5 rounded-full bg-accent text-[16px] font-semibold text-accent-fg">
+      {(storeUrl || (gift && way.terms_url)) && <a href={gift ? way.terms_url || storeUrl : storeUrl} target="_blank" rel="noreferrer" className="press flex min-h-[52px] items-center justify-center gap-1.5 rounded-full bg-accent text-[16px] font-semibold text-accent-fg">
         {gift ? `Buy on ${way.site}` : `Go to ${store}`} <ArrowUpRight className="h-4 w-4" />
-      </a>
+      </a>}
     </div>
   );
 }

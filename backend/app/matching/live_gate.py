@@ -365,6 +365,18 @@ def _by_screen(src: VariantSpec, mine: float | None, cand: VariantSpec, theirs: 
     """A television's "size" is its screen, and its one finish is rarely named: compare screens, not those words."""
     if not mine or not isinstance(src, VariantSpec):
         return src, cand
+    if mine < BIG_SCREEN_INCHES and theirs:
+        # A laptop's display diagonal can be listed in mm on one page and inches on another.
+        if abs(mine - theirs) <= 0.05:
+            theirs = mine
+        def diagonal(spec, value):
+            attrs = dict(spec.attrs)
+            if (size := attrs.get("size")) and re.fullmatch(r'\s*\d+(?:\.\d+)?\s*(?:mm|cm|inches|inch|")', size.raw or "", re.I):
+                attrs.pop("size")
+            attrs["screen_size"] = Attr(name="screen_size", kind=AttrKind.ENUM, raw=f"{value:g} inch",
+                                        norm=f"{value:g} inch", evidence=Evidence(source=Source.TITLE_PARSE, span="", confidence=0.9))
+            return spec.model_copy(update={"attrs": attrs})
+        return diagonal(src, mine), diagonal(cand, theirs)
     drop = {"size"} if (s := src.attrs.get("size")) and _INCHES_RE.fullmatch(s.raw or "") else set()
     if mine >= BIG_SCREEN_INCHES:  # memory follows from a television's model number
         drop |= {"color", "ram", "storage"} - set(cand.attrs)

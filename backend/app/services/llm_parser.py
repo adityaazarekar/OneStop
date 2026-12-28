@@ -460,6 +460,9 @@ class LLMParser:
                     ],
                     temperature=0.1,
                     max_tokens=4096,
+                    **({"extra_body": {"reasoning": {"enabled": False}},
+                        "response_format": {"type": "json_object"}}
+                       if model.startswith("nvidia/nemotron-") and isinstance(prompt, str) else {}),
                     timeout=timeout,
                     **({"reasoning_effort": "low"} if _direct_gemini() else {}),
                 ),
@@ -632,7 +635,7 @@ class LLMParser:
         """Photo 0 is the shopper's product. Says for every other photo whether it shows the same product and in which colour."""
         from app.matching.photos import data_url, key_of
 
-        if self._client is None or len(photos) < 2:
+        if self._client is None or len(photos) < 2 or _llm_model().startswith("nvidia/nemotron-3.5-lightning"):
             return None
         key = self._hash(key_of(photos), "photos2")
         if cached := await self._get_cached(key, PhotoVerdicts):

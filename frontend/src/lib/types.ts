@@ -420,6 +420,7 @@ export interface ReviewPoint {
 
 /** Buyers' reviews of a product, from every shop page that was read */
 export interface ProductStudy {
+  excerpts?: ReviewPoint[];
   score?: number | null;
   label: string;
   stars?: number | null;

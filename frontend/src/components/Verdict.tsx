@@ -120,6 +120,25 @@ export function BuyerReviews({ study: s, forum }: { study: ProductStudy | null; 
             {warnings.map((w) => <li key={w} className="flex gap-2.5"><CircleAlert className="mt-0.5 h-4 w-4 shrink-0 text-warn" />{w}</li>)}
           </ul>
         )}
+        {s && !s.good.length && !s.bad.length && !!s.excerpts?.length && (
+          <ul className="grid gap-3 sm:grid-cols-2">
+            {s.excerpts.map((p) => (
+              <li key={p.quote} className="rounded-xl bg-surface p-4 text-sm">
+                <blockquote>“{p.quote}”</blockquote>
+                <a href={p.url} target="_blank" rel="noopener noreferrer" className="mt-2 block font-semibold text-muted underline">
+                  {p.store}{p.stars ? ` · ${p.stars}/5` : ""}
+                </a>
+              </li>
+            ))}
+          </ul>
+        )}
+        {s && !!s.topics?.length && (
+          <div className="flex flex-wrap gap-2">
+            {s.topics.slice(0, 8).map((t) => (
+              <span key={t.name} className="rounded-full bg-surface px-3 py-1 text-sm">{t.name} · {t.count} reviews</span>
+            ))}
+          </div>
+        )}
         {s && (s.good.length > 0 || s.bad.length > 0) && (
           <div className="grid gap-6 sm:grid-cols-2">
             <Points title="They like" points={s.good} />

@@ -73,6 +73,7 @@ class ProductStudy(BaseModel):
     read: int = 0                  # reviews read word for word
     stores: list[StoreReviews] = Field(default_factory=list)
     good: list[Point] = Field(default_factory=list)
+    excerpts: list[Point] = Field(default_factory=list)
     bad: list[Point] = Field(default_factory=list)
     seller_trouble: list[Point] = Field(default_factory=list)   # fake, used, wrong or damaged item, refunds
     doubts: list[str] = Field(default_factory=list)
@@ -266,6 +267,18 @@ async def study(stores: list[StoreReviews], title: str, *, size: str = "") -> Pr
         return sorted(found, key=lambda p: -p.count)[:5]
 
     out.good, out.bad, out.seller_trouble = gather("+"), gather("-"), gather("seller")
+    if not out.good and not out.bad:
+        # Keep source text available even when the model cannot classify it.
+        seen = set()
+        for shop, review in sorted(reviews, key=lambda pair: -pair[1].helpful):
+            excerpt = " ".join(review.text.split())
+            if len(excerpt) < 20 or excerpt.casefold() in seen:
+                continue
+            seen.add(excerpt.casefold())
+            out.excerpts.append(Point(topic="Buyer review", count=1, quote=excerpt[:240],
+                                      store=shop.store, url=shop.url, stars=review.stars))
+            if len(out.excerpts) == 4:
+                break
     if judged >= 4:
         out.parts["texts"] = round(_scale(happy_texts / judged, ((0.2, 5), (0.5, 30), (0.7, 55), (0.85, 80), (1.0, 95))))
 

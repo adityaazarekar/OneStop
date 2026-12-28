@@ -42,7 +42,6 @@ from app.discovery.availability import Availability, check_availability
 
 from app.discovery.variant_switch import pick_variant
 from app.matching.live_gate import USED_GOODS_SELLERS, gate_live_candidate, shopper_specs, title_variant_alignment
-from app.matching.spec_builder import build_variant_spec
 from app.matching.variant_comparison import BIG_SCREEN_INCHES, _extract_marketing_colour, compare_normalized_listings
 from app.matching.shadow import log_shadow_decision
 from app.matching import photos
@@ -708,6 +707,11 @@ async def _fill_missing_specs(payload: ClientPayload, redis_client) -> None:
         return
     page_specs = {**extract_variant_specs_from_title(page.title), **(page.variant_specs or {})}
     ours = {**extract_variant_specs_from_title(payload.title), **payload.variant_specs}
+    if not ours.get("screen_size_inches") and page_specs.get("screen_size_inches"):
+        missing.append("screen_size_inches")
+    if ours.get("screen_size_inches") and page_specs.get("screen_size_inches") and str(
+            ours["screen_size_inches"]) != str(page_specs["screen_size_inches"]):
+        return
     if any(ours.get(k) and page_specs.get(k) and str(ours[k]).lower() != str(page_specs[k]).lower() for k in SPEC_KEYS):
         return  # the server was shown another version of the page
     payload.variant_specs.update({k: page_specs[k] for k in missing if page_specs.get(k)})
@@ -753,7 +757,7 @@ async def discover_stores(
 
     # Pincode is in the key: store-search prices depend on where the order is delivered
     key_src = "|".join((query.lower(), payload.retailer, payload.title.lower(), payload.pincode or ""))
-    cache_key = f"discover:v44:{hashlib.sha256(key_src.encode()).hexdigest()}"
+    cache_key = f"discover:v45:{hashlib.sha256(key_src.encode()).hexdigest()}"
     r = redis_client or await _get_redis()
     want_fresh.set(fresh)
     if r is not None and not fresh:
@@ -1074,6 +1078,29 @@ async def discover_stores(
             page_check = _extract_store_page(url, allow_tier2=False, redis_client=r) if listed is not None else _nothing()
             (live, _), avail = await asyncio.gather(
                 page_check, check_availability(extracted.url, extracted.sku, payload.pincode))
+            if live is not None:
+                # The selected offer can differ from the search card. Never combine
+                # the price of a different variant with the card's identity.
+                live_gate = gate_live_candidate(payload, live, legacy_bucket=decision.bucket,
+                                                legacy_badges=decision.variant_diff_badges)
+                live_codes = set(live.variant_specs.get("model_codes") or []) | _codes_in(live.title, live.sku)
+                if live_gate.bucket == "rejected" or relation(target_codes, live_codes) == "different":
+                    rejected_count += 1
+                    await _done("not_same_model", "NOT_LISTED", "The product page opened another model")
+                    return
+                if live_gate.bucket in ("variant_mismatch", "unverified"):
+                    gate = live_gate
+                if other_pack(live.title, payload.title):
+                    gate.bucket = "variant_mismatch"
+                    gate.badges.append("Different pack on the product page")
+                extracted = live
+                if (not live.listed_price or live.variant_specs.get("price_unconfirmed")
+                        or not _plausible(live.listed_price, payload.listed_price, slack=2.5)):
+                    unconfirmed_configurator = True
+                    live = extracted = live.model_copy(update={
+                        "listed_price": None, "mrp": None,
+                        "variant_specs": {**live.variant_specs, "price_unconfirmed": True},
+                    })
             extracted, stock_confirmed, stock_note = _with_live_stock(extracted, live, avail, from_search=listed is not None)
 
         final_bucket = "unverified" if unconfirmed_configurator and gate.bucket in ("exact_match", "lesser_known_store") else gate.bucket
@@ -1289,7 +1316,14 @@ async def discover_stores(
 
     def _arrive(hits: list[dict[str, Any]]) -> None:
         _collect(hits)
-        _start([h for h in hits if _certain(h)])  # the others wait until the model has sorted them
+        early = []
+        for hit in hits:
+            if _certain(hit):
+                early.append(hit)
+            elif _names_model(hit, qb, payload) and not other_pack(hit.get("title") or "", payload.title):
+                # Open speculatively without giving the model a pre-filled verdict.
+                early.append({**hit, "_by_name": True})
+        _start(early)
 
     async def _announce() -> None:
         if announced:
@@ -1520,10 +1554,13 @@ async def discover_stores(
             else:
                 _arrive(arrived.get_nowait())
             await _announce()
-        # Everything is in: let the model sort the rest, then open one page per store
-        _, merchants, _ = await asyncio.gather(_judge(), _same_product_leads(leads), _look_at_pages())
-        _start(combined)
-        await _announce()
+        async def _judge_and_start() -> None:
+            await _judge()
+            _start(combined)
+            await _announce()
+
+        # Photo and merchant lookups can finish while approved pages are loading.
+        _, merchants, _ = await asyncio.gather(_judge_and_start(), _same_product_leads(leads), _look_at_pages())
         await _show_leads(merchants, last=False)
     except BaseException:
         for t in filter(None, (*searches, *tasks, ready_task, card_task, own_page_task)):
@@ -1617,14 +1654,6 @@ async def discover_stores(
                     await _emit_quote(checked)
     await _show_leads(merchants, last=True)
 
-    # Not naming the colour is only a doubt when the product comes in more than one
-    if (colour := _only_colour(payload, combined)):
-        for i, quote in enumerate(quotes):
-            if quote.store_bucket == "unverified" and not quote.price_unconfirmed and quote.variant_diff_badges == ["Colour not confirmed on this page"]:
-                quotes[i] = quote.model_copy(update={
-                    "store_bucket": "exact_match", "variant_diff_badges": [], "match_reasons": [*quote.match_reasons, f"only sold in {colour}"]})
-                await _emit_quote(quotes[i])
-
     # Nothing is the same product or close to it: the two nearest models are better than an empty page
     if not quotes and other_models:
         for quote, store in sorted(other_models, key=lambda q: _distance(payload, q[0]))[:2]:
@@ -1660,21 +1689,6 @@ async def discover_stores(
             pass
 
     return response
-
-
-def _only_colour(payload: ClientPayload, hits: list[dict[str, Any]]) -> str | None:
-    """The shopper's colour, when other stores' listings of this product name it and none names another."""
-    spec = build_variant_spec(payload).attrs.get("color")
-    if spec is None or not spec.norm:
-        return None
-    named = {}
-    for h in hits:
-        if h.get("_verdict"):
-            found = h.get("_payload") or ClientPayload(retailer="", url=h.get("url", ""), title=h.get("title") or "")
-            colour = build_variant_spec(found).attrs.get("color")
-            if colour is not None and colour.norm:
-                named.setdefault(colour.norm, set()).add(extract_root_domain(h.get("url", "")))
-    return spec.raw if set(named) == {spec.norm} else None
 
 
 def _unit_price(p: ClientPayload, shelf: str | None) -> str | None:

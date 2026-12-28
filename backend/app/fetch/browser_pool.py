@@ -104,8 +104,30 @@ class BrowserPool:
     async def _load(self, page: Any, url: str) -> tuple[int, str, str]:
         resp = await page.goto(url, wait_until="domcontentloaded", timeout=self._timeout_ms,
                                referer="https://www.google.com/")
-        with suppress(Exception):
-            await page.wait_for_load_state("networkidle", timeout=5_000)
+        if resp and resp.ok:
+            # Background analytics can stay busy after the selected offer is ready.
+            async def offer_ready():
+                handle = await page.wait_for_function("""() => {
+                    const price = document.querySelector('[itemprop="price"], [data-testid="product-price"], .a-price .a-offscreen');
+                    const buy = document.querySelector('#add-to-cart-button, [data-testid="add-to-cart"], button[name="add"]');
+                    return Boolean(document.readyState === 'complete' && price && /[1-9]/.test(price.content || price.textContent)
+                        && buy && buy.getClientRects().length && !buy.disabled);
+                }""", timeout=5000, polling=200)
+                await handle.dispose()
+
+            waits = {asyncio.create_task(offer_ready()),
+                     asyncio.create_task(page.wait_for_load_state("networkidle", timeout=5000))}
+            try:
+                for completed in asyncio.as_completed(waits):
+                    try:
+                        await completed
+                        break
+                    except Exception:
+                        continue
+            finally:
+                for task in waits:
+                    task.cancel()
+                await asyncio.gather(*waits, return_exceptions=True)
         self.stats["pages"] += 1
         return (resp.status if resp else 0), page.url, await page.content()
 

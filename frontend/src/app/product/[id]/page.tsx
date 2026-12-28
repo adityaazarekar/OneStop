@@ -7,7 +7,8 @@ import dynamic from "next/dynamic";
 import { BrandMark } from "@/components/BrandMark";
 import { useCardWallet } from "@/components/CardWalletProvider";
 import { CompareProgress, ComparePhase, StoreProgress } from "@/components/CompareProgress";
-import { deliveryMinutes, isAlsoSold, isExact, isTwin, onGoogle, OtherRow, PriceLink, storeName, StoreRow } from "@/components/StoreRow";
+import { deliveryMinutes, isAlsoSold, isExact, isTwin, OtherRow, PriceLink, storeName, StoreRow } from "@/components/StoreRow";
+import { onGoogle, storeDestination } from "@/lib/storeDestination";
 import { shortLabel } from "@/components/WaysToPay";
 import { hasSeller, sellerKey, storeKey, useVendorReports, vendorRisk } from "@/components/VendorCheck";
 import { BuyerReviews, VerdictCard } from "@/components/Verdict";
@@ -305,8 +306,17 @@ export default function ProductDecisionPage({ params }: PageProps) {
   useEffect(() => {
     if (!product || !pinHydrated || autoRanRef.current === productId) return;
     autoRanRef.current = productId;
-    handleStreamAllStores();
+    handleStreamAllStores(true);
   }, [product, productId, pinHydrated]);
+
+  // Back/forward cache restores the mounted page without rerunning the initial search.
+  useEffect(() => {
+    const onShow = (event: PageTransitionEvent) => {
+      if (event.persisted && product && pinHydrated) handleStreamAllStores(true);
+    };
+    window.addEventListener("pageshow", onShow);
+    return () => window.removeEventListener("pageshow", onShow);
+  }, [product, pinHydrated, pincode, selectedIds]);
 
   // Re-check when the delivery pincode changes
   useEffect(() => {
@@ -386,7 +396,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
   // Reviews come from the pages of shops with this very product; a near model has its own
   const [study, setStudy] = useState<ProductStudy | null>(null);
   const reviewPages = JSON.stringify(
-    allStores.filter((s) => (isExact(s) || isAlsoSold(s)) && /^https:/.test(s.url || "")).slice(0, 20).map((s) => ({ store: storeName(s), url: s.url }))
+    allStores.filter((s) => (isExact(s) || isAlsoSold(s)) && !onGoogle(s.url) && /^https:/.test(s.url || "")).slice(0, 20).map((s) => ({ store: storeName(s), url: s.url }))
   );
   useEffect(() => {
     if (!product?.model_name || !compared || reviewPages === "[]") return;
@@ -548,6 +558,8 @@ export default function ProductDecisionPage({ params }: PageProps) {
   const missedText = missed.map((s) => s.label).join(", ").replace(/, ([^,]*)$/, " and $1");
 
   const pick = sortedExact[0];
+  const destination = (s: StoreRankingChoice) => storeDestination(s.url, storeName(s), s.title, vendors[storeKey(s)]?.domain);
+  const pickLink = pick && destination(pick);
   const best = pick && offersOf(pick)?.ways_to_pay.best;
   const betterWith = pick && offersOf(pick)?.ways_to_pay.better_with;
   const pickName = pick && storeName(pick);
@@ -650,9 +662,9 @@ export default function ProductDecisionPage({ params }: PageProps) {
               )}
             </div>
             <div className="flex shrink-0 flex-col items-stretch gap-2 sm:items-end">
-              <a href={pick.url} target="_blank" rel="noreferrer" className="press inline-flex min-h-[54px] items-center justify-center gap-1.5 rounded-full bg-white px-7 text-[16px] font-semibold text-[#111]">
-                Continue to {pickName} <ArrowUpRight className="h-4 w-4" />
-              </a>
+              {pickLink?.href ? <a href={pickLink.href} target="_blank" rel="noreferrer" className="press inline-flex min-h-[54px] items-center justify-center gap-1.5 rounded-full bg-white px-7 text-[16px] font-semibold text-[#111]">
+                {pickLink.label ? `${pickLink.label} · ${pickName}` : `Continue to ${pickName}`} <ArrowUpRight className="h-4 w-4" />
+              </a> : <span>Store link unavailable</span>}
               {betterWith && (
                 <button type="button" onClick={openWallet} className="min-h-[36px] text-[13px] font-medium text-white/85 hover:text-white">
                   Have {shortLabel(betterWith.label)}? <span className="money">{formatINR(betterWith.saving)}</span> {betterWith.back_later >= betterWith.saving ? "back" : "off"}
@@ -670,9 +682,21 @@ export default function ProductDecisionPage({ params }: PageProps) {
         )}
       </section>
 
+      {(searching || storePhase === "late") && (
+        <div role="status" className="flex min-h-[80px] items-center justify-center">
+          <span className="relative isolate flex h-16 w-52 items-center justify-center rounded-full p-[2px] text-xl font-semibold tracking-tight text-white"
+            >
+            <span aria-hidden="true" className="search-ring absolute inset-0 -z-10 rounded-full" />
+            <span className="flex h-full w-full items-center justify-center rounded-full bg-[#09080f]">
+              Searching
+            </span>
+          </span>
+        </div>
+      )}
+
       {pick && compared && (
         <VerdictCard product={study} seller={pickSeller} shop={vendors[storeKey(pick)]} shopName={storeName(pick)}
-          safer={alternative ? { name: storeName(alternative), more: extra > 0 ? `${formatINR(extra)} more` : "at no extra cost", url: alternative.url } : null} />
+          safer={alternative && destination(alternative).href ? { name: storeName(alternative), more: extra > 0 ? `${formatINR(extra)} more` : "at no extra cost", url: destination(alternative).href! } : null} />
       )}
 
       <section className="space-y-3">
@@ -698,7 +722,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
             {confirmLinks.map((c, i) => (
               <span key={c.url}>
                 {i > 0 && ", "}
-                <a href={c.url} target="_blank" rel="noreferrer" className="font-semibold text-text hover:underline">{c.store_name}</a>
+                <a href={storeDestination(c.url, c.store_name, c.title).href} target="_blank" rel="noreferrer" className="font-semibold text-text hover:underline">{c.store_name}</a>
               </span>
             ))}
           </p>
@@ -716,7 +740,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
             <p className="px-1 text-[13px] text-muted">
               Price shown only in the shop:{" "}
               {listed.filter((s) => !s.listed_price).map((s, i) => (
-                <span key={s.url}>{i > 0 && ", "}<a href={s.url} target="_blank" rel="noreferrer" className="font-semibold text-text hover:underline">{storeName(s)}</a></span>
+                <span key={s.url}>{i > 0 && ", "}<a href={destination(s).href} target="_blank" rel="noreferrer" className="font-semibold text-text hover:underline">{storeName(s)}</a></span>
               ))}
             </p>
           )}
@@ -744,7 +768,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
                   <p className="text-[16px] font-semibold tracking-[-0.01em]">{q.app_name}</p>
                   <p className="truncate text-[13px] text-muted">{[q.pack_size, q.unit_price_label, q.eta_minutes_label].filter(Boolean).join(", ")}</p>
                 </div>
-                <PriceLink url={q.url} name={q.app_name} price={q.selling_price} />
+                <PriceLink url={storeDestination(q.url, q.app_name, product.model_name).href} name={q.app_name} price={q.selling_price} />
               </div>
             ))}
           </Card>
@@ -772,7 +796,7 @@ export default function ProductDecisionPage({ params }: PageProps) {
           <summary className="inline-flex min-h-[36px] cursor-pointer items-center text-[14px] font-semibold text-muted hover:text-text">
             {unverified.length} smaller {unverified.length === 1 ? "shop" : "shops"}, not verified
           </summary>
-          <Card className="mt-2 overflow-hidden">{unverified.map((s) => <OtherRow key={s.url || s.retailer} store={s} offers={offersOf(s)} />)}</Card>
+          <Card className="mt-2 overflow-hidden">{unverified.map((s) => <OtherRow key={s.url || s.retailer} store={s} vendors={vendors} offers={offersOf(s)} />)}</Card>
         </details>
       )}
 

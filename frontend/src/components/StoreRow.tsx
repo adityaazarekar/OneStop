@@ -1,5 +1,6 @@
 "use client";
 
+import { useEffect, useRef, type ReactNode } from "react";
 import { ArrowUpRight, Check, ChevronDown, Zap } from "lucide-react";
 import { BrandMark } from "@/components/BrandMark";
 import { hasSeller, sellerKey, storeKey, VendorBadge, VendorReports } from "@/components/VendorCheck";
@@ -7,8 +8,7 @@ import { mostSaved, WaysToPay } from "@/components/WaysToPay";
 import { StoreOfferSummary, StoreRankingChoice } from "@/lib/types";
 import { formatINR, retailerLabel } from "@/lib/utils";
 
-/** Google's own panel, the only link some shops have */
-export const onGoogle = (url?: string | null) => /\/\/(www\.)?google\./.test(url || "");
+import { storeDestination } from "@/lib/storeDestination";
 
 export const storeName = (s: StoreRankingChoice) => retailerLabel(s.store_name || s.retailer);
 
@@ -50,22 +50,60 @@ export function shortDifference(badge: string): string {
     .replace(/^Outlier price$/i, "Unusual price");
 }
 
-export function PriceLink({ url, name, price, strong, muted, about }: { url: string; name: string; price: number | null; strong?: boolean; muted?: boolean; about?: boolean }) {
+export function PriceLink({ url, name, price, strong, muted, about, label }: { url?: string; name: string; price: number | null; strong?: boolean; muted?: boolean; about?: boolean; label?: string }) {
+  const amount = price ? `${about ? "~" : ""}${formatINR(price)}` : "";
+  if (!url) return <span className="shrink-0 text-right text-muted">{amount}<small className="block">Store link unavailable</small></span>;
   return (
-    <a href={url} target="_blank" rel="noreferrer" aria-label={`Open ${name}${price ? `, ${about ? "about " : ""}${formatINR(price)}` : ""}`}
+    <a href={url} target="_blank" rel="noreferrer" aria-label={`${label || "Open"} ${name}${amount ? `, ${amount}` : ""}`}
       className={`press money inline-flex min-h-[44px] shrink-0 items-center gap-1 rounded-full px-4 text-[16px] font-semibold tracking-[-0.01em] ${strong ? "bg-accent text-accent-fg" : muted ? "bg-surface-2 text-muted" : "bg-surface-2 text-text hover:bg-surface-3"}`}>
-      {price ? `${about ? "~" : ""}${formatINR(price)}` : "See price"} <ArrowUpRight className="h-4 w-4 opacity-60" />
+      <span>{amount || label || "See price"}{amount && label && <small className="block text-xs">{label}</small>}</span> <ArrowUpRight className="h-4 w-4 opacity-60" />
     </a>
   );
 }
 
 /** Every way to pay less at one shop, folded under its row. */
+function OfferRow({ children, ...props }: React.HTMLAttributes<HTMLDivElement> & { children: ReactNode }) {
+  const timer = useRef<number | undefined>(undefined);
+  const rowRef = useRef<HTMLDivElement>(null);
+  const hoverMatured = useRef(false);
+  // Offers may arrive after the hover timer expires.
+  useEffect(() => {
+    const details = rowRef.current?.querySelector<HTMLDetailsElement>("details[data-offers]");
+    if (hoverMatured.current && details) details.open = true;
+  }, [children]);
+  useEffect(() => () => window.clearTimeout(timer.current), []);
+  return (
+    <div {...props} ref={rowRef}
+      onPointerEnter={(event) => {
+        if (event.pointerType !== "mouse") return;
+        const row = event.currentTarget;
+        window.clearTimeout(timer.current);
+        timer.current = window.setTimeout(() => {
+          hoverMatured.current = row.matches(":hover");
+          const details = row.querySelector<HTMLDetailsElement>("details[data-offers]");
+          if (details && hoverMatured.current) details.open = true;
+        }, 1000);
+      }}
+      onPointerLeave={(event) => {
+        if (event.pointerType !== "mouse") return;
+        hoverMatured.current = false;
+        window.clearTimeout(timer.current);
+        const details = event.currentTarget.querySelector<HTMLDetailsElement>("details[data-offers]");
+        if (details) details.open = false;
+      }}>
+      {children}
+    </div>
+  );
+}
+
 function Offers({ offers, about }: { offers?: StoreOfferSummary; about?: boolean }) {
   const saved = mostSaved(offers);
   if (!offers || !(saved > 0 || offers.ways_to_pay.emi.length > 0)) return <div className="h-4" />;
   return (
-    <details className="group">
-      <summary className="flex min-h-[44px] cursor-pointer items-center gap-1 pb-1 pl-[74px] pr-4 text-[14px] font-semibold text-save sm:pl-[78px]">
+    <details data-offers className="group">
+      <summary onClick={(e) => {
+        if (e.detail && window.matchMedia("(hover: hover) and (pointer: fine)").matches) e.preventDefault();
+      }} className="flex min-h-[44px] items-center gap-1 pb-1 pl-[74px] pr-4 text-[14px] font-semibold text-save sm:pl-[78px]">
         {saved > 0 ? `Save up to ${about ? "~" : ""}${formatINR(saved)} with offers` : "EMI plans"}
         <ChevronDown className="h-4 w-4 transition-transform duration-300 group-open:rotate-180" />
       </summary>
@@ -83,11 +121,12 @@ export function StoreRow({ store: s, offers, badges, isPick, pincode, i, vendors
 }) {
   const name = storeName(s);
   const gone = s.in_stock === false;
+  const dest = storeDestination(s.url, name, s.title, vendors[storeKey(s)]?.domain);
   const unsure = s.stock_confirmed === false;
   const fee = offers?.ways_to_pay.best.fee;
   const where = gone ? s.stock_note || "Out of stock" : unsure ? "Check stock" : known(s.eta_label) || (s.pincode_confirmed && pincode ? `Delivers to ${pincode}` : "In stock");
   return (
-    <div className="rise border-t border-border first:border-t-0" style={{ "--i": i } as React.CSSProperties}>
+    <OfferRow className="rise border-t border-border first:border-t-0" style={{ "--i": i } as React.CSSProperties}>
       <div className="flex items-center gap-3.5 px-4 pt-4 sm:px-5">
         <BrandMark name={name} url={s.url} size="lg" />
         <div className="min-w-0 flex-1">
@@ -110,10 +149,10 @@ export function StoreRow({ store: s, offers, badges, isPick, pincode, i, vendors
             {hasSeller(s) && <VendorBadge report={vendors[sellerKey(s)]} label="Seller" />}
           </div>
         </div>
-        <PriceLink url={s.url} name={name} price={s.listed_price} strong={isPick} muted={gone} />
+        <PriceLink url={dest.href} label={dest.label} name={name} price={s.listed_price} strong={isPick} muted={gone} />
       </div>
-      <Offers offers={offers} />
-    </div>
+      <Offers offers={offers && { ...offers, url: dest.href || "" }} />
+    </OfferRow>
   );
 }
 
@@ -141,11 +180,11 @@ export function OtherRow({ store: s, vendors = {}, offers }: { store: StoreRanki
     s.title_spec_conflict && "Page contradicts itself",
     s.in_stock === false && "Out of stock",
   ].filter(Boolean).slice(0, 2) as string[];
-  // Google's panel is the link for some shops; the vendor check finds the shop's own address, and so its logo
   const domain = vendors[storeKey(s)]?.domain;
-  const mark = onGoogle(s.url) ? (domain ? `https://${domain}` : undefined) : s.url;
+  const dest = storeDestination(s.url, name, s.title, domain);
+  const mark = dest.href;
   return (
-    <div className="border-t border-border first:border-t-0">
+    <OfferRow className="border-t border-border first:border-t-0">
       <div className="flex items-center gap-3.5 px-4 pt-3.5 sm:px-5">
       <BrandMark key={mark} name={name} url={mark} size="lg" />
       <div className="min-w-0 flex-1">
@@ -156,9 +195,9 @@ export function OtherRow({ store: s, vendors = {}, offers }: { store: StoreRanki
         </p>}
         <div className="mt-1.5 flex flex-wrap gap-1.5 empty:hidden">{s.photo_match && <PhotoTick />}<VendorBadge report={vendors[storeKey(s)]} /></div>
       </div>
-      <PriceLink url={s.url} name={name} price={priced ? s.listed_price : null} about={about} muted={!listed} />
+      <PriceLink url={dest.href} label={dest.label} name={name} price={priced ? s.listed_price : null} about={about} muted={!listed} />
       </div>
-      <Offers offers={priced && offers ? { ...offers, url: offers.url || s.url } : undefined} about={about} />
-    </div>
+      <Offers offers={priced && offers ? { ...offers, url: dest.href || "" } : undefined} about={about} />
+    </OfferRow>
   );
 }
