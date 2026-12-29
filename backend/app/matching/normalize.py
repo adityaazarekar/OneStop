@@ -202,6 +202,11 @@ def normalize_quantity(raw: str, attr_name: str = "") -> tuple[Decimal | None, s
 
     target_pint, symbol = _BASE_UNIT_TARGET[pint_unit]
 
+    # SI defines one kilogram as exactly 1000 grams, for every product category.
+    if pint_unit in ("gram", "kilogram"):
+        grams = _clean_decimal(num_raw * 1000 if pint_unit == "kilogram" else num_raw)
+        return grams, "g", f"{grams} g"
+
     # Digital storage: keep exact Decimal representation for 1000 vs 1024 checks
     if pint_unit == "terabyte":
         # Store canonical num in GB (1000-based decimal GB) and keep unit="GB"

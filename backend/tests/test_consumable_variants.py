@@ -207,6 +207,17 @@ def test_missing_pack_cannot_join_two_store_ids_by_title():
     assert _same_identity(title, six, title, six)
 
 
+@pytest.mark.parametrize("grams, kg", [
+    ("1", "0.001"), ("10", "0.01"), ("500", "0.5"), ("1000", "1"),
+    ("1500", "1.5"), ("2000", "2"), ("100,000", "100"), ("1,00,000", "100"),
+])
+def test_metric_weights_on_official_chocolate_jar(grams, kg):
+    source = page("SuperYou Pro Fermented Yeast Protein (Chocolate)", pack_size=f"{kg} kg")
+    other = page(f"Chocolate Fermented Yeast Protein - {grams} grams Jar")
+    other.url = "https://superyou.in/products/chocolate-protein-powder"
+    assert compare(source, other).bucket in ("exact_match", "lesser_known_store")
+
+
 def test_selected_blinkit_diet_coke_pack():
     name = "Coca-Cola Diet Coke Soft Drink"
     target = page(name, pack_size="6 x 200 ml")

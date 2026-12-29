@@ -1540,10 +1540,33 @@ async def discover_stores(
             await _evaluate_candidate(MAX_BROWSER_STORES, {**hit, "title": title, "_payload": page.model_copy(update={"title": title})},
                                       {"domain": shop, "label": store_label(hit["url"])})
 
+    async def _saved_pack_pages():
+        # A saved URL is a search lead only. Re-read its price and selected variant.
+        from sqlalchemy import func, select
+        from app.db.session import async_session_factory
+        from app.models.canonical_product import CanonicalProduct
+        from app.models.retailer_listing import RetailerListing
+
+        food = read_consumable(payload.title, payload.variant_specs)
+        if not clean_brand or not food or not food.total or food.unresolved:
+            return []
+        stmt = (select(CanonicalProduct.model_name, CanonicalProduct.variant_specs, RetailerListing.listing_url)
+                .join(RetailerListing, RetailerListing.canonical_product_id == CanonicalProduct.id)
+                .where(func.lower(CanonicalProduct.brand) == clean_brand.lower())
+                .order_by(RetailerListing.last_checked_at.desc()).limit(100))
+        async with async_session_factory() as session:
+            rows = (await session.execute(stmt)).all()
+        hits = [{"url": url, "title": title, "source": "saved_listing"} for title, specs, url in rows
+                if url and _is_candidate_shopping_url(url, current_domain)
+                and read_consumable(title, specs) == food]
+        _start(hits)
+        return hits
+
     searches = {
         asyncio.create_task(_source(c))
         for c in (
             _open_web(),
+            _saved_pack_pages(),
             run_direct_store_adapters(
                 payload, pincode=payload.pincode, exclude_domain=current_domain, qb=qb, on_hits=arrived.put_nowait),
             _search_by_name(),

@@ -15,7 +15,7 @@ _FOOD = re.compile(
     r"ice cream|biscuits?|cookies|snacks?|chips|milkshake|chocolate|cereal|juice|coffee|"
     r"milk|soda|drinks?|noodles|popcorn|curd|flavou?rs?)\b", re.I)
 _MEASURE = re.compile(
-    r"(?<![\w.])(?:(\d{1,3})\s*[x×*]\s*)?(\d{1,2},\d{3}|\d{1,7}(?:\.\d{1,4})?)\s*"
+    r"(?<![\w.,])(?:(\d{1,3})\s*[x×*]\s*)?(\d{1,2}(?:,\d{2})+,\d{3}|\d{1,3}(?:,\d{3})+|\d{1,7}(?:\.\d{1,4})?)\s*"
     r"(kgs?|kilograms?|g|gm|gms|grams?|mg|ml|l|ltr|litres?|liters?|oz)"
     r"(?:\s*[x×*]\s*(\d{1,3}))?(?!\w)", re.I)
 _COUNT = re.compile(

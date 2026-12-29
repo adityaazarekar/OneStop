@@ -267,9 +267,9 @@ def _confirmed_line(a, b, same_code: bool) -> bool:
         if host == "superyou.in" and re.search(r"\bsuperyou\s+pro\b", full):
             # Require the complete recipe name and selected flavour on both pages.
             pattern = r"\bfermented yeast protein\b"
-            if (first.flavour == "cold coffee" and re.search(pattern, full) and
-                    re.fullmatch(r"(?:superyou )?cold coffee fermented yeast protein(?: powder)?(?: jar)?",
-                                 " ".join(re.findall(r"[a-z]+", re.sub(r"\d+(?:\.\d+)?\s*(?:kg|g)\b", "", short))))):
+            if (re.search(pattern, full) and
+                    re.fullmatch(r"(?:superyou )?" + re.escape(first.flavour) + r" fermented yeast protein(?: powder)?(?: jar)?",
+                                 " ".join(re.findall(r"[a-z]+", re.sub(r"\d[\d,.]*\s*(?:kgs?|kilograms?|gms?|grams?|g)\b", "", short))))):
                 return True
     return False
 

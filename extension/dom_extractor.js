@@ -954,11 +954,13 @@
       // Some Blinkit layouts use a styled div instead of h1 and separate the MRP.
       var label = heading || data.title;
       var visible = (document.body.innerText || "").replace(/\s+/g, " ");
-      var start = visible.toLowerCase().indexOf(String(label || "").toLowerCase());
+      // The breadcrumb repeats the product name. Read the heading beside the purchase price.
+      var buyPanel = visible.split(/why shop|similar products|product details|add to cart/i)[0];
+      var start = buyPanel.toLowerCase().lastIndexOf(String(label || "").toLowerCase());
       if (label && start >= 0) {
-        var offer = visible.slice(start + label.length, start + label.length + 300)
+        var offer = buyPanel.slice(start + label.length, start + label.length + 300)
           .split(/why shop|similar products|product details|add to cart|you may also like/i)[0];
-        var pair = offer.match(/^\s*(\d{1,3}\s*[x×*]\s*\d+(?:\.\d+)?\s*(?:kg|g|ml|l))\s*(?:MRP\s*₹\s*[\d,]+\s*)?₹\s*([\d,]+(?:\.\d+)?)/i);
+        var pair = offer.match(/^\s*((?:\d{1,3}\s*[x×*]\s*)?\d[\d,]*(?:\.\d+)?\s*(?:kgs?|kilograms?|gms?|grams?|g|ml|l))\s*(?:MRP\s*₹\s*[\d,]+\s*)?₹\s*([\d,]+(?:\.\d+)?)/i);
         if (pair) {
           pack = pair[1];
           data.listed_price = parsePrice(pair[2]);
