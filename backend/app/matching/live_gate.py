@@ -21,6 +21,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from app.matching.comparator import decide
+from app.matching.consumables import read_consumable
 from app.matching.contracts import Attr, AttrDiff, AttrKind, Evidence, Source, VariantSpec, Verdict
 from app.matching.model_codes import colour_is_only_a_name
 from app.matching.normalize import normalize_gtin
@@ -62,6 +63,8 @@ _ATTR_LABELS = {
     "unit_size": "Quantity",
     "pack_qty": "Pack",
     "pack_config": "Pack",
+    "flavour": "Flavour",
+    "contents": "Combo contents",
     "condition": "Condition",
     "screen_size": "Screen",
     "mpn": "Model no.",
@@ -79,6 +82,15 @@ def shopper_specs(specs: dict[str, Any] | None, title: str | None) -> dict[str, 
     from app.services.product_matcher import _guess_category
 
     out = dict(specs or {})
+    food = read_consumable(title, out)
+    if food:
+        out["consumable"] = {
+            "flavour": food.flavour if "flavour" not in food.unresolved else "",
+            "pack": food.pack if not {"unit_size", "pack_qty", "contents"}.intersection(food.unresolved) else "",
+            "contents": food.contents if not re.search(r"\d", food.contents) else "",
+            "count": food.count,
+            "unresolved": list(food.unresolved),
+        }
     chosen = dict(out.get("selected_attrs") or {})
     if not (chosen.get("color") or {}).get("value") and colour_is_only_a_name(title or "", str(out.get("color") or "")):
         out.pop("color")
@@ -237,6 +249,31 @@ def _barcodes(src: VariantSpec, cand: VariantSpec, source_payload: Any, cand_pay
     return bool(a and a == b), bool(src.gtin and cand.gtin and src.gtin != cand.gtin)
 
 
+def _confirmed_line(a, b, same_code: bool) -> bool:
+    """A brand may omit its line name in the heading of its own product page."""
+    from app.matching.consumables import read_consumable
+
+    left, right = (str(getattr(p, "title", "") or "").lower() for p in (a, b))
+    if re.search(r"\b(?:standard|basic|lite|mini|max|ultra|plus|regular)\b", left + " " + right):
+        return False
+    first = read_consumable(left, getattr(a, "variant_specs", None))
+    second = read_consumable(right, getattr(b, "variant_specs", None))
+    if not first or first != second or first.unresolved or not first.total or not first.flavour:
+        return False
+    if same_code:
+        return True
+    for full, short, listing in ((left, right, b), (right, left, a)):
+        host = (urlparse(str(getattr(listing, "url", ""))).hostname or "").removeprefix("www.")
+        if host == "superyou.in" and re.search(r"\bsuperyou\s+pro\b", full):
+            # Require the complete recipe name and selected flavour on both pages.
+            pattern = r"\bfermented yeast protein\b"
+            if (first.flavour == "cold coffee" and re.search(pattern, full) and
+                    re.fullmatch(r"(?:superyou )?cold coffee fermented yeast protein(?: powder)?(?: jar)?",
+                                 " ".join(re.findall(r"[a-z]+", re.sub(r"\d+(?:\.\d+)?\s*(?:kg|g)\b", "", short))))):
+                return True
+    return False
+
+
 def gate_live_candidate(
     source_payload: Any,
     cand_payload: Any,
@@ -258,6 +295,28 @@ def gate_live_candidate(
     # Identity is the legacy matcher's job; compare attributes only.
     neutral = {"brand": None, "product_type": None, "core_model": "x"}
     same_barcode, other_barcode = _barcodes(src, cand, source_payload, cand_payload)
+    mpns = [re.sub(r"[\s-]", "", str(s.mpn or "")).upper() for s in (src, cand)]
+    brands = [re.sub(r"\W", "", str(getattr(p, "brand", "") or "")).lower() for p in (source_payload, cand_payload)]
+    shared_maker = brands[0] == brands[1] and brands[0] not in ("", "unknown", "generic")
+    comparable = shared_maker and all(re.fullmatch(r"(?=.*[A-Z])(?=.*\d)[A-Z0-9]{6,40}", m) for m in mpns)
+    if comparable and mpns[0] != mpns[1]:
+        return GateResult("variant_mismatch", ["Manufacturer product codes differ"], ["mpn_differs"])
+    if comparable:
+        legacy_badges = [badge for badge in legacy_badges if badge.casefold() != f"{cand.mpn} mpn".casefold()]
+        if legacy_bucket == "variant_mismatch" and not legacy_badges and same_barcode:
+            legacy_bucket = "exact_match"
+        for spec in (src, cand):
+            if "mpn" in spec.attrs:
+                spec.attrs["mpn"] = spec.attrs["mpn"].model_copy(update={"norm": mpns[0]})
+    line_verified = False
+    if legacy_bucket == "variant_mismatch" and legacy_badges == ["Standard (Not Pro)"] and not other_barcode:
+        if _confirmed_line(source_payload, cand_payload, same_barcode or comparable):
+            line_verified = True
+            legacy_bucket = "lesser_known_store" if urlparse(str(getattr(cand_payload, "url", ""))).hostname in ("superyou.in", "www.superyou.in") else "exact_match"
+            legacy_badges = []
+        else:
+            legacy_bucket = "unverified"
+            legacy_badges = ["Pro version unconfirmed"]
     if other_barcode:
         neutral["gtin"] = None
     src = src.model_copy(update=neutral)
@@ -286,7 +345,7 @@ def gate_live_candidate(
     reasons = list(dec.reasons)
     if same_barcode and not mismatches and not gtin_conflict and "pack_config_differs" not in dec.reasons:
         # A refurbished unit keeps the barcode of the new one, so condition still has to be stated
-        unknowns = [d for d in unknowns if d.name == "condition"]
+        unknowns = [d for d in unknowns if d.name in ("condition", "flavour", "contents", "unit_size", "pack_qty")]
         reasons.append("same_barcode")
         if legacy_bucket == "unverified" and not legacy_badges and not unknowns:
             legacy_bucket = "exact_match"
@@ -306,6 +365,8 @@ def gate_live_candidate(
     if _BUCKET_RANK.get(legacy_bucket, 0) > _BUCKET_RANK.get(bucket, 0):
         bucket = legacy_bucket
 
+    if line_verified and bucket in ("exact_match", "lesser_known_store"):
+        reasons.append("confirmed_product_line")
     badges = list(legacy_badges)
     for d in mismatches + unknowns:
         b = _badge(d)
@@ -346,7 +407,7 @@ def _by_shelf(src: VariantSpec, cand: VariantSpec, source_payload: Any, cand_pay
     src, cand = _size_as_quantity(src), _size_as_quantity(cand)
     if shelf not in ("grocery", "beauty"):
         return src, cand
-    drop = {"condition", "pack_qty"} - set(cand.attrs)
+    drop = {"condition"} - set(cand.attrs)
     if shelf == "beauty" and "color" not in src.attrs:
         cand = cand.model_copy(update={"attrs": {k: a for k, a in cand.attrs.items() if k != "color"}})
     if shelf == "grocery":  # "Tata Tea Gold" and "Black Tea" name no colour

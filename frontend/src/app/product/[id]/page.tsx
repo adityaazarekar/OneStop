@@ -519,12 +519,19 @@ export default function ProductDecisionPage({ params }: PageProps) {
   const readAt = readTime?.toLocaleString("en-IN", { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" });
   const isOld = !!readTime && Date.now() - readTime.getTime() > 6 * 3600_000;
   const specs = product.variant_specs || {};
+  const food = specs.consumable;
   const gb = (v: unknown) => (Number(v) >= 1024 && Number(v) % 1024 === 0 ? `${Number(v) / 1024} TB` : `${v} GB`);
   const specChips = [
-    specs.color,
+    !food && specs.color,
+    food?.flavour && `Flavour · ${food.flavour}`,
+    food?.contents && `Combo · ${food.contents}`,
+    food?.pack,
+    food?.count && (food.count === 1 || !food.pack) && `Pack of ${food.count}`,
+    food?.unresolved?.includes("flavour") && "Flavour unconfirmed",
+    food?.unresolved?.some((key: string) => key !== "flavour") && "Pack details unconfirmed",
     specs.ram_gb && `${gb(specs.ram_gb)} RAM`,
     specs.storage_gb && `${gb(specs.storage_gb)} storage`,
-    specs.size && !/\d\s*[GT]B/i.test(String(specs.size)) && `Size ${specs.size}`,
+    !food && specs.size && !/\d\s*[GT]B/i.test(String(specs.size)) && `Size ${specs.size}`,
   ].filter(Boolean) as string[];
   const imageUrl = specs.image_url || liveStores.find((s) => isExact(s) && s.image_url?.startsWith("https://"))?.image_url;
 

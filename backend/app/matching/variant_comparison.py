@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 
 from app.matching.model_codes import colour_is_only_a_name, relation, same_line_and_number, size_first_codes, without_named_colours
 from app.matching.contracts import Verdict
+from app.matching.consumables import base_name, read_consumable
 from app.matching.spec_builder import build_variant_spec, is_memory_text
 from app.schemas.extraction import ClientPayload, CompetitorQuote
 from app.services.product_identity import extract_model_codes, model_codes_match, sibling_model_tier
@@ -170,6 +171,8 @@ def _extract_marketing_colour(title: str, specs: dict[str, Any] | None = None) -
 
 
 def _extract_core_model_and_series(title: str, brand: str) -> tuple[str, str | None]:
+    if read_consumable(title):
+        title = base_name(title)
     head = re.split(r"\s*[|(\[,]\s*|\s+[-–—]\s+", (title or "").strip())[0].strip()
     if brand:
         head_no_brand = re.sub(rf"^\s*{re.escape(brand)}\s*", "", head, flags=re.I).strip()
@@ -494,6 +497,14 @@ def enrich_candidate_quote_comparison(
     differs = any(" instead of " in c or c.startswith("Different model") for c in merged_chips)
     for b in quote.variant_diff_badges:
         b_low = b.lower()
+        if b_low.startswith("pack of ") and any(c.startswith("Pack:") for c in quote.variant_diff_badges):
+            continue
+        if b_low.endswith(" flavour") and any(c.startswith("Flavour:") for c in quote.variant_diff_badges):
+            continue
+        if b.startswith(("Flavour", "Combo contents", "Quantity:", "Pack:")):
+            if b not in merged_chips:
+                merged_chips.insert(0, b)
+            continue
         if b_low.endswith(" dimension cm"):  # the screen comparison above already covers it
             continue
         if b_low.endswith(" model") and any(c.startswith("Different model") for c in merged_chips):

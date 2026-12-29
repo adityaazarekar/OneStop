@@ -166,8 +166,11 @@ async def _process_competitor_quotes(
         extract_variant_specs_from_title,
     )
 
+    from app.matching.consumables import read_consumable
+
     valid_snaps: list[ListingSnapshot] = []
     existing_specs = dict(canonical_product.variant_specs or {})
+    selected_pack = read_consumable(existing_specs.get("full_title") or canonical_product.model_name, existing_specs)
     title_specs = extract_variant_specs_from_title(
         f"{canonical_product.brand or ''} {canonical_product.model_name or ''}"
     )
@@ -191,8 +194,14 @@ async def _process_competitor_quotes(
             if gate.bucket not in ("exact_match", "lesser_known_store"):
                 continue
 
-        # Upsert listing
+        # Store search must never overwrite the offer the shopper actually selected.
         retailer_clean = (q.retailer or "generic")[:20]
+        if source_payload and retailer_clean.casefold() == source_payload.retailer.casefold():
+            continue
+        if selected_pack:
+            offer_pack = read_consumable(q.title, {"shelf": "grocery"})
+            if not selected_pack.total or selected_pack.unresolved or offer_pack != selected_pack:
+                continue
         sku = q.sku if q.sku not in PLACEHOLDER_SKUS else f"CQ-{retailer_clean}-{hashlib.sha1(q.url.encode()).hexdigest()[:16]}"
         sku = sku[:100]
         stmt = select(RetailerListing).where(
@@ -1372,10 +1381,10 @@ async def get_product_details(
     return {
         "id": str(product.id),
         "brand": product.brand,
-        "model_name": product.model_name,
+        "model_name": (product.variant_specs or {}).get("full_title") or product.model_name,
         "mpn_or_ean": product.mpn_or_ean,
         "category": product.category,
-        "variant_specs": shopper_specs(product.variant_specs, product.model_name),
+        "variant_specs": shopper_specs(product.variant_specs, (product.variant_specs or {}).get("full_title") or product.model_name),
         "created_at": str(product.created_at),
         "listings": [
             {

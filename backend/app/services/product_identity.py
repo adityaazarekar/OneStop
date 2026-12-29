@@ -27,6 +27,7 @@ from pydantic import BaseModel, Field
 from rapidfuzz import fuzz
 
 from app.config import settings
+from app.matching.consumables import base_name, read_consumable
 from app.matching.model_codes import as_written, codes_from_short_form, relation, size_first_codes, tier_text, without_apertures
 
 logger = logging.getLogger(__name__)
@@ -76,6 +77,7 @@ _SPLIT_MODEL_CODE_RE = re.compile(
 )
 
 _INTERNAL_SPEC_KEYS = {
+    "full_title",
     "extraction_tier",
     "shopify_variant_id",
     "is_quick_commerce",
@@ -401,6 +403,20 @@ def _induce_open_vocab_attributes(title: str, specs: dict[str, Any] | None = Non
             if seg_low not in _SYNTACTIC_STOPWORDS:
                 attrs.setdefault("variant_option", seg_low)
 
+    food = read_consumable(t, specs)
+    if food:
+        # Canonical values prevent a nutrition claim or a spelling of "combo" from
+        # overruling the per-item quantity and flavour comparison.
+        for key in ("net_weight_or_volume", "net_quantity", "pack_count", "pack_qty", "flavor", "flavour"):
+            attrs.pop(key, None)
+        if food.quantity:
+            attrs["net_weight_or_volume"] = food.quantity.replace(" ", "")
+        if food.count:
+            attrs["pack_count"] = f"pack of {food.count}"
+        if food.flavour:
+            attrs["flavour"] = food.flavour
+        if food.contents:
+            attrs["contents"] = food.contents
     return attrs
 
 
@@ -453,12 +469,13 @@ def induce_product_identity_sync(
     Works across any product category on Earth without hardcoded variant dictionaries.
     """
     clean_brand = _induce_brand_open_vocab(brand, title, url)
-    product_type, is_relational, base_clause = _induce_object_head_and_relational_target(title, clean_brand)
+    identity_title = base_name(title) if read_consumable(title, specs) else title
+    product_type, is_relational, base_clause = _induce_object_head_and_relational_target(identity_title, clean_brand)
     if is_relational and not product_type.startswith("accessory_or_part:"):
         product_type = f"accessory_or_part:{product_type}"
 
     attrs = _induce_open_vocab_attributes(title, specs=specs, brand=clean_brand)
-    core_query = _build_core_model_query(title, clean_brand, base_clause)
+    core_query = _build_core_model_query(identity_title, clean_brand, base_clause)
     qc_eligible = _infer_quick_commerce_eligibility(title, listed_price, attrs)
 
     return CanonicalProductIdentity(
@@ -562,6 +579,8 @@ def _extract_core_alphanumeric_model_codes(text: str) -> set[str]:
     Extract alphanumeric model identifiers (e.g., 'k2', 'k8', '17', '16', 's25', 'xm5', '40', 'v15')
     after removing measurement tokens ('256gb', '500g', '5l', '55 inch', '10%').
     """
+    if read_consumable(text):
+        text = base_name(text)
     stripped = _MEASUREMENT_TOKEN_RE.sub(" ", text or "")
     stripped = _PACK_COUNT_RE.sub(" ", stripped)
     stripped = _SIZE_SYSTEM_RE.sub(" ", stripped)

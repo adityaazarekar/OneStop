@@ -295,6 +295,11 @@ class AmazonInScraper(BaseScraper):
     def _extract_specs(self, tree) -> dict:
         specs: dict = {}
         selected_attrs: dict = {}
+        flavour = tree.css_first("#inline-twister-expanded-dimension-text-flavor_name, #variation_flavor_name .selection, tr.po-flavor td.a-span9")
+        if flavour:
+            value = flavour.text(strip=True)
+            selected_attrs["flavour"] = {"value": None if value.lower().startswith("select") else value,
+                                         "source": "dom_selected", "span": value}
 
         for sel in (
             "#inline-twister-expanded-dimension-text-color_name",

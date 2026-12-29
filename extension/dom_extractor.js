@@ -239,10 +239,15 @@
     return null;
   }
 
-  // "450 g" or "3.2 kg" next to the heading. A network name (5G) and a memory size are not quantities.
+  // Keep the complete selected pack. A list of other available sizes is ambiguous.
   function nearbyPack() {
-    var m = textFromTitle(700).match(/(?:^|[\s(,|x×])((?:\d+\s*[x×]\s*)?\d+(?:\.\d+)?)\s*(kg|kgs|gm|gms|g|ml|ltr|litres?|liters?|l)(?=[\s),.|\n]|$)/i);
-    return m && !(m[2] === "G" && /^[2-6]$/.test(m[1])) ? m[1] + " " + m[2].toLowerCase() : null;
+    var chosen = txt("[data-testid*='pack'][aria-selected='true'], [data-testid*='size'][aria-checked='true'], [data-testid='product-unit'], [data-testid='pdp-product-quantity']");
+    if (chosen && chosen.length < 90 && /(?:\d\s*(?:kg|gms?|g|ml|ltr|l)\b|\b(?:pack|set|combo) of \d+|\b\d+[- ]pack\b)/i.test(chosen)) return chosen;
+    var lines = textFromTitle(700).split(/\n|₹/).slice(0, 10);
+    var packs = lines.map(function (line) { return line.trim(); }).filter(function (line) {
+      return /^(?:(?:net (?:weight|quantity)|size|unit)\s*:?\s*)?(?:\d+\s*[x×*]\s*)?\d+(?:\.\d+)?\s*(?:kgs?|gms?|grams?|g|ml|ltr|litres?|liters?|l)(?:\s*(?:[x×*]\s*\d+|\(?pack of \d+\)?|\+\s*\d+\s*(?:kg|g|ml|l)))?$/i.test(line);
+    });
+    return new Set(packs).size === 1 ? packs[0] : null;
   }
 
   // ─── Reviews on this page (what buyers wrote; names are never collected) ───
@@ -877,14 +882,26 @@
     if (!sellingPrice || sellingPrice <= 0 || !text) return null;
     var s = String(text);
     if (/\b\d+\s*(?:GB|TB)\b/i.test(s)) return null; // a phone or laptop: "5G" is its network, "1.4 kg" its own weight
-    var m = s.match(/\b(?![2-6]G\b)(\d+(?:\.\d+)?)\s*(kg|kilograms?|g|gm|gms|grams?|l|ltr|litres?|liters?|ml)\b/i);
+    s = s.replace(/(\d),(?=\d{3}\b)/g, "$1").replace(/\b\d+(?:\.\d+)?\s*(?:mg|g|gm)\s+(?:of\s+)?(?:protein|bcaas?|carbs?|sugar|fat)\b/gi, " ");
+    var m = s.match(/(?:^|[^\w.]|\d[x×*])(?![2-6]G\b)(\d+(?:\.\d+)?)\s*(kg|kilograms?|g|gm|gms|grams?|l|ltr|litres?|liters?|ml)(?=\b|x\d)/i);
     if (m) {
       var qty = parseFloat(m[1]);
       var u = m[2].toLowerCase();
-      var many = s.slice(0, m.index).match(/(\d{1,2})\s*[x×]\s*$/i);
+      var end = m.index + m[0].length;
+      var many = s.slice(0, end).match(/(\d{1,3})\s*[x×*]\s*\d+(?:\.\d+)?\s*[a-z]+$/i)
+        || s.slice(end).match(/^\s*[x×*]\s*(\d{1,3})\b/i)
+        || s.match(/\b(?:pack|combo|set) of (\d{1,3})\b/i);
+      // Only total identical units here. The server compares named or mixed contents.
+      var tail = s.slice(end);
+      if (/^\s*\+/.test(tail)) {
+        var second = tail.match(/^\s*\+\s*(\d+(?:\.\d+)?)\s*([a-z]+)\b/i);
+        if (!second || parseFloat(second[1]) !== qty || second[2].toLowerCase() !== u ||
+            tail.slice(second[0].length).includes("+") || (many && many[1] !== "2")) return null;
+        many = [null, "2"];
+      }
       if (many) {
-        qty = qty * parseInt(many[1], 10); // "4 x 70 g" is 280 g
-        m = [m[0], String(qty), m[2]];
+        qty = qty * parseInt(many[1], 10);
+        m[1] = many[1] + " x " + m[1];
       }
       if (qty > 0) {
         if (u.indexOf("k") === 0) {
@@ -921,13 +938,42 @@
     var bodyHead = ((document.body && (document.body.innerText || document.body.textContent)) || "").replace(/\s+/g, " ").substring(0, 15000);
     var etaM = bodyHead.match(/\b(\d{1,2}\s*(?:mins?|minutes?))\b/i);
     var eta = etaM ? etaM[1].toLowerCase() : "";
-    var packEl = txt("[data-testid*='pack'], [class*='unit'], [class*='weight'], [class*='pack-size']");
-    var up = computeUnitPrice(data.listed_price, data.title) || computeUnitPrice(data.listed_price, nearbyPack()) || computeUnitPrice(data.listed_price, packEl);
+    var pack = nearbyPack();
+    // Blinkit's page can also contain the price of a single bottle in recommendations.
+    if (retailer === "blinkit") {
+      var heading = txt("h1");
+      var panel = textFromTitle(900).split(/why shop|similar products|product details|add to cart/i)[0];
+      var selected = panel.match(/(?:^|\s)(\d{1,3}\s*[x×*]\s*\d+(?:\.\d+)?\s*(?:kg|g|ml|l))\s*₹\s*([\d,]+(?:\.\d+)?)/i);
+      if (selected && heading && panel.indexOf("₹") === selected.index + selected[0].indexOf("₹")) {
+        pack = selected[1];
+        data.listed_price = parsePrice(selected[2]);
+        data.title = heading;
+      } else if (heading && panel.includes("₹")) {
+        data.listed_price = visiblePrice() || data.listed_price;
+      }
+      // Some Blinkit layouts use a styled div instead of h1 and separate the MRP.
+      var label = heading || data.title;
+      var visible = (document.body.innerText || "").replace(/\s+/g, " ");
+      var start = visible.toLowerCase().indexOf(String(label || "").toLowerCase());
+      if (label && start >= 0) {
+        var offer = visible.slice(start + label.length, start + label.length + 300)
+          .split(/why shop|similar products|product details|add to cart|you may also like/i)[0];
+        var pair = offer.match(/^\s*(\d{1,3}\s*[x×*]\s*\d+(?:\.\d+)?\s*(?:kg|g|ml|l))\s*(?:MRP\s*₹\s*[\d,]+\s*)?₹\s*([\d,]+(?:\.\d+)?)/i);
+        if (pair) {
+          pack = pair[1];
+          data.listed_price = parsePrice(pair[2]);
+        }
+      }
+      var productId = location.pathname.match(/\/prid\/(\d+)/);
+      if (productId) data.sku = productId[1];
+    }
+    var up = computeUnitPrice(data.listed_price, pack || data.title);
     data.variant_specs = data.variant_specs || {};
     data.variant_specs.is_quick_commerce = true;
     data.variant_specs.eta = eta;
+    if (pack) data.variant_specs.pack_size = pack;
     if (up) {
-      data.variant_specs.pack_size = up.pack_size;
+      data.variant_specs.pack_size = pack || up.pack_size;
       data.variant_specs.unit_price_inr = up.unit_price_inr;
       data.variant_specs.unit_price_label = up.unit_price_label;
     }
@@ -1369,7 +1415,7 @@
     }] : [];
 
     return {
-      title: title.replace(/\s+/g, " ").trim().substring(0, 300),
+      title: title.replace(/\s+/g, " ").trim(),
       sku: String(sku).substring(0, 64),
       brand: brand,
       listed_price: listedPrice,
@@ -1443,6 +1489,14 @@
         selected.color = { value: null, source: "unknown", span: null };
       }
 
+      var azFlavour = txt("#inline-twister-expanded-dimension-text-flavor_name") ||
+        txt("#variation_flavor_name .selection") || txt("tr.po-flavor td.a-span9");
+      if (azFlavour && !isUnselectedPlaceholder(azFlavour) && !/^select/i.test(azFlavour)) {
+        selected.flavour = { value: azFlavour, source: "dom_selected", span: azFlavour };
+        specs.flavour = azFlavour;
+      } else if (qs("#variation_flavor_name, #inline-twister-row-flavor_name")) {
+        selected.flavour = { value: null, source: "unknown", span: null };
+      }
       var azSize =
         txt("#inline-twister-expanded-dimension-text-size_name") ||
         txt("#variation_size_name .selection") ||
@@ -1489,7 +1543,12 @@
           var k = cells[0].textContent.replace(/\s+/g, " ").trim().toLowerCase();
           var v = cells[1].textContent.replace(/\s+/g, " ").trim();
           if (!v) return;
-          if ((k === "color" || k === "brand color") && !selected.color) {
+          if (k === "flavor" || k === "flavour") {
+            specs.flavour = v;
+            selected.flavour = { value: v, source: "dom_selected", span: v };
+          } else if (k === "net quantity" || k === "pack of" || k === "net weight") {
+            specs[k.replace(" ", "_")] = v;
+          } else if ((k === "color" || k === "brand color") && !selected.color) {
             specs.color = v;
             selected.color = { value: v, source: "dom_selected", span: v };
           } else if ((k === "internal storage" || k === "rom") && !selected.storage) {
@@ -1562,6 +1621,22 @@
     }
 
     data.variant_specs = data.variant_specs || {};
+    var mainProduct = getJsonLd();
+    if (mainProduct && data.title && String(mainProduct.name || "").toLowerCase().trim() === data.title.toLowerCase().trim()) {
+      var code = mainProduct.gtin || mainProduct.gtin13 || mainProduct.gtin12 || mainProduct.gtin14 || mainProduct.gtin8;
+      if (code) data.variant_specs.gtin = String(code);
+      if (mainProduct.mpn) data.variant_specs.mpn = String(mainProduct.mpn);
+    }
+    var heading = txt("h1");
+    if (heading && data.title && heading.length > data.title.length &&
+        heading.toLowerCase().startsWith(data.title.toLowerCase()) &&
+        /\b(?:whey|protein|toothpaste|flavou?r|combo|pack of)\b/i.test(heading)) {
+      data.title = heading;
+    }
+    if (!data.variant_specs.pack_size) {
+      var pack = nearbyPack();
+      if (pack) data.variant_specs.pack_size = pack;
+    }
     var selSpecs = extractSelectedVariantAttrs(retailer, data.title);
     Object.keys(selSpecs).forEach(function (k) {
       if (selSpecs[k] !== undefined) {
@@ -1578,7 +1653,7 @@
     }
     var up = computeUnitPrice(data.listed_price, data.title);
     if (up && data.variant_specs && !data.variant_specs.unit_price_label) {
-      data.variant_specs.pack_size = up.pack_size;
+      data.variant_specs.pack_size = data.variant_specs.pack_size || up.pack_size;
       data.variant_specs.unit_price_inr = up.unit_price_inr;
       data.variant_specs.unit_price_label = up.unit_price_label;
     }

@@ -734,7 +734,8 @@
 
   // Stores swap colour and storage in place, sometimes after the address has already changed. Read the page
   // again when its title, price or stock differs from what we last sent, so an old price never stays on the button.
-  const pageSignature = (p) => (p ? [p.title, p.listed_price, p.in_stock, p.sku].join("|") : "");
+  const pageSignature = (p) => (p ? [p.title, p.listed_price, p.in_stock, p.sku,
+    p.variant_specs?.pack_size, p.variant_specs?.flavour, p.variant_specs?.selected_attrs?.size?.value].join("|") : "");
   let mutTimer = null;
   let lastRead = 0;
   const observer = new MutationObserver(() => {

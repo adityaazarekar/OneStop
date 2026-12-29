@@ -23,6 +23,7 @@ from urllib.parse import quote, quote_plus, urljoin, urlparse
 from selectolax.lexbor import LexborHTMLParser as HTMLParser
 
 from app.fetch.guards import server_fetch_refusal
+from app.matching.consumables import read_consumable
 from app.fetch.robots import RobotsDisallowedError, SitePausedError, ensure_allowed
 from app.services.rate_guard import note_refusal
 from app.schemas.extraction import ClientPayload, ProductCard, StoreCheckStatus, StoreTerminalStatus
@@ -208,17 +209,23 @@ def build_query_bundle(payload: ClientPayload, card: ProductCard | None = None) 
     color = _extract_color_hint(title, specs)
 
     spec_tokens: list[str] = []
-    if ram:
+    food = read_consumable(title, specs)
+    if food:
+        if food.contents:
+            core = title
+        spec_tokens.extend(v for v in (food.flavour, food.pack) if v and not food.contents)
+        color = None
+    elif ram:
         spec_tokens.append(f"{ram}GB")
-    if storage:
+    if storage and not food:
         spec_tokens.append(f"{storage // 1024}TB" if int(storage) >= 1024 and int(storage) % 1024 == 0 else f"{storage}GB")
     elif tonnage:
         spec_tokens.append(f"{tonnage:g} Ton")
     elif screen:
         spec_tokens.append(f"{screen:g} inch")
-    elif size:
+    elif size and not food:
         spec_tokens.append(str(size))
-    elif quantity := _QUANTITY_RE.search(title):
+    elif not food and (quantity := _QUANTITY_RE.search(title)):
         spec_tokens.append(quantity.group(0))
     spec_tokens = [t for t in spec_tokens if t.lower() not in core.lower()]
 
@@ -244,7 +251,9 @@ def build_query_bundle(payload: ClientPayload, card: ProductCard | None = None) 
 
     is_acc = identity.product_type.startswith("accessory_or_part:") or bool(_ACCESSORY_TITLE_RE.search(title))
     guess = _guess_category(f"{core} {title}")
-    if card and card.category:
+    if food:
+        cat = "grocery"
+    elif card and card.category:
         # The card knows the kind of store; the title words may know the shelf
         cat = guess if card.category == "electronics" else card.category
     elif payload.retailer in _DELIVERY_APPS and guess == "electronics":  # "electronics" is the guess when no word helps

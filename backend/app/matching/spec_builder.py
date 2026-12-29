@@ -20,6 +20,7 @@ from urllib.parse import parse_qs, urlparse
 
 from selectolax.lexbor import LexborHTMLParser
 
+from app.matching.consumables import read_consumable
 from app.matching.contracts import (
     Attr,
     AttrKind,
@@ -150,6 +151,8 @@ def _build_typed_attr(
         attr_name = "screen_size" if key.startswith("screen") else "unit_size"
         return Attr(name=attr_name, kind=AttrKind.QUANTITY, raw=q_in, norm=norm, num=num, unit=unit, evidence=ev)
 
+    if key == "net_quantity" and normalize_quantity(cleaned)[0] is not None:
+        return _build_typed_attr("unit_size", cleaned, source, span)
     if key in ("pack_qty", "pack_count", "pieces", "count", "net_quantity"):
         m = re.search(r"\b(\d+)\b", cleaned)
         num_val = Decimal(m.group(1)) if m else None
@@ -163,6 +166,10 @@ def _build_typed_attr(
     if key == "size":
         sys_code, num_val, norm_val = normalize_size(cleaned)
         return Attr(name="size", kind=AttrKind.SIZE, raw=cleaned, norm=norm_val, num=num_val, unit=sys_code, evidence=ev)
+
+    if key in ("flavor", "flavour", "contents"):
+        key = "flavour" if key == "flavor" else key
+        return Attr(name=key, kind=AttrKind.ENUM, raw=cleaned, norm=cleaned.casefold(), evidence=ev)
 
     if key in ("condition", "connectivity", "edition", "region"):
         norm_val = normalize_condition(cleaned) if key == "condition" else cleaned.casefold()
@@ -207,6 +214,14 @@ def extract_selected_variant_from_html(
                 _add(_build_typed_attr(attr_name, qparams[p_key][0], Source.URL_PARAM, span=f"{p_key}={qparams[p_key][0]}"))
 
     # ── 2. Amazon Selected Twister & Product Overview (Source.DOM_SELECTED) ──
+    flavour = tree.css_first("#inline-twister-expanded-dimension-text-flavor_name, #variation_flavor_name .selection, tr.po-flavor td.a-span9")
+    if flavour:
+        value = flavour.text(strip=True)
+        if value and not value.lower().startswith("select"):
+            _add(_build_typed_attr("flavour", value, Source.DOM_SELECTED))
+        else:
+            unselected_dimensions.add("flavour")
+
     az_color_selectors = [
         "#inline-twister-expanded-dimension-text-color_name",
         "#variation_color_name .selection",
@@ -287,7 +302,9 @@ def extract_selected_variant_from_html(
                 _add(_build_typed_attr("ram", v, Source.DOM_SELECTED, span=v))
             elif k in ("model number", "part number", "item model number"):
                 _add(_build_typed_attr("mpn", v, Source.DOM_SELECTED, span=v))
-            elif k in ("net quantity", "pack of", "number of items"):
+            elif k in ("flavor", "flavour", "net quantity", "net weight"):
+                _add(_build_typed_attr(k.replace(" ", "_"), v, Source.DOM_SELECTED, span=v))
+            elif k in ("pack of", "number of items"):
                 _add(_build_typed_attr("pack_qty", v, Source.DOM_SELECTED, span=v))
 
     # Flipkart window.__INITIAL_STATE__ hydration subtitle (e.g. "Black, 128 GB")
@@ -550,6 +567,28 @@ def build_variant_spec(
         if existing is None or existing.evidence.source == Source.TITLE_PARSE:
             kind = AttrKind.COLOR if dim == "color" else (AttrKind.SIZE if dim == "size" else AttrKind.QUANTITY)
             final_attrs[dim] = _make_unknown_attr(dim, kind, source=Source.DOM_SELECTED)
+
+    # Read the entire name and selected size together. A serving claim is not a pack weight.
+    facts = dict(vspecs)
+    if html:
+        for key in ("flavour", "pack_qty", "unit_size", "size"):
+            if key in html_cands:
+                facts.setdefault(key, select_highest_precedence_attr(html_cands[key]).raw)
+    food = read_consumable(payload.title, facts)
+    if food:
+        if (size := final_attrs.get("size")) and (parse_pack_and_quantity(size.raw or "")
+                                                  or re.search(r"\d\s*(?:kg|g|ml|l)x\d", size.raw or "", re.I)):
+            final_attrs.pop("size")
+        final_attrs.pop("flavor", None)
+        for key, value in (("pack_qty", food.count), ("unit_size", food.quantity),
+                           ("flavour", food.flavour), ("contents", food.contents)):
+            previous = final_attrs.pop(key, None)
+            if value:
+                source = previous.evidence.source if previous else Source.TITLE_PARSE
+                final_attrs[key] = _build_typed_attr(key, str(value), source, span=payload.title)
+        for key in set(food.unresolved) | (unselected_dims & {"flavour", "pack_qty", "unit_size"}):
+            kind = {"unit_size": AttrKind.QUANTITY, "pack_qty": AttrKind.COUNT}.get(key, AttrKind.ENUM)
+            final_attrs[key] = _make_unknown_attr(key, kind, Source.TITLE_PARSE)
 
     gtin = normalize_gtin(vspecs.get("gtin") or vspecs.get("gtin13") or vspecs.get("ean"))
     mpn = str(vspecs.get("mpn") or vspecs.get("model_number") or "").strip() or None

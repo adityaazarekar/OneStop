@@ -14,6 +14,7 @@ import re
 import uuid
 from datetime import datetime, timezone
 
+from app.matching.consumables import read_consumable
 from app.matching.model_codes import relation, tier_text, without_apertures
 from rapidfuzz import fuzz
 from sqlalchemy import select, text
@@ -342,7 +343,15 @@ def extract_variant_specs_from_title(title: str) -> dict:
     vol_m = re.search(r"\b(?![345]G\b)(\d+(?:\.\d+)?)\s*(kg|kilograms?|g|gm|gms|grams?|l|ltr|litres?|liters?|ml)\b", title, re.I)
     if vol_m and vol_m.group(2)[0] in "kKgG" and ("ram_gb" in specs or "storage_gb" in specs):
         vol_m = None  # "1.38 kg" is what the laptop itself weighs
-    if vol_m:
+    food = read_consumable(title)
+    if food:
+        if food.quantity:
+            specs["volume"] = food.quantity.replace(" ", "")
+        if food.count and food.count > 1:
+            specs["pack_qty"] = food.count
+        if food.flavour:
+            specs["flavour"] = food.flavour
+    elif vol_m:
         qty = float(vol_m.group(1))
         u = vol_m.group(2).lower()
         if u.startswith("k"):
@@ -417,7 +426,7 @@ def _variant_specs_match(incoming: dict, existing: dict, category: str = "electr
 # Attributes that must be equal, or absent on both sides, before a title joins a saved product.
 IDENTITY_SPEC_KEYS = (
     "ram_gb", "storage_gb", "size", "screen_size_inches", "volume", "tonnage",
-    "color", "colour", "pack", "pack_size", "pack_quantity",
+    "color", "colour", "pack", "pack_size", "pack_quantity", "pack_qty", "flavour", "flavor", "full_title",
 )
 
 
@@ -426,9 +435,14 @@ def _same_identity(title_a: str, specs_a: dict, title_b: str, specs_b: dict) -> 
     def words(title: str) -> list[str]:
         return sorted(re.findall(r"[a-z]+|\d+(?:\.\d+)?|\+", (title or "").lower()))
 
+    for title, specs in ((title_a, specs_a), (title_b, specs_b)):
+        food = read_consumable(title, specs)
+        if food and (food.unresolved or not food.total):
+            return False
     return (
         bool(words(title_a))
         and words(title_a) == words(title_b)
+        and read_consumable(title_a, specs_a) == read_consumable(title_b, specs_b)
         and all(str(specs_a.get(k)).lower() == str(specs_b.get(k)).lower() for k in IDENTITY_SPEC_KEYS)
     )
 
@@ -647,6 +661,7 @@ async def match_or_create(
     # Guard against "Generic LG ..." prefix bug
     if model_name.lower().startswith("generic ") and brand.lower() != "unknown":
         model_name = model_name[8:].strip()
+    full_title = model_name
     model_name = model_name[:255]
     mpn = (payload.variant_specs or {}).get("mpn") or (payload.variant_specs or {}).get("ean") or (payload.variant_specs or {}).get("gtin13")
     if mpn:
@@ -656,6 +671,16 @@ async def match_or_create(
     sku_clean = (payload.sku or "")[:100]
 
     specs = {**extract_variant_specs_from_title(payload.title), **(payload.variant_specs or {})}
+    food = read_consumable(full_title, specs)
+    if food and food.quantity:
+        specs["volume"] = food.quantity.replace(" ", "")
+    if food and food.count:
+        specs["pack_qty"] = food.count
+    if food and len(full_title) > 255:
+        specs["full_title"] = full_title
+    if food and sku_clean in PLACEHOLDER_SKUS:
+        sku_clean = "URL-" + hashlib.sha1((payload.url or full_title).encode()).hexdigest()[:16]
+        payload = payload.model_copy(update={"sku": sku_clean})
     if variant:
         for k, v in (
             ("ram_gb", variant.ram_gb),
@@ -684,6 +709,42 @@ async def match_or_create(
         if existing_listing is not None:
             prod_stmt = select(CanonicalProduct).where(CanonicalProduct.id == existing_listing.canonical_product_id)
             existing_prod = (await session.execute(prod_stmt)).scalar_one_or_none()
+            if existing_prod is not None and food:
+                saved_specs = existing_prod.variant_specs or {}
+                saved_food = read_consumable(saved_specs.get("full_title") or existing_prod.model_name, saved_specs)
+                # Keep confirmed cross-store matches together. Split ambiguous legacy joins
+                # before a newly selected pack can change the other listings.
+                sibling = await session.scalar(select(RetailerListing.id).where(
+                    RetailerListing.canonical_product_id == existing_prod.id,
+                    RetailerListing.id != existing_listing.id,
+                ).limit(1)) if not saved_food or saved_food.unresolved or not saved_food.total else None
+                if sibling:
+                    separate = CanonicalProduct(id=uuid.uuid4(), brand=brand, model_name=model_name,
+                                                category=category, variant_specs=specs)
+                    session.add(separate)
+                    await session.flush()
+                    listing = await _upsert_listing(session, separate, payload, 1.0, existing_listing=existing_listing)
+                    return separate, listing, 1.0
+            if existing_prod is not None and food:
+                saved = existing_prod.variant_specs or {}
+                saved_title = saved.get("full_title") or existing_prod.model_name
+                previous = read_consumable(saved_title, saved)
+                if previous != food:
+                    # A newly captured selection can complete an old page that omitted its weight.
+                    if saved_title == full_title and previous and food.completes(previous):
+                        existing_prod.variant_specs = {**saved, **specs}
+                    else:
+                        # Some stores reuse one parent SKU for all sizes and flavours. Preserve
+                        # the previous variant's listing and price history when the selection changes.
+                        variant_id = hashlib.sha256(f"{sku_clean}|{food}".encode()).hexdigest()[:20]
+                        payload = payload.model_copy(update={"sku": f"{sku_clean[:79]}-{variant_id}"})
+                        variant_stmt = select(RetailerListing).where(
+                            RetailerListing.retailer == retailer_clean,
+                            RetailerListing.external_sku == payload.sku,
+                        )
+                        existing_listing = (await session.execute(variant_stmt)).scalar_one_or_none()
+                        existing_prod = (await session.get(CanonicalProduct, existing_listing.canonical_product_id)
+                                         if existing_listing else None)
             if existing_prod is not None:
                 if (existing_prod.brand or "").lower() in {"", "generic", "unknown"} and brand.lower() != "unknown":
                     existing_prod.brand = brand
@@ -707,6 +768,9 @@ async def match_or_create(
         stmt = select(CanonicalProduct).where(CanonicalProduct.mpn_or_ean == mpn)
         result = await session.execute(stmt)
         product = result.scalar_one_or_none()
+        if product and food and read_consumable(product.model_name, product.variant_specs) != food:
+            mpn = None
+            product = None
         if product:
             listing = await _upsert_listing(session, product, payload, 1.0)
             return product, listing, 1.0
@@ -747,7 +811,7 @@ async def match_or_create(
     )
     session.add(product)
     await session.flush()
-    listing = await _upsert_listing(session, product, payload, 1.0, skip_lookup=True)
+    listing = await _upsert_listing(session, product, payload, 1.0, skip_lookup=food is None)
     return product, listing, 1.0
 
 
@@ -816,6 +880,8 @@ _CLOTHES = re.compile(r"\b(?:tees?|(?:tank|crop) top|polo|shorts|kurti|leggings?
 
 def _guess_category(title: str) -> str:
     t = (title or "").lower()
+    if read_consumable(t):
+        return "grocery"
     if any(w in t for w in ("phone", "iphone", "galaxy s", "galaxy a", "galaxy m", "redmi", "oneplus", "pixel", "smartphone")):
         return "smartphone"
     if any(w in t for w in ("laptop", "macbook", "thinkpad", "ideapad", "vivobook", "zenbook", "inspiron", "pavilion", "victus")):

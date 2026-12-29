@@ -41,6 +41,7 @@ from app.discovery.store_adapters import (
 from app.discovery.availability import Availability, check_availability
 
 from app.discovery.variant_switch import pick_variant
+from app.matching.consumables import base_name, read_consumable
 from app.matching.live_gate import USED_GOODS_SELLERS, gate_live_candidate, shopper_specs, title_variant_alignment
 from app.matching.variant_comparison import BIG_SCREEN_INCHES, _extract_marketing_colour, compare_normalized_listings
 from app.matching.shadow import log_shadow_decision
@@ -137,6 +138,8 @@ def build_normalized_query(payload: ClientPayload) -> str:
         url=payload.url,
         listed_price=payload.listed_price,
     )
+    if read_consumable(payload.title, payload.variant_specs):
+        return build_query_bundle(payload).model_and_spec
     if identity.core_model_query and len(identity.core_model_query) >= 3:
         return identity.core_model_query[:110]
     return (payload.title or "").strip()[:110]
@@ -400,6 +403,10 @@ def with_maker(title: str, url: str, brand: str | None) -> str:
 def other_pack(title: str, wanted: str) -> str | None:
     """"combo" or "large pack" when the shopper's product is not sold as one."""
     m = re.search(r"\b(?:combo|(?:value|large|family|saver|jumbo|mega|super|economy|party|trial)\s+pack)\b", title or "", re.I)
+    if m and m[0].lower() == "combo":
+        source, candidate = read_consumable(wanted), read_consumable(title)
+        if source and candidate and source.count and source.count > 1 and source.count == candidate.count:
+            return None
     return m.group(0).lower() if m and m.group(0).lower() not in (wanted or "").lower() else None
 
 
@@ -469,7 +476,8 @@ async def _google_pages(query: str) -> list[dict[str, Any]]:
 async def _merchants_on_google(payload: ClientPayload, qb: QueryBundle, shops: str = "") -> list[dict[str, Any]]:
     """Every Indian merchant Google Shopping lists for this product, with its price: no list of stores needed."""
     answer = await ask_google("shopping", " ".join(filter(None, (
-        qb.identifiers[0] if qb.identifiers else qb.model_and_spec, qb.category == "grocery" and payload.variant_specs.get("volume"), shops))))
+        qb.identifiers[0] if qb.identifiers else qb.model_and_spec,
+        qb.category == "grocery" and not read_consumable(payload.title, payload.variant_specs) and payload.variant_specs.get("volume"), shops))))
     return [lead for lead in read_shopping(answer) if not is_blocked_non_retailer_domain(lead["merchant"]) and not any(u in compact(lead["merchant"]) for u in USED_GOODS_SELLERS)]
 
 
@@ -539,7 +547,8 @@ def shares_product_words(payload: ClientPayload, url: str, title: str) -> bool:
     if not title:
         return True
     words = lambda s: {w for w in re.findall(r"[a-z0-9]+", s.lower()) if len(w) > 1 and w not in _COMMON_WORDS}  # noqa: E731
-    wanted = words(f"{payload.brand if payload.brand and payload.brand != 'Unknown' else ''} {payload.title}")
+    name = base_name(payload.title) if read_consumable(payload.title, payload.variant_specs) else payload.title
+    wanted = words(f"{payload.brand if payload.brand and payload.brand != 'Unknown' else ''} {name}")
     if not wanted:
         return True
     shared = wanted & words(f"{title} {urlparse(url).path}")
@@ -757,6 +766,8 @@ async def discover_stores(
 
     # Pincode is in the key: store-search prices depend on where the order is delivered
     key_src = "|".join((query.lower(), payload.retailer, payload.title.lower(), payload.pincode or ""))
+    if food := read_consumable(payload.title, payload.variant_specs):
+        key_src += f"|{food}"
     cache_key = f"discover:v45:{hashlib.sha256(key_src.encode()).hexdigest()}"
     r = redis_client or await _get_redis()
     want_fresh.set(fresh)
@@ -1105,7 +1116,7 @@ async def discover_stores(
 
         final_bucket = "unverified" if unconfirmed_configurator and gate.bucket in ("exact_match", "lesser_known_store") else gate.bucket
         badges = list(gate.badges)
-        if final_bucket in ("exact_match", "lesser_known_store") and "same_barcode" not in gate.reasons:
+        if final_bucket in ("exact_match", "lesser_known_store") and not {"confirmed_product_line", "same_barcode"}.intersection(gate.reasons):
             # A title whose search words hold no model ("Zebronics Mechanical Keyboard") waits for the name
             if not any(re.search(r"\d", w) for w in qb.core_model.split()):
                 await asyncio.wait({card_task}, timeout=CARD_WAIT_SECONDS)
@@ -1693,6 +1704,10 @@ async def discover_stores(
 
 def _unit_price(p: ClientPayload, shelf: str | None) -> str | None:
     """"₹22 per 100 g", so packs of different sizes can be compared."""
+    if food := read_consumable(p.title, p.variant_specs):
+        if not food.total or not p.listed_price or food.total < 10:
+            return None
+        return f"₹{p.listed_price / float(food.total) * 100:,.0f} per 100 {food.unit}"
     m = re.fullmatch(r"(\d+)(g|ml)", str((p.variant_specs or {}).get("volume") or extract_variant_specs_from_title(p.title).get("volume") or ""))
     if shelf not in ("grocery", "beauty") or not p.listed_price or not m or int(m.group(1)) < 10:
         return None

@@ -33,6 +33,7 @@ from price_parser import Price
 
 from app.fetch.guards import server_fetch_refusal
 from app.schemas.extraction import ClientPayload, CompetitorQuote, LiveOfferRaw
+from app.matching.consumables import read_consumable
 from app.matching.model_codes import page_model
 from app.services.product_identity import extract_model_codes
 from app.services.product_matcher import (
@@ -611,6 +612,8 @@ def _selected_specs(soup: BeautifulSoup, products: list[dict]) -> dict:
         "screen size": "screen_size_inches", "display size": "screen_size_inches",
         "screen diagonal": "screen_size_inches", "color": "color", "colour": "color",
         "internal storage": "storage_gb", "ssd capacity": "storage_gb",
+        "flavour": "flavour", "flavor": "flavour", "net weight": "net_weight",
+        "net quantity": "net_quantity", "pack of": "pack_qty", "number of items": "pack_qty",
     }
     values = {}
 
@@ -619,7 +622,11 @@ def _selected_specs(soup: BeautifulSoup, products: list[dict]) -> dict:
         if not key or not isinstance(raw, str):
             return
         raw = " ".join(raw.split())
-        if key == "color":
+        if key in ("net_quantity", "net_weight", "pack_qty", "flavour"):
+            if not raw or len(raw) > 80 or raw.lower() in ("assorted", "varies", "unknown"):
+                return
+            value = raw
+        elif key == "color":
             if not re.fullmatch(r"[a-zA-Z -]{3,32}", raw) or raw.lower() in ("unknown", "assorted", "varies"):
                 return
             value = raw.lower()
@@ -640,6 +647,7 @@ def _selected_specs(soup: BeautifulSoup, products: list[dict]) -> dict:
     if products:
         product = products[0]
         add("color", product.get("color"))
+        add("flavour", product.get("flavor") or product.get("flavour"))
         props = product.get("additionalProperty") or []
         for prop in props if isinstance(props, list) else [props]:
             if isinstance(prop, dict):
@@ -852,7 +860,22 @@ def parse_html_to_payload(
     if not title:
         return None
 
+    # Some JSON-LD names stop before the selected flavour or second item.
+    heading = soup.select_one("#productTitle, h1")
+    if heading:
+        shown = " ".join(heading.get_text(" ", strip=True).split())
+        if len(shown) > len(title) and shown.casefold().startswith(title.casefold()) and read_consumable(shown):
+            title = shown
     specs = {**extract_variant_specs_from_title(title), "extraction_tier": extraction_tier}
+    for key, selector in (
+        ("flavour", "#inline-twister-expanded-dimension-text-flavor_name, #variation_flavor_name .selection, tr.po-flavor td.a-span9"),
+        ("size", "#inline-twister-expanded-dimension-text-size_name, #variation_size_name .selection"),
+    ):
+        node = soup.select_one(selector)
+        if node and (key == "flavour" or read_consumable(title, specs)):
+            value = node.get_text(" ", strip=True)
+            if value and not value.lower().startswith("select"):
+                specs.setdefault("selected_attrs", {})[key] = {"value": value, "source": "dom_selected"}
     model_codes = _page_model_codes(title, products)
     if stated := page_model(html):
         specs["page_model"] = stated
@@ -861,6 +884,8 @@ def parse_html_to_payload(
         specs["model_codes"] = model_codes
     # The page's own barcode; the matcher validates it before use
     barcode = next((products[0].get(k) for k in ("gtin13", "gtin", "gtin12", "gtin14", "gtin8") if products and products[0].get(k)), None)
+    if products and products[0].get("mpn"):
+        specs["mpn"] = str(products[0]["mpn"])
     if barcode:
         specs["gtin"] = str(barcode)
     elif found := page_barcode(html):
@@ -871,13 +896,16 @@ def parse_html_to_payload(
         specs["variant_options"] = options
     else:
         for key, value in _selected_specs(soup, products).items():
-            if not specs.get(key):
+            if key in ("flavour", "net_weight", "net_quantity", "pack_qty"):
+                if key == "flavour" or read_consumable(title, specs):
+                    specs[key] = value
+            elif not specs.get(key):
                 specs[key] = value
 
     return ClientPayload(
         retailer=retailer,
         url=final_url,
-        title=title.strip()[:300],
+        title=title.strip() if read_consumable(title, specs) else title.strip()[:300],
         brand=clean_brand or None,
         sku=str(sku or _extract_sku_from_url(final_url))[:64],
         listed_price=price_float,
@@ -1008,8 +1036,8 @@ def parse_shopify_product_json(
     for idx, opt_obj in enumerate(options_meta[:3], start=1):
         opt_name = str((opt_obj.get("name") if isinstance(opt_obj, dict) else opt_obj) or f"option{idx}").strip().lower()
         opt_val = chosen.get(f"option{idx}")
-        if opt_name in ("color", "colour", "size", "storage", "capacity"):
-            canon_key = "color" if opt_name in ("color", "colour") else ("storage" if opt_name in ("storage", "capacity") else "size")
+        if opt_name in ("color", "colour", "size", "storage", "capacity", "flavor", "flavour", "pack size"):
+            canon_key = {"colour": "color", "capacity": "storage", "flavor": "flavour", "pack size": "size"}.get(opt_name, opt_name)
             if is_unselected_multivariant:
                 shopify_selected_attrs[canon_key] = {"value": None, "source": "unknown", "span": None}
             elif opt_val:
@@ -1018,7 +1046,7 @@ def parse_shopify_product_json(
     return ClientPayload(
         retailer=retailer,
         url=original_url,
-        title=full_title[:300],
+        title=full_title if read_consumable(full_title) else full_title[:300],
         brand=brand,
         sku=sku,
         listed_price=float(listed_dec),

@@ -28,6 +28,8 @@ import redis.asyncio as aioredis
 
 from app.config import settings
 from app.fetch.guards import SHOPPER_ONLY_SITES
+from app.matching.consumables import read_consumable
+from app.matching.live_gate import gate_live_candidate
 from app.schemas.extraction import ClientPayload, QuickCommerceQuote
 from app.services.product_matcher import score_candidate_match
 from app.services.rate_guard import extract_domain
@@ -175,6 +177,7 @@ async def resolve_pincode_location(
 def parse_pack_quantity_and_unit_price(
     selling_price: float,
     title_or_pack: str,
+    specs: dict | None = None,
 ) -> tuple[str | None, float | None, str | None]:
     """
     Extract pack quantity from title/pack text (e.g. '500 g', '1.5 kg', '250 ml', '1 L',
@@ -187,6 +190,12 @@ def parse_pack_quantity_and_unit_price(
         return None, None, None
 
     text = str(title_or_pack)
+    if food := read_consumable(text, specs):
+        if food.total:
+            price = round(selling_price * 100 / float(food.total), 2)
+            return food.pack, price, f"₹{price:g}/100{food.unit}"
+        if food.unresolved or food.contents:
+            return food.contents or None, None, None
 
     # Multi-pack weight/volume e.g. "2 x 250 g" or "4 x 100 ml"
     multi_m = re.search(
@@ -308,8 +317,9 @@ def build_qc_quote_from_payload(
     pkey = platform_key or detect_qc_platform_key(payload.url) or detect_qc_platform_key(payload.retailer) or "blinkit"
     meta = QUICK_COMMERCE_PLATFORMS.get(pkey, QUICK_COMMERCE_PLATFORMS["blinkit"])
 
-    pack_str = str((payload.variant_specs or {}).get("pack_size") or payload.title)
-    pack_label, unit_val, unit_label = parse_pack_quantity_and_unit_price(payload.listed_price, pack_str)
+    pack_str = payload.title if read_consumable(payload.title, payload.variant_specs) else str(
+        (payload.variant_specs or {}).get("pack_size") or payload.title)
+    pack_label, unit_val, unit_label = parse_pack_quantity_and_unit_price(payload.listed_price, pack_str, payload.variant_specs)
 
     h_fee, d_fee, s_fee, sc_fee, total_payable = compute_qc_checkout_payable(
         pkey,
@@ -365,7 +375,11 @@ async def discover_quick_commerce_quotes(
     if len(query) < 3:
         return []
 
-    cache_key = f"qc_discover:{hashlib.sha256(f'{query.lower()}|{pin}'.encode()).hexdigest()}"
+    food = read_consumable(payload.title, payload.variant_specs)
+    key = f"{query.lower()}|{pin}"
+    if food:
+        key += f"|{payload.title}|{food}"
+    cache_key = f"qc_discover:{hashlib.sha256(key.encode()).hexdigest()}"
     if redis_client is not None:
         try:
             raw = await redis_client.get(cache_key)
@@ -448,6 +462,9 @@ async def discover_quick_commerce_quotes(
         )
         if not ok:
             return None
+        if food or read_consumable(extracted.title, extracted.variant_specs):
+            if gate_live_candidate(payload, extracted, legacy_bucket="exact_match").bucket != "exact_match":
+                return None
         quote = build_qc_quote_from_payload(extracted, pincode=pin, platform_key=pkey)
         if quote and on_quote_callback:
             try:

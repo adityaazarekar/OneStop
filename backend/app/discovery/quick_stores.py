@@ -7,11 +7,14 @@ import time
 from typing import Any
 
 from app.discovery.store_adapters import AdapterOutcome, QueryBundle, StoreAdapter, _http_get, _make_hit
+from app.matching.consumables import base_name, read_consumable
 from app.schemas.extraction import ClientPayload
 from app.services.product_matcher import extract_variant_specs_from_title
 
 def _words(text: str) -> list[str]:
     """Words of a name, without pack sizes."""
+    if read_consumable(text):
+        text = base_name(text)
     text = re.sub(r"\b\d+(?:\.\d+)?\s*(?:kg|gm?s?|ml|l|ltr|litres?|pcs|gb|tb)\b", " ", text.lower())
     return re.findall(r"[a-z0-9]+", text)
 
